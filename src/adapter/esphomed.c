@@ -113,7 +113,7 @@ struct client { int fd,mode,phase,hello,states,closing,light,led_light,text_spee
 struct io {int fd,stage,kind;char tx[2048],rx[4096];size_t tx_n,tx_sent,rx_n;uint64_t deadline;int target;};
 struct state {
  struct client clients[CLIENTS];struct io jobs[JOBS],wake,mic,timer_cleanup;
- const char *config_path,*status_path,*control_path,*audio_path,*wake_path,*radio_path,*timer_path,*led_path,*mdns_path,*bus_path,*privacy_path,*ca_path,*idme_path;
+ const char *config_path,*status_path,*control_path,*audio_path,*wake_path,*radio_path,*timer_path,*led_path,*mdns_path,*bus_path,*privacy_path,*ca_path,*idme_path,*wlan_path;int mac_pending;
  /* Optional room from web-config (#64), offered to Home Assistant as the suggested area when it adds this device. */
  char room[49];
  /* Light sensor file (--light-sensor, else the first readable TSL2540 als_lux); empty until found. */
@@ -751,15 +751,16 @@ static int normalize_mac(const char *input,char *out){unsigned char b[6];unsigne
  * it only as a universally administered unicast address: an interface the
  * driver gave a locally administered address, or a group address, does not
  * identify the board. */
+#define LE_WLAN_MAC_WAIT_SECONDS 30
 static int wlan_mac(char *out){
- const char *path=getenv("LE_WLAN_MAC_PATH");char raw[64];int hi,lo;
+ const char *path=S.wlan_path;char raw[64];int hi,lo;
  if(!path||!path[0])path="/sys/class/net/wlan0/address";
  if(config_read(path,raw,sizeof raw)<=0||normalize_mac(raw,out))return -1;
  hi=isdigit((unsigned char)out[0])?out[0]-'0':out[0]-'a'+10;
  lo=isdigit((unsigned char)out[1])?out[1]-'0':out[1]-'a'+10;
  return ((hi<<4)|lo)&3?-1:0;
 }
-static int load_configuration(void){char b[16384],key[45],mac[64],name[64],wake[64];int n=config_read(S.config_path,b,sizeof b);struct le_esphome_config cfg;size_t z;if(n<0||config_esphome_read(S.config_path,&cfg))return -1;
+static int load_configuration(void){S.mac_pending=0;char b[16384],key[45],mac[64],name[64],wake[64];int n=config_read(S.config_path,b,sizeof b);struct le_esphome_config cfg;size_t z;if(n<0||config_esphome_read(S.config_path,&cfg))return -1;
  int selected=json_get_string_top_level(b,"esphome_active_wake_word",wake,sizeof wake);if(selected<0||json_duplicate_key(b,(size_t)n,"esphome_active_wake_word")||(selected>0&&wake[0]&&strcmp(wake,"alexa_v0.1")))return -1;S.active_wake=selected<=0||!!wake[0];
  /* Speech text sensors (#398) are off unless the owner sets esphome_speech_text_sensors; turning them off drops what was held. */
  {int speech=0;(void)json_get_bool(b,"esphome_speech_text_sensors",&speech);S.speech_text=speech!=0;if(!S.speech_text){text_set(TEXT_TRANSCRIPT_KEY,"");text_set(TEXT_REPLY_KEY,"");}}
@@ -787,7 +788,7 @@ static int load_configuration(void){char b[16384],key[45],mac[64],name[64],wake[
  if(!S.friendly[0])snprintf(S.friendly,sizeof S.friendly,"%s",S.name);
  {int on=0,was=S.noise_suppression;S.noise_suppression=json_get_top_level_bool(b,(size_t)n,"voice_noise_suppression",&on)==1&&on;if(S.noise_suppression&&!was)le_voice_ns_reset(&S.ns);if(S.noise_suppression!=was)fprintf(stderr,"esphomed: noise suppression %s\n",S.noise_suppression?"on":"off");}
  {char room[64];S.room[0]=0;if(json_get_string(b,"room",room,sizeof room)==1&&strlen(room)<=48){size_t i;for(i=0;room[i]&&(unsigned char)room[i]>=0x20&&room[i]!=0x7f&&room[i]!='"'&&room[i]!='\\';i++){}if(!room[i]&&i<sizeof S.room)memcpy(S.room,room,i+1);}}
- if(!S.mac[0]){if(json_get_string(b,"wifi_mac",mac,sizeof mac)>0&&mac[0]){if(normalize_mac(mac,S.mac))return -1;}else{static const char *fields[]={"mac_addr","macaddr","wifi_mac","wifi_mac_addr","mac"};int found=0;for(unsigned i=0;i<5;i++){char path[512];if(snprintf(path,sizeof path,"%s/%s/value",S.idme_path,fields[i])>=(int)sizeof path)return -1;if(config_read(path,mac,sizeof mac)>0&&!normalize_mac(mac,S.mac)){found=1;break;}}if(!found&&wlan_mac(S.mac))return -1;}}
+ if(!S.mac[0]){if(json_get_string(b,"wifi_mac",mac,sizeof mac)>0&&mac[0]){if(normalize_mac(mac,S.mac))return -1;}else{static const char *fields[]={"mac_addr","macaddr","wifi_mac","wifi_mac_addr","mac"};int found=0;for(unsigned i=0;i<5;i++){char path[512];if(snprintf(path,sizeof path,"%s/%s/value",S.idme_path,fields[i])>=(int)sizeof path)return -1;if(config_read(path,mac,sizeof mac)>0&&!normalize_mac(mac,S.mac)){found=1;break;}}if(!found&&wlan_mac(S.mac)){S.mac_pending=1;return -1;}}}
  return 0;
 }
 static void mdns_tick(unsigned port){if(!S.ha_selected){if(S.mdns_fd>=0){close(S.mdns_fd);S.mdns_fd=-1;}return;}if(S.mdns_fd>=0){if(le_mdns_receive(S.mdns_fd)<0){close(S.mdns_fd);S.mdns_fd=-1;S.mdns_retry=S.now+1000;}return;}if(S.now<S.mdns_retry)return;struct le_mdns_esphome_metadata m;memset(&m,0,sizeof m);snprintf(m.version,sizeof m.version,"2026.9.0");snprintf(m.mac,sizeof m.mac,"%s",S.mac);snprintf(m.platform,sizeof m.platform,"LibreEcho");snprintf(m.board,sizeof m.board,"radar-puffin");snprintf(m.network,sizeof m.network,"wifi");snprintf(m.friendly_name,sizeof m.friendly_name,"%s",S.friendly);snprintf(m.api_encryption,sizeof m.api_encryption,"%s",LE_MDNS_ESPHOME_NOISE);snprintf(m.project_name,sizeof m.project_name,"libreecho.satellite");snprintf(m.project_version,sizeof m.project_version,"0.14.0");S.mdns_fd=le_mdns_register_esphome(S.mdns_path,port,&m);S.mdns_retry=S.now+1000;}
@@ -800,17 +801,19 @@ int main(int argc,char **argv){const char *bind_addr="0.0.0.0";unsigned port=605
  S.config_path=getenv("LE_CONFIG_PATH");if(!S.config_path||!S.config_path[0])S.config_path="/etc/libreecho/web-config.json";S.status_path="/run/libreecho/esphome-status.json";S.control_path="/run/libreecho/esphome-control.sock";S.agent_path=LE_ADAPTER_AGENT_SOCK;S.control_fd=-1;S.audio_path="/run/libreecho/audio.sock";S.wake_path="/run/libreecho/wakeword.sock";S.radio_path="/run/libreecho/radio.sock";S.timer_path="/run/libreecho/timer.sock";S.led_path="/run/libreecho/led.sock";S.mic_path=LE_ADAPTER_MIC_SOCK;S.mdns_path=LE_MDNS_SOCKET;S.bus_path="/run/libreecho-audio/system.pcm";S.privacy_path="/sys/devices/platform/amz_privacy/privacy_state";S.idme_path="/sys/firmware/devicetree/base/idme";
  for(unsigned i=0;i<CLIENTS;i++)S.clients[i].fd=-1;for(unsigned i=0;i<JOBS;i++)S.jobs[i].fd=-1;S.wake.fd=S.mic.fd=S.timer_cleanup.fd=-1;S.button_fd=-1;esp_playback_init(&S.playback);
  snprintf(S.button_path,sizeof S.button_path,"%s",LE_ADAPTER_BUTTON_EVENT_SOCK);
- for(int i=1;i<argc;i++){const char *v=i+1<argc?argv[i+1]:NULL;if(!strcmp(argv[i],"--plaintext")){S.plaintext=1;continue;}if(!v)return 2;
+ S.wlan_path="/sys/class/net/wlan0/address";for(int i=1;i<argc;i++){const char *v=i+1<argc?argv[i+1]:NULL;if(!strcmp(argv[i],"--plaintext")){S.plaintext=1;continue;}if(!v)return 2;
  if(!strcmp(argv[i],"--port")){char *end;unsigned long p=strtoul(v,&end,10);if(*end||p<1||p>65535)return 2;port=(unsigned)p;}
  else if(!strcmp(argv[i],"--bind")||!strcmp(argv[i],"--listen"))bind_addr=v;else if(!strcmp(argv[i],"--config"))S.config_path=v;else if(!strcmp(argv[i],"--status-file"))S.status_path=v;else if(!strcmp(argv[i],"--control-socket"))S.control_path=v;
- else if(!strcmp(argv[i],"--audio-socket"))S.audio_path=v;else if(!strcmp(argv[i],"--agent-socket"))S.agent_path=v;else if(!strcmp(argv[i],"--wake-socket"))S.wake_path=v;else if(!strcmp(argv[i],"--radio-socket"))S.radio_path=v;else if(!strcmp(argv[i],"--timer-socket"))S.timer_path=v;else if(!strcmp(argv[i],"--led-socket"))S.led_path=v;else if(!strcmp(argv[i],"--mic-socket"))S.mic_path=v;else if(!strcmp(argv[i],"--mdns-socket"))S.mdns_path=v;else if(!strcmp(argv[i],"--button-socket")){if(strlen(v)>=sizeof S.button_path)return 2;snprintf(S.button_path,sizeof S.button_path,"%s",v);}else if(!strcmp(argv[i],"--audio-bus"))S.bus_path=v;else if(!strcmp(argv[i],"--privacy-state"))S.privacy_path=v;else if(!strcmp(argv[i],"--tls-ca"))S.ca_path=v;else if(!strcmp(argv[i],"--idme-root"))S.idme_path=v;
+ else if(!strcmp(argv[i],"--audio-socket"))S.audio_path=v;else if(!strcmp(argv[i],"--agent-socket"))S.agent_path=v;else if(!strcmp(argv[i],"--wake-socket"))S.wake_path=v;else if(!strcmp(argv[i],"--radio-socket"))S.radio_path=v;else if(!strcmp(argv[i],"--timer-socket"))S.timer_path=v;else if(!strcmp(argv[i],"--led-socket"))S.led_path=v;else if(!strcmp(argv[i],"--mic-socket"))S.mic_path=v;else if(!strcmp(argv[i],"--mdns-socket"))S.mdns_path=v;else if(!strcmp(argv[i],"--button-socket")){if(strlen(v)>=sizeof S.button_path)return 2;snprintf(S.button_path,sizeof S.button_path,"%s",v);}else if(!strcmp(argv[i],"--audio-bus"))S.bus_path=v;else if(!strcmp(argv[i],"--privacy-state"))S.privacy_path=v;else if(!strcmp(argv[i],"--tls-ca"))S.ca_path=v;else if(!strcmp(argv[i],"--idme-root"))S.idme_path=v;else if(!strcmp(argv[i],"--wlan-mac-path"))S.wlan_path=v;
  else if(!strcmp(argv[i],"--light-sensor")){if(!v[0]||strlen(v)>=sizeof S.light_path)return 2;snprintf(S.light_path,sizeof S.light_path,"%s",v);}
  else if(!strcmp(argv[i],"--name")){if(strlen(v)>=sizeof S.name)return 2;snprintf(S.name,sizeof S.name,"%s",v);}else if(!strcmp(argv[i],"--mac")){if(normalize_mac(v,S.mac))return 2;}
  else if(!strcmp(argv[i],"--turn-timeout-ms")){char *end;unsigned long p=strtoul(v,&end,10);if(*end||p<100||p>120000)return 2;S.turn_limit=p;}else return 2;i++;}
  if(le_voice_ns_init(&S.ns,LE_VOICE_NS_DEFAULT_ATTENUATION_DB))return 1;
  /* A hold left by a crashed predecessor goes at once (the engine also ages it out). */
  duck_paths();if(S.duck_hold_path[0])(void)unlink(S.duck_hold_path);
- if(load_configuration()){fprintf(stderr,"esphomed: invalid config or missing stable MAC\n");return 1;}
+ /* wlan0 is created at runtime by the vendor driver, so a start before it exists
+  * waits a bounded time for its factory address instead of failing at once. */
+ for(unsigned waited=0;load_configuration();waited++){if(!S.mac_pending||waited>=LE_WLAN_MAC_WAIT_SECONDS){fprintf(stderr,"esphomed: invalid config or missing stable MAC\n");return 1;}sleep(1);}
  /* Explicit diagnostics never overrides a provisioned key. */
  memset(&a,0,sizeof a);a.sin_family=AF_INET;a.sin_port=htons((uint16_t)port);if(inet_pton(AF_INET,bind_addr,&a.sin_addr)!=1)return 2;
  listener=socket(AF_INET,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);int yes=1;if(listener<0)return 1;(void)setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,&yes,sizeof yes);if(bind(listener,(struct sockaddr*)&a,sizeof a)||listen(listener,CLIENTS)){close(listener);return 1;}

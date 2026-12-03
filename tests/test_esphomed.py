@@ -533,15 +533,15 @@ class ServerWakeMuteStops(Daemon):
 IDENTITY_BASE={'hostname':'fixture-satellite','ha_protocol':'esphome','voice_assistant_mode':1,'esphome_noise_key':''}
 class WlanFactoryIdentity(Daemon):
  config_fields=IDENTITY_BASE
- def daemon_env(self):
+ def daemon_args(self):
   self.wlan=self.p/'wlan0-address';self.wlan.write_text('a4:5e:60:12:34:56\n')
-  return {'LE_WLAN_MAC_PATH':str(self.wlan)}
+  return ['--wlan-mac-path',str(self.wlan)]
  def test_fallback_mac_is_identity(self):
   self.hello();self.s.sendall(frame(9));t,b=receive(self.s);self.assertEqual(t,10);self.assertIn(text(3,'a4:5e:60:12:34:56'),b)
 class IdmeMacBeatsWlan(WlanFactoryIdentity):
  def daemon_args(self):
   d=self.p/'idme'/'wifi_mac_addr';d.mkdir(parents=True);(d/'value').write_text('00:11:22:33:44:55\n')
-  return ['--idme-root',str(self.p/'idme')]
+  return ['--idme-root',str(self.p/'idme')]+super().daemon_args()
  def test_fallback_mac_is_identity(self):
   self.hello();self.s.sendall(frame(9));t,b=receive(self.s);self.assertEqual(t,10);self.assertIn(text(3,'00:11:22:33:44:55'),b);self.assertNotIn(text(3,'a4:5e:60:12:34:56'),b)
 class WlanFactoryRejected(unittest.TestCase):
@@ -555,12 +555,12 @@ class WlanFactoryRejected(unittest.TestCase):
  def test_local_group_and_malformed_addresses_are_refused(self):
   for mac in ('02:00:00:00:00:01','03:00:00:00:00:01','a4:5e:60:12:34:zz','01:00:00:00:00:00'):
    self.wlan.write_text(mac+'\n')
-   proc=subprocess.run([BIN,'--port','60530','--config',str(self.config),'--privacy-state',str(self.p/'privacy'),'--idme-root',str(self.p/'missing-idme')],env=dict(os.environ,LE_WLAN_MAC_PATH=str(self.wlan)),stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=10)
+   proc=subprocess.run([BIN,'--port','60530','--config',str(self.config),'--privacy-state',str(self.p/'privacy'),'--idme-root',str(self.p/'missing-idme'),'--wlan-mac-path',str(self.wlan)],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=60)
    self.assertEqual(proc.returncode,1,(mac,proc.stderr))
    self.assertIn(b'invalid config or missing stable MAC',proc.stderr)
  def test_missing_wlan_address_is_refused(self):
   os.unlink(self.wlan) if self.wlan.exists() else None
-  proc=subprocess.run([BIN,'--config',str(self.config),'--privacy-state',str(self.p/'privacy'),'--idme-root',str(self.p/'missing-idme')],env=dict(os.environ,LE_WLAN_MAC_PATH=str(self.wlan)),stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=10)
+  proc=subprocess.run([BIN,'--config',str(self.config),'--privacy-state',str(self.p/'privacy'),'--idme-root',str(self.p/'missing-idme'),'--wlan-mac-path',str(self.wlan)],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=60)
   self.assertEqual(proc.returncode,1,proc.stderr)
 class ServerWakeDefaultOff(Daemon):
  config_fields=API_HA_CONFIG
