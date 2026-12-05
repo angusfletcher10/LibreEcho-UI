@@ -3,6 +3,7 @@
  * Native API capabilities: VA/API_AUDIO/TIMERS/ANNOUNCE/START_CONVERSATION,
  * deliberately NOT SPEAKER (HA must deliver finite URLs, not streamed PCM). */
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
 #include "esphome_proto.h"
 #include "esphome_frame.h"
 #include "esphome_noise.h"
