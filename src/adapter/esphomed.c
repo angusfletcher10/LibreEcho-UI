@@ -26,11 +26,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#include <net/if.h>
+#include <linux/ethtool.h>
+#include <linux/sockios.h>
 #include <mbedtls/base64.h>
 #include <mbedtls/platform_util.h>
 #define CLIENTS 2
@@ -752,9 +756,42 @@ static int normalize_mac(const char *input,char *out){unsigned char b[6];unsigne
  * driver gave a locally administered address, or a group address, does not
  * identify the board. */
 #define LE_WLAN_MAC_WAIT_SECONDS 30
+/* The interface name, when --wlan-mac-path points at the sysfs address file,
+ * so the permanent address can be read from the driver.  A test path that is
+ * not .../<iface>/address has no interface and keeps the file-only path. */
+static int wlan_interface_name(char *out,size_t size){
+ const char *path=(S.wlan_path&&S.wlan_path[0])?S.wlan_path:"/sys/class/net/wlan0/address";
+ const char *tail=strrchr(path,'/');size_t len,start;
+ if(!tail||strcmp(tail,"/address"))return -1;
+ len=(size_t)(tail-path);start=len;
+ while(start&&path[start-1]!='/')start--;
+ if(start>=len||len-start>=size)return -1;
+ memcpy(out,path+start,len-start);out[len-start]='\0';
+ return 0;
+}
+/* ETHTOOL_GPERMADDR is the address the vendor programmed at manufacture; the
+ * current /sys address follows a wifi MAC override, so identity prefers the
+ * permanent one.  A driver that reports none returns all zeros. */
+static int wlan_permanent_mac(char *out){
+ unsigned char buf[sizeof(struct ethtool_perm_addr)+32];
+ struct ethtool_perm_addr *perm=(struct ethtool_perm_addr *)buf;
+ struct ifreq ifr;char ifname[IFNAMSIZ];int fd,rc;unsigned i;int high=0;
+ if(wlan_interface_name(ifname,sizeof ifname))return -1;
+ memset(buf,0,sizeof buf);perm->cmd=ETHTOOL_GPERMADDR;perm->size=32;
+ memset(&ifr,0,sizeof ifr);memcpy(ifr.ifr_name,ifname,sizeof ifr.ifr_name);
+ ifr.ifr_data=(char *)perm;
+ fd=socket(AF_INET,SOCK_DGRAM,0);if(fd<0)return -1;
+ rc=ioctl(fd,SIOCETHTOOL,&ifr);close(fd);
+ if(rc<0||perm->size<6)return -1;
+ for(i=0;i<6;i++)high|=perm->data[i];
+ if(!high)return -1;
+ snprintf(out,18,"%02x:%02x:%02x:%02x:%02x:%02x",perm->data[0],perm->data[1],perm->data[2],perm->data[3],perm->data[4],perm->data[5]);
+ return 0;
+}
 static int wlan_mac(char *out){
  const char *path=S.wlan_path;char raw[64];int hi,lo;
  if(!path||!path[0])path="/sys/class/net/wlan0/address";
+ if(wlan_permanent_mac(out)==0)return 0;
  if(config_read(path,raw,sizeof raw)<=0)return -2;/* absent: wait for it */
  if(normalize_mac(raw,out))return -1;
  hi=isdigit((unsigned char)out[0])?out[0]-'0':out[0]-'a'+10;

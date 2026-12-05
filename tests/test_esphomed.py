@@ -538,6 +538,16 @@ class WlanFactoryIdentity(Daemon):
   return ['--wlan-mac-path',str(self.wlan)]
  def test_fallback_mac_is_identity(self):
   self.hello();self.s.sendall(frame(9));t,b=receive(self.s);self.assertEqual(t,10);self.assertIn(text(3,'a4:5e:60:12:34:56'),b)
+# A sysfs-shaped path makes the daemon ask the driver for the permanent
+# address; when the driver has none (this fixture directory is not an
+# interface) the current /sys address is the fallback.
+class WlanDriverWithoutPermanent(Daemon):
+ config_fields=IDENTITY_BASE
+ def daemon_args(self):
+  iface=self.p/'wlan0';iface.mkdir();self.wlan=iface/'address';self.wlan.write_text('a4:5e:60:12:34:56\n')
+  return ['--wlan-mac-path',str(self.wlan)]
+ def test_current_address_is_the_fallback(self):
+  self.hello();self.s.sendall(frame(9));t,b=receive(self.s);self.assertEqual(t,10);self.assertIn(text(3,'a4:5e:60:12:34:56'),b)
 class IdmeMacBeatsWlan(WlanFactoryIdentity):
  def daemon_args(self):
   d=self.p/'idme'/'wifi_mac_addr';d.mkdir(parents=True);(d/'value').write_text('00:11:22:33:44:55\n')
