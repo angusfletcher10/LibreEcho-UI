@@ -47,6 +47,56 @@ static void set_integrations(char *doc, size_t size, unsigned value)
     assert(snprintf(at, size - prefix, "%u%s", value, tail) > 0);
 }
 
+static void set_json_str(char *doc, size_t size, const char *field, const char *value)
+{
+    char needle[64], tail[8192], *at, *end;
+    size_t prefix;
+
+    snprintf(needle, sizeof(needle), "\"%s\": \"", field);
+    at = strstr(doc, needle);
+    assert(at != NULL);
+    at += strlen(needle);
+    end = strchr(at, '"');
+    assert(end != NULL);
+    snprintf(tail, sizeof(tail), "%s", end);
+    prefix = (size_t)(at - doc);
+    assert(snprintf(at, size - prefix, "%s%s", value, tail) > 0);
+}
+
+struct custom_ops_state {
+    struct le_audio_state audio;
+    struct le_led_state led;
+    struct le_wake_word_state wake;
+    int hostname_calls;
+    int fail_volume;
+    int reject_wake_unknown;
+};
+
+static int custom_audio(struct le_backend *b, struct le_audio_state *o) { *o = ((struct custom_ops_state *)b->data)->audio; return LE_OK; }
+static int custom_volume(struct le_backend *b, int v) { struct custom_ops_state *s = b->data; if (s->fail_volume) return LE_IO; s->audio.volume = v; return LE_OK; }
+static int custom_gain(struct le_backend *b, int v) { ((struct custom_ops_state *)b->data)->audio.microphone_gain = v; return LE_OK; }
+static int custom_mute(struct le_backend *b, int v) { ((struct custom_ops_state *)b->data)->audio.muted = v; return LE_OK; }
+static int custom_led(struct le_backend *b, struct le_led_state *o) { *o = ((struct custom_ops_state *)b->data)->led; return LE_OK; }
+static int custom_colour(struct le_backend *b, uint8_t r, uint8_t g, uint8_t bl) { struct custom_ops_state *s = b->data; s->led.current.r = r; s->led.current.g = g; s->led.current.b = bl; return LE_OK; }
+static int custom_brightness(struct le_backend *b, int v) { ((struct custom_ops_state *)b->data)->led.current.brightness = v; return LE_OK; }
+static int custom_vis(struct le_backend *b, int v) { ((struct custom_ops_state *)b->data)->led.visualizer_enabled = v; return LE_OK; }
+static int custom_hostname(struct le_backend *b, const char *h) { (void)h; ((struct custom_ops_state *)b->data)->hostname_calls++; return LE_OK; }
+static int custom_wake(struct le_backend *b, struct le_wake_word_state *o) { *o = ((struct custom_ops_state *)b->data)->wake; return LE_OK; }
+static int custom_wake_set(struct le_backend *b, const char *w) {
+    struct custom_ops_state *s = b->data;
+    if (s->reject_wake_unknown && strcmp(w, s->wake.wake_word) != 0) return LE_INVALID;
+    snprintf(s->wake.wake_word, sizeof(s->wake.wake_word), "%s", w);
+    return LE_OK;
+}
+static int custom_sensitivity(struct le_backend *b, int v) { ((struct custom_ops_state *)b->data)->wake.sensitivity = v; return LE_OK; }
+static int custom_owner_eq(struct le_backend *b, const char *p, const int *h) {
+    struct custom_ops_state *s = b->data;
+    snprintf(s->audio.eq_preset, sizeof(s->audio.eq_preset), "%s", p ? p : "flat");
+    if (h) memcpy(s->audio.eq_halves, h, sizeof(s->audio.eq_halves));
+    return LE_OK;
+}
+static int custom_speaker_boost(struct le_backend *b, int v) { ((struct custom_ops_state *)b->data)->audio.boost_db = v; return LE_OK; }
+
 int main(void)
 {
     char dir[] = "/tmp/libreecho-import.XXXXXX";
@@ -66,6 +116,8 @@ int main(void)
     /* Bluetooth is on in the device's current state; the file enables every
      * integration, including the ones the device cannot import. */
     api.integrations = 4u | 8u;
+    snprintf(api.mac_wifi, sizeof(api.mac_wifi), "02:11:22:33:44:55");
+    snprintf(api.mac_bt, sizeof(api.mac_bt), "02:11:22:33:44:66");
     assert(configuration_json(&api, exported, sizeof(exported)) == 0);
     {
         int schema = 0;
@@ -74,11 +126,17 @@ int main(void)
         assert(schema == 1);
     }
     set_integrations(exported, sizeof(exported), 127);
+    set_json_str(exported, sizeof(exported), "mac_wifi", "02:aa:bb:cc:dd:ee");
+    set_json_str(exported, sizeof(exported), "mac_bt", "02:aa:bb:cc:dd:ff");
+    set_json_str(exported, sizeof(exported), "hostname", "cloned-device");
 
     /* A malformed document is rejected before anything is written. */
     assert(import_configuration(&api, "{}", 2) == LE_INVALID);
 
     assert(import_configuration(&api, exported, strlen(exported)) == LE_OK);
+    /* Non-mock restore keeps this device's own identity overrides intact. */
+    assert(strcmp(api.mac_wifi, "02:11:22:33:44:55") == 0);
+    assert(strcmp(api.mac_bt, "02:11:22:33:44:66") == 0);
     /* Bluetooth stays on and MQTT comes from the file; the HA, AirPlay,
      * Spotify and Sendspin bits stay off because their services never ran. */
     assert((api.integrations & 8u) != 0);
@@ -101,6 +159,66 @@ int main(void)
     set_integrations(exported, sizeof(exported), 127);
     assert(import_configuration(&api, exported, strlen(exported)) == LE_OK);
     assert(api.integrations == 127u);
+    assert(strcmp(api.mac_wifi, "02:aa:bb:cc:dd:ee") == 0);
+    assert(strcmp(api.mac_bt, "02:aa:bb:cc:dd:ff") == 0);
+
+    /* Exercise real non-mock ops: identity never changes, wake failure leaves
+     * audio/LED untouched, and a later failure rolls live state back. */
+    {
+        struct custom_ops_state cs;
+        struct le_backend_ops cops;
+        struct le_backend cback;
+        struct api_context capi;
+        char cpath[384], bad_wake[8192];
+
+        memset(&cs, 0, sizeof(cs));
+        memset(&cops, 0, sizeof(cops));
+        cs.audio.volume = 25;
+        cs.audio.microphone_gain = 40;
+        cs.audio.muted = 1;
+        cs.led.current.r = 1; cs.led.current.g = 2; cs.led.current.b = 3;
+        cs.led.current.brightness = 15;
+        cs.led.visualizer_enabled = 1;
+        snprintf(cs.wake.wake_word, sizeof(cs.wake.wake_word), "hey_libre");
+        cs.wake.sensitivity = 60;
+        cops.audio = custom_audio; cops.volume = custom_volume;
+        cops.gain = custom_gain; cops.mute = custom_mute;
+        cops.led = custom_led; cops.colour = custom_colour;
+        cops.brightness = custom_brightness; cops.visualizer_enabled = custom_vis;
+        cops.hostname = custom_hostname;
+        cops.wake = custom_wake; cops.wake_set = custom_wake_set;
+        cops.sensitivity = custom_sensitivity;
+        cops.owner_eq = custom_owner_eq;
+        cops.speaker_boost = custom_speaker_boost;
+        cback.ops = &cops;
+        cback.data = &cs;
+        snprintf(cback.mode, sizeof(cback.mode), "linux");
+        snprintf(cpath, sizeof(cpath), "%s/custom.json", dir);
+        assert(api_init(&capi, &cback, 1, 0, NULL, NULL, csrf, cpath, NULL) == 0);
+
+        cs.reject_wake_unknown = 1;
+        snprintf(bad_wake, sizeof(bad_wake), "%s", exported);
+        set_json_str(bad_wake, sizeof(bad_wake), "wake_word", "missing_model");
+        assert(import_configuration(&capi, bad_wake, strlen(bad_wake)) == LE_INVALID);
+        assert(cs.audio.volume == 25);
+        assert(cs.audio.microphone_gain == 40);
+        assert(cs.audio.muted == 1);
+        assert(cs.led.current.brightness == 15);
+        assert(cs.hostname_calls == 0);
+
+        cs.reject_wake_unknown = 0;
+        cs.fail_volume = 1;
+        assert(import_configuration(&capi, exported, strlen(exported)) == LE_IO);
+        assert(strcmp(cs.wake.wake_word, "hey_libre") == 0);
+        assert(cs.wake.sensitivity == 60);
+        assert(cs.audio.volume == 25);
+        assert(cs.hostname_calls == 0);
+
+        cs.fail_volume = 0;
+        assert(import_configuration(&capi, exported, strlen(exported)) == LE_OK);
+        assert(cs.hostname_calls == 0);
+        remove(cpath);
+    }
 
     /* The imported document survives a re-export unchanged in the fields the
      * restore is responsible for. */
