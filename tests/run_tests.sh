@@ -197,6 +197,8 @@ python3 tests/test_watchdog_build_contract.py
 python3 tests/test_target_build_switch.py
 make build/test-wake-decode
 ./build/test-wake-decode
+make build/test-wake-mel
+./build/test-wake-mel
 make build/test-wake-classifier
 ./build/test-wake-classifier
 make build/test-wake-model

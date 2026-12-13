@@ -707,6 +707,10 @@ $(BUILD)/test-wake-decode: tests/test_wake_decode.c \
 	$(CC) -D_POSIX_C_SOURCE=200809L $(CSTD) $(WARN) -Werror -Isrc -Isrc/adapter \
 		$^ -lpthread -lm -o $@
 
+$(BUILD)/test-wake-mel: tests/test_wake_mel.cpp src/adapter/wake_mel.h
+	@mkdir -p $(BUILD)
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/adapter $< -o $@
+
 $(BUILD)/test-wake-classifier: tests/test_wake_classifier.cpp \
 	src/adapter/wake_classifier.cpp src/adapter/wake_classifier.h
 	@mkdir -p $(BUILD)
@@ -1556,7 +1560,7 @@ $(BUILD)/wake_worker.wake.arm.o: src/adapter/wake_worker.h \
 $(BUILD)/wake_led.wake.arm.o: src/adapter/wake_led.h \
 	src/adapter/listening_ring.h
 $(BUILD)/wake_engine_executorch.arm.o: src/adapter/wake_engine.h \
-	src/adapter/wake_classifier.h src/le_sha256.h
+	src/adapter/wake_classifier.h src/adapter/wake_mel.h src/le_sha256.h
 $(BUILD)/wake_classifier.arm.o: src/adapter/wake_classifier.h
 
 $(BUILD)/log.wake.arm.o: src/log.c

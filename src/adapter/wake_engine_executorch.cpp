@@ -18,6 +18,7 @@
  */
 #include "wake_engine.h"
 #include "wake_classifier.h"
+#include "wake_mel.h"
 
 extern "C" {
 #include "le_sha256.h"
@@ -55,12 +56,10 @@ using executorch::extension::from_blob;
 constexpr std::size_t kBlockSamples = 1280;
 constexpr std::size_t kOverlapSamples = 480;
 constexpr std::size_t kMelInputSamples = kOverlapSamples + kBlockSamples;
-constexpr std::size_t kMelOutputFrames = 8;
-/* 480 samples is exactly three 160-sample hops, so the first block (no
- * overlap yet) is the last five frames of a zero-padded full window. */
-constexpr std::size_t kFirstBlockFrames = 5;
+using wake_mel::kMelOutputFrames;
+using wake_mel::kMelBins;
 constexpr std::size_t kMelFrames = 76;
-constexpr std::size_t kMelBins = 32;
+
 constexpr std::size_t kFeatureFrames = 16;
 constexpr std::size_t kFeatureBins = 96;
 
@@ -220,7 +219,7 @@ private:
     {
         const auto started = std::chrono::steady_clock::now();
         const bool first = overlap_count_ == 0;
-        const std::size_t frames = first ? kFirstBlockFrames : kMelOutputFrames;
+
         std::array<float, 2> word_scores{0.0f, 0.0f};
 
         /* Before any overlap exists the window starts with zeros. */
@@ -233,18 +232,7 @@ private:
             *mel_, audio_.data(),
             {1, 1, static_cast<executorch::aten::SizesType>(kMelInputSamples)},
             kMelOutputFrames * kMelBins);
-        /* The program returns power in dB.  melspectrogram.onnx then floors it
-         * at 80 dB below the loudest value of the retained frames; doing that
-         * here keeps the program to delegated operators only.  The first block
-         * retains only the last five frames, so the padding frames must not
-         * set the floor. */
-        mel += (kMelOutputFrames - frames) * kMelBins;
-        float loudest = mel[0];
-        for (std::size_t i = 1; i < frames * kMelBins; ++i)
-            loudest = std::max(loudest, mel[i]);
-        const float floor = loudest - 80.0f;
-        for (std::size_t i = 0; i < frames * kMelBins; ++i)
-            mel_output_[i] = std::max(mel[i], floor) / 10.0f + 2.0f;
+        const auto frames = wake_scale_mel(mel, first, mel_output_.data());
         AppendMel(mel_output_.data(), frames);
 
         /* The program may write into its input buffer; give it a copy. */
