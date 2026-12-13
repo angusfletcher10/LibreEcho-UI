@@ -256,6 +256,17 @@ int main()
         graph += value_info(12, "y");
         expect_refused(model(graph), "int-weight", 6, "not float32");
     }
+    {
+        Bytes graph = node("Gemm", {"x", "shared"}, "h");
+        graph += node("Gemm", {"h", "shared"}, "r");
+        graph += node("Gemm", {"r", "score"}, "y");
+        graph += bytes_field(5, tensor("shared", {1024, 1024},
+                                       std::vector<float>(1024 * 1024)));
+        graph += bytes_field(5, tensor("score", {1024, 1}, std::vector<float>(1024)));
+        graph += value_info(11, "x");
+        graph += value_info(12, "y");
+        expect_refused(model(graph), "parameter-budget", 1024, "parameter budget");
+    }
     expect_refused(model(Bytes()), "no-nodes", 6, "one input and one output");
 
     if (failures) {

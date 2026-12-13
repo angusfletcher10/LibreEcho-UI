@@ -184,6 +184,8 @@ Tensor parse_tensor(const unsigned char *data, std::size_t size,
     for (std::int64_t dim : tensor.dims) {
         if (dim <= 0 || dim > (1 << 20))
             throw std::runtime_error("classifier tensor shape is invalid");
+        if (expected > (kMaxFileBytes / sizeof(float)) / static_cast<std::size_t>(dim))
+            throw std::runtime_error("classifier tensor exceeds parameter budget");
         expected *= static_cast<std::size_t>(dim);
     }
     if (tensor.values.size() != expected)
@@ -315,6 +317,8 @@ WakeClassifier::WakeClassifier(const std::string &path,
     /* The graph is a chain: every node consumes the previous value. */
     std::string current = input;
     std::size_t width = input_elements;
+    // Count each materialized copy, including broadcast biases.
+    std::size_t remaining = kMaxFileBytes / sizeof(float);
     for (const Node &node : nodes) {
         if (node.outputs.size() != 1 || node.inputs.empty() ||
             node.inputs[0] != current)
@@ -348,6 +352,11 @@ WakeClassifier::WakeClassifier(const std::string &path,
             layer.beta = node.beta;
             if (layer.inputs != width)
                 throw std::runtime_error("classifier layer sizes do not chain");
+            const auto weights = weight->second.values.size();
+            const auto biases = node.inputs.size() == 3 ? layer.outputs : 0U;
+            if (weights > remaining || biases > remaining - weights)
+                throw std::runtime_error("classifier exceeds parameter budget");
+            remaining -= weights + biases;
             /* Store as outputs x inputs so Run reads rows contiguously. */
             layer.weight.resize(layer.outputs * layer.inputs);
             for (std::size_t o = 0; o < layer.outputs; ++o)
