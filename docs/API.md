@@ -101,7 +101,12 @@ when audio, network, or wake-word companion services are unavailable.
 the bounded boot-time vendor-import status. `force_next_boot` reports whether
 the one-shot compatibility marker is pending, and `wlan0_registered` reports
 whether the kernel currently exposes the Wi-Fi interface. A degraded wake-word
-adapter returns the valid fallback `wake_word: "LibreEcho"`.
+adapter returns the valid fallback `wake_word: "Alexa"`.
+`wake_engine` and `wake_sensitivity` report persisted preferences;
+`GET /api/v1/setup/current` is a read-only alias. `POST /api/v1/setup` accepts
+optional `wake_engine` with the same engine names and independent sensitivity
+semantics as `/wake-word`. Provisioning `settings` accepts `wake_engine`,
+`wake_sensitivity`, `executorch_sensitivity` and `microwakeword_sensitivity`.
 
 `error` is `VENDOR_IMPORT_NO_COMPATIBLE_SET` when no complete, structurally
 compatible firmware set exists (images before 0.14.7 report the same condition
@@ -2773,7 +2778,10 @@ successful `200` response with `data.available: false` and
   "ok": true,
   "data": {
     "enabled": true,
-    "wake_word": "LibreEcho",
+    "wake_word": "Alexa",
+    "wake_engine": "executorch",
+    "executorch_sensitivity": 68,
+    "microwakeword_sensitivity": 50,
     "sensitivity": 68,
     "cooldown_ms": 2000,
     "model_status": "loaded",
@@ -2788,7 +2796,29 @@ successful `200` response with `data.available: false` and
 
 #### PUT /api/v1/wake-word
 
-Update detection sensitivity without resubmitting or changing the model.
+Select the on-device engine and update its detection sensitivity. `wake_engine`
+is `executorch` or `microwakeword` (new install default). Both bundled models
+use **Alexa**. Engine selection does not select STT/TTS or enable server-side
+wake detection. microWakeWord requires its own compatible model pair
+under the wakeword root: `microwakeword/alexa/alexa.json` and
+`microwakeword/alexa/alexa.tflite`; an ExecuTorch model cannot run there.
+
+`GET /api/v1/wake-word` includes the configured `wake_engine`,
+`executorch_sensitivity` and `microwakeword_sensitivity` (integer 0–100), including
+when the service is unavailable. `sensitivity` is the active engine's value.
+When the service is available, `active_wake_engine` identifies the actual running
+engine and `engine_fallback` reports startup fallback or a failed live replacement;
+these are separate from configured `wake_engine`. An invalid microWakeWord model
+at startup falls back to ExecuTorch without rewriting the saved preference.
+Each engine keeps its own value. A switch without `sensitivity` restores that
+engine's saved value; a switch with `sensitivity` updates only the target engine.
+Legacy configurations without `wake_engine` select ExecuTorch and migrate their
+`wake_sensitivity` to its saved sensitivity. The other engine defaults to 50.
+Configuration export/import persists both values plus the active
+`wake_sensitivity` compatibility field. Reading settings does not rewrite them.
+Unknown/empty engines, wrong JSON types, duplicate fields and values outside
+0–100 return `400` before live changes. A missing/incompatible engine fails
+rather than silently changing to another engine.
 
 **Request:**
 ```json
@@ -2797,13 +2827,16 @@ Update detection sensitivity without resubmitting or changing the model.
 }
 ```
 
-The installed on-device model determines the phrase. The bundled `waked`
-reports `Alexa` and accepts only `Alexa` or `alexa` through its existing
-`set_word` command; LibreEcho, Computer, Echo and Custom model are not installed
-choices. Unsupported selections fail rather than switching models. The web UI
-therefore displays the adapter-reported word read-only and saves sensitivity
-only. Owner-staged models are managed by the endpoints below; training is not
-part of this API.
+Send `{"wake_engine":"microwakeword","sensitivity":50}` to select the
+microWakeWord engine, or `{"wake_engine":"executorch"}` to restore ExecuTorch's
+saved sensitivity. `wake_word`, when supplied, must be `Alexa`. The phrase stays
+read-only in the UI. Training is not part of this API.
+
+ESPHome exposes a config-category **Wake engine** select with options
+`executorch` and `microwakeword`, plus the existing **Wake word sensitivity**
+number for the active engine. It polls the running daemon so web-side engine
+changes are reflected in Home Assistant. The separate wake switch and native
+Alexa selection still control whether wake activation is enabled.
 
 Custom voice mode selects STT/TTS engines, not another wake model. Home
 Assistant can select or disable the installed Alexa model through the ESPHome
@@ -2811,6 +2844,12 @@ native API; its `esphome_active_wake_word` setting is separate from saved
 Local/Custom preferences. The web page reports the wake adapter, not that HA
 selection or proof that voice capture is active. Existing settings are not
 migrated or rewritten by viewing the page or saving sensitivity.
+
+With microWakeWord selected, `/wake-word/models` reports only bundled `alexa`
+and no custom folders. Selecting an ExecuTorch custom folder or staging files
+returns `400`; `{"model":"alexa"}` (or empty) selects its bundled model without
+changing the retained ExecuTorch selection. The following owner-staged model
+API applies to ExecuTorch only.
 
 #### Owner-staged wake models
 

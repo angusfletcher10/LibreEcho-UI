@@ -117,6 +117,13 @@ int le_wake_worker_set_threshold(
  * Success discards old queued/partial PCM and decoder history; failure keeps
  * the current engine. A timed-out load cannot publish a late replacement. */
 int le_wake_worker_reload(struct le_wake_worker *worker);
+/* Transactional engine/model replacement on the single inference thread. */
+int le_wake_worker_reload_selected(struct le_wake_worker *worker,
+    const char *engine, const char *directory);
+int le_wake_worker_start_selected(struct le_wake_worker *worker,
+    const char *engine, const char *directory, unsigned int threads,
+    float threshold, const char *second, const char *second_name,
+    le_wake_event_callback callback, void *opaque);
 
 /* Safe live observation; ages are monotonic and -1 until inference advances. */
 int le_wake_worker_health(struct le_wake_worker *worker, int *inference_age_ms);

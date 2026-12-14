@@ -17,6 +17,7 @@ int main(void)
  assert(le_wake_age_ms(UINT64_MAX,1)==INT_MAX);
  reply="{\"enabled\":true,\"model_status\":\"loaded\"}";
  assert(wake(NULL,&w)==LE_OK && !w.health_available);
+ assert(!strcmp(w.wake_engine,"executorch"));
  assert(!strcmp(le_wake_diagnostic(&w,LE_OK,0,0),"degraded"));
  reply="{\"enabled\":true,\"model_loaded\":true,\"capture_active\":true,\"processed_frames\":50,\"capture_age_ms\":3,\"inference_active\":true,\"inference_age_ms\":100}";
  assert(wake(NULL,&w)==LE_OK && w.health_available);
@@ -34,8 +35,14 @@ int main(void)
  assert(wake(NULL,&w)==LE_OK && !w.inference_active);
  reply="{\"enabled\":true,\"model_loaded\":true,\"capture_active\":true,\"processed_frames\":-1,\"capture_age_ms\":0,\"inference_active\":true,\"inference_age_ms\":0}";
  assert(wake(NULL,&w)==LE_OK && !w.health_available);
+ assert(!strcmp(w.wake_engine,"executorch"));
  reply="{\"enabled\":true,\"model_loaded\":true,\"capture_active\":true,\"processed_frames\":\"50\",\"capture_age_ms\":0,\"inference_active\":true,\"inference_age_ms\":0}";
  assert(wake(NULL,&w)==LE_OK && !w.health_available);
+ assert(!strcmp(w.wake_engine,"executorch"));
+ reply="{\"enabled\":true,\"wake_engine\":\"executorch\",\"engine_fallback\":true}";
+ assert(wake(NULL,&w)==LE_OK&&w.engine_fallback&&!strcmp(w.wake_engine,"executorch"));
+ reply="{\"enabled\":true,\"wake_engine\":\"microwakeword\",\"sensitivity\":31}";
+ assert(wake(NULL,&w)==LE_OK&&!strcmp(w.wake_engine,"microwakeword")&&w.sensitivity==31);
  puts("wake health: live, stalled, unknown, disabled, muted and invalid evidence: ok");
  return 0;
 }

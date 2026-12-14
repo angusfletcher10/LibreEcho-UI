@@ -3,7 +3,7 @@ wake sensitivity and LED brightness numbers (config category). Real daemon, fake
 audio/wake/led sockets, raw frames. Commands reach the same daemon commands the web
 API uses; values are read back from those daemons, and sensitivity persists to the web config."""
 import json,struct,time,unittest
-from test_esphomed import Daemon,frame,num,receive
+from test_esphomed import Daemon,frame,num,text,receive
 from test_esphomed_led_light import all_fields,float_of,flt,fixed
 
 VOLUME,SENSITIVITY,LED_BRIGHTNESS=40,41,42
@@ -18,7 +18,7 @@ class Settings(Daemon):
   self.adapters['led'].track=self.adapters['wake'].track=self.adapters['audio'].track=True
   self.adapters['led'].status={'brightness':40};self.adapters['wake'].status={'sensitivity':55}
  def subscribe(self):
-  self.hello();self.s.sendall(frame(11));self.listed=[receive(self.s) for _ in range(21)];self.s.sendall(frame(20))
+  self.hello();self.s.sendall(frame(11));self.listed=[receive(self.s) for _ in range(22)];self.s.sendall(frame(20))
  def calls(self,kind,cmd):return [r for r in self.adapters[kind].calls if r['cmd']==cmd]
  def wait_call(self,kind,cmd,seconds=3):
   end=time.monotonic()+seconds
@@ -44,6 +44,25 @@ class Settings(Daemon):
    if t==50:latest[struct.unpack('<I',f[1])[0]]=float_of(f[2]) if 2 in f else None
    return want is not None and all(latest.get(k)==v for k,v in want.items())
   self.read_until(done,seconds);return latest
+
+class WakeEngineSelection(Settings):
+ def test_engine_select_is_listed_and_restores_independent_sensitivity(self):
+  self.subscribe()
+  select=[all_fields(b) for t,b in self.listed if t==52]
+  self.assertEqual(len(select),1)
+  self.assertIn((1,b'wake_engine'),select[0]);self.assertIn((6,b'executorch'),select[0]);self.assertIn((6,b'microwakeword'),select[0]);self.assertIn((8,1),select[0])
+  self.s.sendall(number_command(SENSITIVITY,67))
+  self.number_states(3,want={SENSITIVITY:67.0})
+  self.s.sendall(frame(54,fixed(1,44)+text(2,'microwakeword')))
+  self.assertEqual(self.wait_call('wake','set_engine'),{'wake_engine':'microwakeword'})
+  self.number_states(3,want={SENSITIVITY:50.0})
+  self.s.sendall(number_command(SENSITIVITY,31));self.number_states(3,want={SENSITIVITY:31.0})
+  saved=json.loads(self.config.read_text());self.assertEqual(saved['wake_engine'],'microwakeword');self.assertEqual(saved['executorch_sensitivity'],67);self.assertEqual(saved['microwakeword_sensitivity'],31)
+  self.adapters['wake'].calls.clear()
+  self.s.sendall(frame(54,fixed(1,44)+text(2,'executorch')))
+  self.assertEqual(self.wait_call('wake','set_engine'),{'wake_engine':'executorch'})
+  latest=self.number_states(3,want={SENSITIVITY:67.0});self.assertEqual(latest.get(SENSITIVITY),67.0)
+  self.assertEqual(json.loads(self.config.read_text())['wake_sensitivity'],67)
 
 class SettingsEntities(Settings):
  def test_entities_are_listed_in_config_category(self):

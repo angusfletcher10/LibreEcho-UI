@@ -123,6 +123,28 @@ Each service reads its section at startup. To change:
 
 ### Wake Word Model and Threshold
 
+During installer provisioning or first-run setup, choose **openWakeWord
+(ExecuTorch)** or **microWakeWord (TFLite Micro)** (new install default).
+Both use the bundled Alexa phrase locally. To switch later, open **Wake Word**,
+choose an engine, adjust its sensitivity and save. Sensitivity values need not
+produce equivalent detection rates across engines. The engine choice is separate
+from the speech recognition provider. This is a draft 0.15 default pending the
+Biscuit hardware acceptance gate, not a production-acceptance claim. Existing
+configurations without `wake_engine` retain ExecuTorch and their saved sensitivity;
+fresh defaults select microWakeWord at sensitivity 50. Each engine keeps its own
+sensitivity. A missing/invalid microWakeWord model falls back to ExecuTorch at
+startup; an unsuccessful live switch retains the previous engine.
+
+The microWakeWord runtime and model validation are adapted from TomGrozev's
+[UI PR #592](https://github.com/aslater3/LibreEcho-UI/pull/592), reviewed at
+`72b573a882fc4e2df357670b0db8ecd70b6119e7`, including saturating quantization and
+the listening-ring link fix. NickJLange's ExecuTorch work from UI PR #629 remains
+available unchanged as the selectable openWakeWord backend. Unlike #592, this
+integration does not remove ExecuTorch, migrate/delete owner model folders, or
+replace their three-file upload contract with TFLite. microWakeWord currently
+exposes only its bundled Alexa JSON/TFLite pair; custom microWakeWord uploads and
+second wake-word selection are not exposed by this integration.
+
 These persist in `/data`, so they survive reboot and OTA.
 
 - **Threshold**: set `wake_sensitivity` (0-100) in the web UI or with

@@ -13,6 +13,8 @@ PAYLOAD=${PAYLOAD:-/data/libreecho/features/wakeword/payload.squashfs}
 RUNTIME_ROOT=${RUNTIME_ROOT:-/run/libreecho/features/wakeword/root}
 DAEMON=${DAEMON:-$RUNTIME_ROOT/usr/local/sbin/libreecho-waked}
 MODEL_ROOT=${MODEL_ROOT:-$RUNTIME_ROOT/usr/local/share/libreecho/openwakeword}
+MWW_MODEL_ROOT=${MWW_MODEL_ROOT:-$RUNTIME_ROOT/usr/local/share/libreecho/openwakeword/microwakeword/alexa}
+WEB_CONFIG=${WEB_CONFIG:-/data/libreecho/config/web-config.json}
 PIDFILE=${PIDFILE:-/var/run/libreecho-waked.pid}
 LOGFILE=${LOGFILE:-/var/log/libreecho-waked.log}
 SOCKET=${SOCKET:-/run/libreecho/wakeword.sock}
@@ -260,7 +262,7 @@ start_service() {
         SECOND_ARG="--second-model-dir $SECOND_MODEL_ROOT"
         model_note "listening for a second wake word from $SECOND_MODEL_ROOT"
     fi
-    ARGS=${ARGS:---foreground --socket $SOCKET --mic-socket $MIC_SOCKET $AEC_REFERENCE_ARG --model-dir $MODEL_ROOT --wake-threads 1 --vad-floor-rms $VAD_FLOOR_RMS $DUMP_ARG $SECOND_ARG}
+    ARGS=${ARGS:---foreground --socket $SOCKET --mic-socket $MIC_SOCKET $AEC_REFERENCE_ARG --model-dir $MODEL_ROOT --mww-model-dir $MWW_MODEL_ROOT --config $WEB_CONFIG --wake-threads 1 --vad-floor-rms $VAD_FLOOR_RMS $DUMP_ARG $SECOND_ARG}
     launch_daemon
     # waked exits at startup when it cannot load its models. Only a custom
     # model gets this check, and a failure restarts on the stock model.

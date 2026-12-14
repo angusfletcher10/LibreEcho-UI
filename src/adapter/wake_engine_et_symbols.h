@@ -1,0 +1,9 @@
+/* Private ABI for the dual-engine link; standalone ET builds are unchanged. */
+#define le_wake_engine le_wake_et_engine
+#define le_wake_engine_create le_wake_et_engine_create
+#define le_wake_engine_create_words le_wake_et_engine_create_words
+#define le_wake_engine_word_count le_wake_et_engine_word_count
+#define le_wake_engine_feed_words le_wake_et_engine_feed_words
+#define le_wake_engine_feed le_wake_et_engine_feed
+#define le_wake_engine_last_inference_us le_wake_et_engine_last_inference_us
+#define le_wake_engine_destroy le_wake_et_engine_destroy

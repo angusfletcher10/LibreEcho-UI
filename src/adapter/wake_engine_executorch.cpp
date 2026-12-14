@@ -16,6 +16,9 @@
  * features.  The word classifier is read from the folder's ONNX file and run
  * by WakeClassifier, so owner-trained models keep working unchanged.
  */
+#ifdef LE_WAKE_DUAL_ENGINE
+#include "wake_engine_et_symbols.h"
+#endif
 #include "wake_engine.h"
 #include "wake_classifier.h"
 #include "wake_mel.h"

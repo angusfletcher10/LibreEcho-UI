@@ -84,6 +84,7 @@
         <div class="form-card">
           <label><span>Hostname</span><input id="setup-hostname" maxlength="63" pattern="[A-Za-z0-9][A-Za-z0-9-]{0,62}" required><small>Letters, numbers and hyphens; used at <strong id="hostname-preview">libreecho.local</strong>.</small></label>
           <label class="range-label"><span>Initial volume <output id="volume-output">64%</output></span><input id="setup-volume" type="range" min="0" max="100" value="64"></label>
+          <label><span>Wake word engine</span><select id="setup-engine"><option value="executorch">openWakeWord (ExecuTorch)</option><option value="microwakeword" selected>microWakeWord (TFLite Micro, default)</option></select><small>Both listen locally for Alexa. You can change engines later in Wake Word settings.</small></label>
           <label><span>Wake word</span><select id="setup-wake"><option>Alexa</option></select><small>This image currently includes the Alexa wake model.</small></label>
           <label class="range-label"><span>Wake-word sensitivity <output id="sensitivity-output">68%</output></span><input id="setup-sensitivity" type="range" min="0" max="100" value="68"></label>
           <label><span>Time zone</span><select id="setup-timezone"></select><small>Taken from this browser; used for night mode and the spoken clock. You can change it, or let Home Assistant set it, in Device settings.</small></label>
@@ -156,6 +157,6 @@
       </footer>
     </section>
   </main>
-  <script src="/js/setup.js?rev=3"></script>
+  <script src="/js/setup.js?rev=5"></script>
 </body>
 </html>

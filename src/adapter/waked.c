@@ -17,6 +17,7 @@
 
 #include "wake_health.h"
 #include <errno.h>
+#include <math.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -73,6 +74,11 @@ struct waked_config {
     /* Optional second wake word: a model folder whose classifier runs on the
      * first model's features. Its folder name is the word's name. */
     const char *second_model_directory;
+#ifdef LE_WAKE_DUAL_ENGINE
+    const char *engine;
+    const char *mww_directory;
+    const char *config_path;
+#endif
 };
 
 struct waked_ipc {
@@ -84,6 +90,12 @@ struct waked_ipc {
     unsigned int clap_count;
     unsigned int smoke_alarm_count;
     int sensitivity;
+#ifdef LE_WAKE_DUAL_ENGINE
+    const struct waked_config *config;
+    char engine[32];
+    int engine_fallback;
+    int engine_sensitivity[2];
+#endif
     struct le_wake_event last_event;
     /* The phrase and model name of the model this process runs. */
     char wake_phrase[LE_WAKE_MODEL_NAME_MAX];
@@ -116,6 +128,41 @@ struct waked_metrics {
     int playback_active;
     unsigned int vad_floor_rms;
 };
+
+#ifdef LE_WAKE_DUAL_ENGINE
+/* Read the same persisted field as the API; absent legacy fields mean ET.
+ * Runtime switches use this only when the caller did not send an engine. */
+static int configured_engine(const struct waked_config *config, char out[32], int sensitivities[2])
+{
+    char document[32769];
+    FILE *file;
+    size_t length;
+    int result;
+    snprintf(out, 32, "%s", config->engine);
+    file = fopen(config->config_path, "rb");
+    if (!file) return errno == ENOENT ? 0 : -1;
+    length = fread(document, 1, sizeof(document) - 1, file);
+    result = ferror(file) || !feof(file);
+    fclose(file);
+    document[length] = '\0';
+    if (result || !json_valid_object(document, length) ||
+        json_duplicate_key(document, length, "wake_engine")) return -1;
+    result = json_get_string_top_level(document, "wake_engine", out, 32);
+    if (result < 0 || (strcmp(out, "executorch") && strcmp(out, "microwakeword"))) return -1;
+    {
+        const char *keys[] = { "executorch_sensitivity", "microwakeword_sensitivity", "wake_sensitivity" };
+        unsigned int i;
+        for (i = 0; i < 3; ++i) {
+            long long value = 0;
+            result = json_get_int64_top_level(document, keys[i], &value);
+            if (result < 0 || json_duplicate_key(document, length, keys[i]) ||
+                (result > 0 && (value < 0 || value > 100))) return -1;
+            if (result > 0) sensitivities[i < 2 ? i : (unsigned int)!strcmp(out, "microwakeword")] = (int)value;
+        }
+    }
+    return 0;
+}
+#endif
 
 static volatile sig_atomic_t running = 1;
 
@@ -656,6 +703,9 @@ static void handle_control_client(
             "\"clap_enabled\":%s,\"clap_count\":%u,"
             "\"smoke_alarm_enabled\":%s,\"smoke_alarm_count\":%u,"
             "\"nearest_answers\":%s,"
+#ifdef LE_WAKE_DUAL_ENGINE
+            "\"wake_engine\":\"%s\",\"engine_fallback\":%s,"
+#endif
             "\"model\":\"%s\"}",
             ipc->wake_phrase,
             model_loaded ? "loaded" : "unavailable", ipc->sensitivity, ipc->detected_count,
@@ -670,6 +720,9 @@ static void handle_control_client(
             ipc->smoke_alarm.enabled ? "true" : "false",
             ipc->smoke_alarm_count,
             arbitration,
+#ifdef LE_WAKE_DUAL_ENGINE
+            ipc->engine, ipc->engine_fallback ? "true" : "false",
+#endif
             ipc->wake_model);
         (void)respond(client_fd, id, 1, status);
     } else if (!strcmp(command, "subscribe")) {
@@ -726,24 +779,74 @@ static void handle_control_client(
                           "invalid sensitivity");
         else {
             ipc->sensitivity = sensitivity;
+#ifdef LE_WAKE_DUAL_ENGINE
+            ipc->engine_sensitivity[!strcmp(ipc->engine, "microwakeword")] = sensitivity;
+#endif
             (void)respond(client_fd, id, 1, "{}");
         }
-    } else if (!strcmp(command, "set_word")) {
+    } else if (!strcmp(command, "set_word")
+#ifdef LE_WAKE_DUAL_ENGINE
+               || !strcmp(command, "set_engine")
+#endif
+    ) {
         char word[16];
         size_t length = args ? strnlen(args, LE_ADAPTER_MSG_MAX) : 0;
 
         if (!args || length == LE_ADAPTER_MSG_MAX ||
             !json_valid_object(args, length) ||
             json_duplicate_key(args, length, "word") ||
-            json_get_string_top_level(args, "word", word, sizeof(word)) != 1 ||
+#ifdef LE_WAKE_DUAL_ENGINE
+            (!strcmp(command, "set_word") &&
+#endif
+            (json_get_string_top_level(args, "word", word, sizeof(word)) != 1 ||
             (strcmp(word, "Alexa") && strcmp(word, "alexa")))
+#ifdef LE_WAKE_DUAL_ENGINE
+            )
+#endif
+            )
             (void)respond(client_fd, id, 0,
                           "only the Alexa development model is installed");
 #ifdef LE_WAKE_ENGINE_ONNX
+#ifdef LE_WAKE_DUAL_ENGINE
+        else {
+            char engine[32];
+            int explicit_engine = json_get_string_top_level(args, "wake_engine", engine, sizeof(engine));
+            if (!explicit_engine) snprintf(engine, sizeof(engine), "%s", ipc->engine);
+            const char *directory;
+            if (explicit_engine < 0 || json_duplicate_key(args, length, "wake_engine") ||
+                (!strcmp(command, "set_engine") && explicit_engine != 1) ||
+                (strcmp(engine, "executorch") && strcmp(engine, "microwakeword"))) {
+                (void)respond(client_fd, id, 0, "invalid wake engine");
+            } else {
+                directory = !strcmp(engine, "microwakeword")
+                    ? ipc->config->mww_directory : ipc->config->model_directory;
+                if (le_wake_worker_reload_selected(wake_worker, engine, directory) < 0) {
+                    ipc->engine_fallback = 1;
+                    fprintf(stderr, "waked: failed to load %s; retaining %s\n", engine, ipc->engine);
+                    (void)respond(client_fd, id, 0, "wake engine load failed; previous engine retained");
+                } else {
+                    snprintf(ipc->engine, sizeof(ipc->engine), "%s", engine);
+                    if (!strcmp(engine, "microwakeword")) {
+                        snprintf(ipc->wake_phrase, sizeof(ipc->wake_phrase), "Alexa");
+                        snprintf(ipc->wake_model, sizeof(ipc->wake_model), "alexa");
+                    } else {
+                        (void)le_wake_model_label(directory, ipc->wake_phrase, sizeof(ipc->wake_phrase),
+                            ipc->wake_model, sizeof(ipc->wake_model));
+                    }
+                    ipc->sensitivity = ipc->engine_sensitivity[!strcmp(engine, "microwakeword")];
+                    (void)le_wake_worker_set_threshold(wake_worker, sensitivity_threshold(ipc->sensitivity));
+                    ipc->engine_fallback = 0;
+                    fprintf(stderr, "waked: active engine %s\n", ipc->engine);
+                    (void)respond(client_fd, id, 1, "{}");
+                }
+            }
+        }
+#else
         else if (le_wake_worker_reload(wake_worker) < 0)
             (void)respond(client_fd, id, 0, "wake model reload failed");
         else
             (void)respond(client_fd, id, 1, "{}");
+#endif
 #else
         else
             (void)respond(client_fd, id, 0, "wake model runtime unavailable");
@@ -926,6 +1029,35 @@ static const char *wake_second_name(const char *directory)
     return slash ? slash + 1 : directory;
 }
 
+#ifdef LE_WAKE_DUAL_ENGINE
+static int start_selected_worker(const struct waked_config *config,
+    struct waked_ipc *ipc, struct le_wake_worker *worker,
+    const char *second_path, const char *second_name,
+    le_wake_event_callback callback, void *opaque)
+{
+    if (le_wake_worker_start_selected(worker, ipc->engine,
+            !strcmp(ipc->engine, "microwakeword") ? config->mww_directory : config->model_directory,
+            config->wake_threads, sensitivity_threshold(ipc->sensitivity),
+            !strcmp(ipc->engine, "executorch") ? second_path : NULL,
+            !strcmp(ipc->engine, "executorch") ? second_name : NULL,
+            callback, opaque) < 0) {
+        if (strcmp(ipc->engine, "microwakeword")) return -1;
+        fprintf(stderr, "waked: microWakeWord unavailable; falling back to executorch\n");
+        snprintf(ipc->engine, sizeof(ipc->engine), "executorch");
+        ipc->engine_fallback = 1;
+        ipc->sensitivity = ipc->engine_sensitivity[0];
+        if (le_wake_worker_start_selected(worker, "executorch", config->model_directory,
+                config->wake_threads, sensitivity_threshold(ipc->sensitivity), second_path, second_name,
+                callback, opaque) < 0) return -1;
+    }
+    if (!strcmp(ipc->engine, "microwakeword")) {
+        snprintf(ipc->wake_phrase, sizeof(ipc->wake_phrase), "Alexa");
+        snprintf(ipc->wake_model, sizeof(ipc->wake_model), "alexa");
+    }
+    return 0;
+}
+#endif
+
 static int run_waked(const struct waked_config *config)
 {
     struct le_voice_reference reference;
@@ -974,6 +1106,17 @@ static int run_waked(const struct waked_config *config)
     le_wake_led_init(&ipc.led, config->led_socket);
     ipc.sensitivity =
         threshold_sensitivity(config->wake_threshold);
+#ifdef LE_WAKE_DUAL_ENGINE
+    ipc.config = config;
+    ipc.engine_sensitivity[0] = ipc.sensitivity;
+    ipc.engine_sensitivity[1] = 50;
+    if (configured_engine(config, ipc.engine, ipc.engine_sensitivity) < 0) {
+        fprintf(stderr, "waked: invalid wake_engine setting; falling back to executorch\n");
+        snprintf(ipc.engine, sizeof(ipc.engine), "executorch");
+        ipc.engine_fallback = 1;
+    }
+    ipc.sensitivity = ipc.engine_sensitivity[!strcmp(ipc.engine, "microwakeword")];
+#endif
     for (i = 0; i < MAX_WAKE_SUBSCRIBERS; ++i)
         ipc.subscribers[i] = -1;
     for (i = 0; i < MAX_AUDIO_SUBSCRIBERS; ++i)
@@ -1027,12 +1170,17 @@ static int run_waked(const struct waked_config *config)
             second_path = second_classifier;
             fprintf(stderr, "waked: second wake word %s\n", second_name);
         }
+#ifdef LE_WAKE_DUAL_ENGINE
+        if (start_selected_worker(config, &ipc, &wake_worker, second_path, second_name,
+                wake_event_received, &ipc) < 0) goto out;
+#else
         if (le_wake_worker_start_words(
                 &wake_worker, config->model_directory,
                 config->wake_threads, config->wake_threshold,
                 second_path, second_name,
                 wake_event_received, &ipc) < 0)
             goto out;
+#endif
     }
     if (le_wake_worker_set_near_miss(
             &wake_worker, WAKE_NEAR_MISS_FLOOR,
@@ -1056,7 +1204,9 @@ static int run_waked(const struct waked_config *config)
             "waked: running (16 kHz, frame=10 ms, AEC tail=200 ms, "
             "preroll=3 s, vad-floor=%u RMS, wake=%s)\n",
             config->vad_floor_rms,
-#ifdef LE_WAKE_ENGINE_ONNX
+#ifdef LE_WAKE_DUAL_ENGINE
+            ipc.engine
+#elif defined(LE_WAKE_ENGINE_ONNX)
             LE_WAKE_ENGINE_LABEL
 #else
             "disabled"
@@ -1228,6 +1378,9 @@ int main(int argc, char **argv)
         LE_VOICE_VAD_DEFAULT_FLOOR_RMS,
         WAKE_ACCEPT_THRESHOLD,
         NULL
+#ifdef LE_WAKE_DUAL_ENGINE
+        , "executorch", "/usr/local/share/libreecho/openwakeword/microwakeword/alexa", DEFAULT_WEB_CONFIG
+#endif
     };
     int i;
 
@@ -1245,6 +1398,15 @@ int main(int argc, char **argv)
         } else if (!strcmp(argv[i], "--reference-socket") &&
                    i + 1 < argc) {
             config.reference_socket = argv[++i];
+#ifdef LE_WAKE_DUAL_ENGINE
+        } else if (!strcmp(argv[i], "--engine") && i + 1 < argc) {
+            config.engine = argv[++i];
+            if (strcmp(config.engine, "executorch") && strcmp(config.engine, "microwakeword")) return 2;
+        } else if (!strcmp(argv[i], "--mww-model-dir") && i + 1 < argc) {
+            config.mww_directory = argv[++i];
+        } else if (!strcmp(argv[i], "--config") && i + 1 < argc) {
+            config.config_path = argv[++i];
+#endif
         } else if (!strcmp(argv[i], "--model-dir") &&
                    i + 1 < argc) {
             config.model_directory = argv[++i];
@@ -1262,7 +1424,7 @@ int main(int argc, char **argv)
             char *end = NULL;
             float threshold = strtof(argv[++i], &end);
 
-            if (!end || *end != '\0' ||
+            if (!end || *end != '\0' || !isfinite(threshold) ||
                 threshold <= 0.0f || threshold >= 1.0f) {
                 fprintf(stderr, "waked: invalid wake threshold\n");
                 return 2;
@@ -1318,6 +1480,9 @@ int main(int argc, char **argv)
                     "[--mic-socket PATH] "
                     "[--reference-socket PATH] "
                     "[--model-dir PATH] [--wake-threads 1..4] "
+#ifdef LE_WAKE_DUAL_ENGINE
+                    "[--engine executorch|microwakeword] [--mww-model-dir PATH] [--config PATH] "
+#endif
                     "[--vad-floor-rms 1..16384] "
                     "[--wake-threshold 0..1] "
                     "[--second-model-dir PATH] "

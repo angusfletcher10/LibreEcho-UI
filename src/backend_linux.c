@@ -1983,6 +1983,9 @@ static int wake(struct le_backend *b, struct le_wake_word_state *o)
     if (rc != LE_OK) return rc;
     memset(o, 0, sizeof(*o));
     if (json_get_bool(response, "enabled", &v) > 0) { o->enabled = v; found = 1; }
+    snprintf(o->wake_engine,sizeof(o->wake_engine),"executorch");
+    (void)json_get_string(response,"wake_engine",o->wake_engine,sizeof(o->wake_engine));
+    (void)json_get_bool(response,"engine_fallback",&o->engine_fallback);
     if (json_get_string(response, "wake_word", o->wake_word, sizeof(o->wake_word)) > 0) found = 1;
     if (json_get_string(response, "model_status", o->model_status, sizeof(o->model_status)) > 0) found = 1;
     if (json_get_int(response, "sensitivity", &v) > 0) { o->sensitivity = v; found = 1; }
@@ -2004,6 +2007,8 @@ static int wake(struct le_backend *b, struct le_wake_word_state *o)
     }
     return found ? LE_OK : LE_IO;
 }
+
+static int wake_engine_set(struct le_backend*b,const char*engine){char args[80];(void)b;snprintf(args,sizeof(args),"{\"wake_engine\":\"%s\"}",engine);return adapter_json_command(LE_ADAPTER_WAKEWORD_SOCK,"set_engine",args);}
 
 static int wake_set(struct le_backend *b, const char *word)
 {
@@ -3686,7 +3691,7 @@ static const struct le_backend_ops ops = {
     do_not_disturb,
     owner_eq, speaker_boost,
     led_listening_direction,
-    duck_percent
+    duck_percent, wake_engine_set
 };
 
 int le_linux_create(struct le_backend *b, const char *cfg)

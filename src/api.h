@@ -1,6 +1,7 @@
 #ifndef LE_API_H
 #define LE_API_H
 #include "backend.h"
+#include "config_store.h"
 #include "auth.h"
 #include "event_bus.h"
 #include "peer_auth.h"
@@ -36,6 +37,7 @@ struct api_response{int status;char type[64];char body[LE_API_RESPONSE_BYTES];si
 /* Room the installer needs beside the package it is unpacking. */
 #define LE_UPDATE_STAGE_MARGIN_BYTES (4u * 1024u * 1024u)
 struct api_context{char tls_dir[320];struct le_backend*backend;int do_not_disturb;struct le_event_bus events;struct le_auth_db auth;int dev_controls,allow_insecure_lan,setup_completed,setup_failure_stage,privacy_local_only,privacy_audio_retention,privacy_telemetry,privacy_crash_reports,privacy_active_ping,privacy_log_hours,privacy_audio_retention_hours,privacy_audio_max_mb,net_ssh,net_api_lan;unsigned integrations,auth_failures;time_t auth_window_started,auth_blocked_until;char privacy_audio_mode[8],privacy_audio_remote_url[256];/* Where the owner's Home Assistant lives, for the web UI's "Set up in Home Assistant" link. */char home_assistant_url[200];/* Button press cues, on by default: the buttons are on top of the device where the ring cannot be seen, so silence reads as a dead button. *//* Action button: which behaviour, and how bright its ring flash is. Only one behaviour is implemented; the rest are placeholders so the choice is visible before the wiring exists. */int button_mute_brightness;char button_action[24];/* What a long press of the action button does (#372): an action name, or "same" (the default) for no separate long press. */char button_action_long[24];/* Sounds the action button rotates through, comma-separated, in play order. Curated in the UI so a press walks only what is switched on. */char button_action_sounds[192];int button_action_brightness;int button_tones;const char*buttond_status_path;char button_short[32],button_long[32],auth_token[192],allowed_origin[256],csrf_token[65],config_path[384],users_path[384];char voice_pipeline_mode[24],voice_pipeline_previous_mode[24],stt_wyoming_uri[320],stt_wyoming_model[128],tts_wyoming_uri[320],tts_wyoming_voice[128];int voice_pipeline_previous_valid,stt_max_utterance_ms,stt_end_silence_ms,stt_vad_floor_rms;/* Noise suppression on the speech sent to the assistant (#401); off by default. */int voice_noise_suppression;/* Appearance (#188), cosmetic and public: "classic"|"setup" and ""|"dark"|"light" ("" = not chosen on the device). */char ui_theme[8],color_mode[8];/* Optional free-text room this device is in (#64): told to the assistant and offered to Home Assistant as the suggested area. Empty means unset. */char room[49];/* LibreEcho News (#121): off until the owner turns it on, since it contacts the network on its own. */int news_enabled;char timezone[64];/* Time zone picker (#371): the IANA name shown again in the picker ("" when unknown) and who sets the zone, "manual" or "home_assistant". */char timezone_name[64],timezone_source[16];int feature_simulation;int feature_https,feature_acoustic_events,https_port;char https_cert[384];
+struct le_wake_config wake_config;int wake_config_dirty;
 char configured_wake_word[LE_TEXT];int configured_wake_sensitivity,configured_wake_valid;
 #ifdef LE_RADIO_API
 /* Smart Home Hub (Lidar): "off", "zigbee" or "thread", and the TCP port the
@@ -101,6 +103,7 @@ size_t le_update_max_upload_bytes(void);
  * delivered document is validated by the same code as a wizard submission.
  * There is one definition of each, and it is the one the wizard hits.
  */
+int api_apply_wake_configuration(struct api_context*,const char*,const char*);
 int api_valid_hostname(const char*);
 int api_valid_wifi_security(const char*);
 /* The sole completion authority, written by the setup transaction and by a

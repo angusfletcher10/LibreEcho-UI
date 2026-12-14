@@ -37,5 +37,32 @@ async function check(word,enabled=true){
 (async()=>{
  for(const word of ['Alexa','alexa','LibreEcho','Computer','Echo','Custom model','Other <word>',''])await check(word);
  await check('Alexa',false);
+ const elements={'#wake-engine':{value:'executorch'},'#sensitivity':{value:71,oninput(){}},'#save-wake':{},'#wake-test':{}};
+ let saved;
+ const ctx={content:{},state:{},esc,api:async()=>({wake_engine:'executorch',sensitivity:71,microwakeword_sensitivity:42}),
+  $:id=>elements[id],panel:(_,body)=>body,range:()=>'',saveButton:()=>'',action:()=>'',bindRange(){},bindDirty(){},
+  mutate:(path,data)=>{assert.equal(path,'/wake-word');saved=data}};
+ vm.runInNewContext(page,ctx);await ctx.wakePage();
+ assert.match(ctx.content.innerHTML,/id="wake-engine".*value="microwakeword"/);
+ const change=value=>{elements['#wake-engine'].value=value;elements['#wake-engine'].onchange()};
+ change('microwakeword');assert.equal(elements['#sensitivity'].value,42);
+ elements['#sensitivity'].value=45;change('executorch');assert.equal(elements['#sensitivity'].value,71);
+ change('microwakeword');elements['#save-wake'].onclick();
+ assert.deepEqual({...saved},{wake_engine:'microwakeword',sensitivity:45});
+ const wizard=fs.readFileSync('web/js/setup.js','utf8');
+ const html=fs.readFileSync('web/setup.html','utf8');
+ assert.match(html,/id="setup-engine"><option value="executorch".*value="microwakeword"/);
+ const fields={},field=id=>fields[id]??={value:''};
+ const setupCtx={document:{querySelector:field},sessionStorage:{getItem:()=>null}};
+ vm.runInNewContext(wizard.slice(0,wizard.indexOf('function setupAddress(')),setupCtx);
+ setupCtx.renderFirmware=()=>{};
+ setupCtx.applyCurrent({hostname:'echo',wake_word:'Alexa',wake_sensitivity:54});
+ assert.equal(field('#setup-engine').value,'executorch');
+ field('#setup-engine').value='microwakeword';setupCtx.review();
+ assert.match(field('#setup-review').innerHTML,/microWakeWord/);
+ const payload=vm.runInContext('setup.data',setupCtx);
+ assert.equal(payload.wake_engine,'microwakeword');assert.equal(payload.wake_sensitivity,54);
+ field('#setup-engine').value='executorch';setupCtx.applyCurrent(payload);
+ assert.equal(field('#setup-engine').value,'microwakeword');
  console.log('wake UI: truthful read-only label, no unsupported selection, sensitivity-only save preserves word/enablement: ok');
 })().catch(error=>{console.error(error);process.exitCode=1});

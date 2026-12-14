@@ -4068,13 +4068,16 @@
      }
     }
    },
+  "/setup/current": {
+   "get": {"tags":["Setup"],"summary":"Read current setup preferences","description":"Read-only alias of GET /setup; includes wake_engine and wake_sensitivity.","responses":{"200":{"$ref":"#/components/responses/Success"}}}
+  },
   "/setup": {
    "get": {
     "tags": [
      "Setup"
     ],
     "summary": "Read first-boot setup state",
-    "description": "Returns safe initial values, boot-time owner-local firmware import state, live wlan0 registration, and whether first-boot setup is complete. Wi-Fi credentials are never returned.",
+    "description": "Returns safe initial values, boot-time owner-local firmware import state, live wlan0 registration, and whether first-boot setup is complete. Wi-Fi credentials are never returned. Includes persisted wake_engine and wake_sensitivity. GET /setup/current is a read-only alias.",
     "responses": {
      "200": {
       "$ref": "#/components/responses/Success"
@@ -4086,14 +4089,44 @@
      "Setup"
     ],
     "summary": "Complete first-boot AP-mode setup",
-    "description": "Validates and applies hostname, Wi-Fi, audio, wake-word and privacy basics, then requests access-point handoff. Hostname, audio, Wi-Fi and persistence failures return stage-specific errors. After the settings and Wi-Fi commit, the daemon synchronously invokes the no-argument `/usr/local/sbin/libreecho-reconcile-features` helper and waits for `/run/libreecho/startup-ready` before completing setup. Reconciliation or readiness failure returns 503 and leaves setup incomplete; if and only if the optional wake adapter reports not-supported, setup continues and persists wake_word and wake_sensitivity for later restore. Optional timezone (POSIX TZ string) and timezone_name (IANA name) set the device time zone; without them it stays UTC. This one-time operation is rejected after setup completes.",
+    "description": "Validates and applies hostname, Wi-Fi, audio, wake-word and privacy basics, then requests access-point handoff. Hostname, audio, Wi-Fi and persistence failures return stage-specific errors. After the settings and Wi-Fi commit, the daemon synchronously invokes the no-argument `/usr/local/sbin/libreecho-reconcile-features` helper and waits for `/run/libreecho/startup-ready` before completing setup. Reconciliation or readiness failure returns 503 and leaves setup incomplete; if and only if the optional wake adapter reports not-supported, setup continues and persists wake_word and wake_sensitivity for later restore. Optional timezone (POSIX TZ string) and timezone_name (IANA name) set the device time zone; without them it stays UTC. This one-time operation is rejected after setup completes. Optional wake_engine selects executorch (default for legacy configurations) or experimental microwakeword. wake_sensitivity configures only the selected engine; the inactive engine sensitivity is retained. Both engines use Alexa.",
     "parameters": [
      {
       "$ref": "#/components/parameters/Csrf"
      }
     ],
     "requestBody": {
-     "$ref": "#/components/requestBodies/JsonObject"
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "wake_engine": {
+          "type": "string",
+          "enum": [
+           "executorch",
+           "microwakeword"
+          ],
+          "maxLength": 31,
+          "description": "Optional engine choice; legacy configurations default to executorch. New installs select microwakeword."
+         },
+         "wake_sensitivity": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Sensitivity of the selected engine only."
+         },
+         "wake_word": {
+          "type": "string",
+          "enum": [
+           "Alexa"
+          ]
+         }
+        }
+       }
+      }
+     }
     },
     "responses": {
      "200": {
@@ -5201,7 +5234,7 @@
      "Wake word"
     ],
     "summary": "Read wake-word state",
-    "description": "Returns available wake-word state. On images without the wake-word service, the 200 response contains data.available=false and data.unavailable=true. Available states include read-only WakeHealth fields. A loaded model alone does not prove live capture or inference.",
+    "description": "Returns wake_engine and independent executorch_sensitivity and microwakeword_sensitivity even when the wake service is unavailable. sensitivity is the active engine value; health fields describe the running adapter, not merely configured models.",
     "responses": {
      "200": {
       "description": "Available wake state with health fields, or explicitly unavailable service",
@@ -5266,19 +5299,62 @@
     "tags": [
      "Wake word"
     ],
-    "summary": "Update wake detection sensitivity",
-    "description": "The web UI sends sensitivity only and displays the adapter-reported wake word read-only. The bundled on-device model is Alexa; existing wake_word requests reach the adapter, which accepts Alexa/alexa and rejects unsupported model names. There is no custom model upload or phrase-selection flow. Custom STT/TTS settings do not change the wake model; Home Assistant native wake selection is stored separately as esphome_active_wake_word.",
+    "summary": "Select wake engine and sensitivity",
+    "description": "Persist wake_engine (microwakeword on new installs) and optional active sensitivity (0-100). Switching without sensitivity restores that engine's independent saved value. wake_word, if supplied, must be Alexa. Unknown engines, duplicate fields, invalid types and out-of-range values are rejected before applying settings. Engine changes require compatible installed models; failures do not silently fall back.",
     "parameters": [
      {
       "$ref": "#/components/parameters/Csrf"
      }
     ],
     "requestBody": {
-     "$ref": "#/components/requestBodies/JsonObject"
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "wake_engine": {
+          "type": "string",
+          "enum": [
+           "executorch",
+           "microwakeword"
+          ],
+          "default": "microwakeword",
+          "maxLength": 31,
+          "description": "ExecuTorch or microWakeWord (new install default). Both use Alexa; engine and model formats are not interchangeable."
+         },
+         "sensitivity": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+         },
+         "wake_word": {
+          "type": "string",
+          "enum": [
+           "Alexa"
+          ]
+         },
+         "executorch_sensitivity": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+         },
+         "microwakeword_sensitivity": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+         }
+        }
+       }
+      }
+     }
     },
     "responses": {
      "200": {
       "$ref": "#/components/responses/Success"
+     },
+     "400": {
+      "$ref": "#/components/responses/Error"
      }
     }
    }
@@ -6591,6 +6667,35 @@
      "processed_frames": {
       "type": "integer",
       "minimum": 0
+     },
+     "wake_engine": {
+      "type": "string",
+      "enum": [
+       "executorch",
+       "microwakeword"
+      ],
+      "default": "microwakeword",
+      "maxLength": 31,
+      "description": "ExecuTorch or microWakeWord (new install default). Both use Alexa; engine and model formats are not interchangeable."
+     },
+     "active_wake_engine": {
+      "type": "string",
+      "enum": ["executorch", "microwakeword"],
+      "description": "Engine reported by the running adapter; may differ from configured wake_engine after startup fallback."
+     },
+     "engine_fallback": {
+      "type": "boolean",
+      "description": "Adapter fell back at startup or retained its previous engine after a failed switch."
+     },
+     "executorch_sensitivity": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100
+     },
+     "microwakeword_sensitivity": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100
      }
     },
     "description": "Read-only bounded monotonic capture/inference evidence. Ages -1 are unknown; capture freshness 2000ms, inference freshness 5000ms. Silence is not a stall."

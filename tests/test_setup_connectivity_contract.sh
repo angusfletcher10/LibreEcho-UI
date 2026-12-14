@@ -16,7 +16,7 @@ grep -q "api('/system/reboot'" web/js/setup.js
 grep -q 'only their hashes and sizes locally' web/js/setup.js
 grep -q "fw.error!=='VENDOR_IMPORT_UNKNOWN_COMPATIBLE_SET'" web/js/setup.js
 grep -q 'vendor_firmware' src/api.c
-grep -q 'snprintf(w.wake_word,sizeof(w.wake_word),"LibreEcho")' src/api.c
+grep -q 'snprintf(w.wake_word,sizeof(w.wake_word),"Alexa")' src/api.c
 grep -q 'if(!le_get_wake_word_state(c->backend,&next_wake))w=next_wake' src/api.c
 grep -q 'setup.hardwareReady=!!current.wlan0_registered' web/js/setup.js
 grep -q 'wlan0_registered' src/api.c

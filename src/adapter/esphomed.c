@@ -99,6 +99,9 @@
  * LED brightness are integer 0-100 numbers. Config category. Values are read back from the
  * owning daemons every SETTINGS_POLL_MS so changes made in the web UI reach HA too. */
 #define WAKE_SWITCH_KEY 43U
+#define WAKE_ENGINE_KEY 44U
+#define JOB_WAKE_ENGINE 18
+#define JOB_WAKE_ENGINE_SENSITIVITY 19
 #define VOLUME_NUMBER_KEY 40U
 #define SENSITIVITY_NUMBER_KEY 41U
 #define LED_BRIGHTNESS_KEY 42U
@@ -127,8 +130,9 @@ struct state {
  /* HA light state for the LED ring (#395); the device's own indicators are never stored here. */
  int led_on,led_r,led_g,led_b,led_brightness,led_effect,led_dirty;
  /* Settings entities (#396): ledd global brightness and waked sensitivity, read back by status poll. */
+ struct le_wake_config wake_config,wake_pending_config;int wake_pending;
  int led_master,led_master_known,sensitivity,sensitivity_known;uint64_t settings_poll;
- int set_sent_known[4],set_sent_value[4],reply_sent_known,reply_sent;
+ int set_sent_known[5],set_sent_value[5],reply_sent_known,reply_sent;
  char name[32],friendly[64],mac[18];unsigned char psk[32];int provisioned,plaintext,ha_selected,ready,owner,turn,muted,local_mute_gate,privacy,volume,output_muted,restore_volume,radio_state,active_wake,reply_volume,voice_open,server_wake,server_turn;
  uint64_t cancel_guard,control_retry;int control_fd;
  uint64_t now,server_retry,turn_deadline,turn_limit,last_audio_status,last_status_poll,wake_retry,mdns_retry,ring_first,ring_end,capture_next,timer_retry;
@@ -275,16 +279,18 @@ static int setting_now(unsigned i,int *v){switch(i){
  case 0:*v=S.volume;return S.last_audio_status!=0;
  case 1:*v=S.sensitivity;return S.sensitivity_known;
  case 2:*v=S.led_master;return S.led_master_known;
- case 3:*v=S.active_wake;return 1;}
+ case 3:*v=S.active_wake;return 1;
+ case 4:*v=!strcmp(S.wake_config.wake_engine,"microwakeword");return S.wake_config.wake_engine[0]!=0;}
  return 0;}
 static void setting_send(struct client *c,unsigned i){int v=0,known=setting_now(i,&v);unsigned char b[64];struct ep_writer w={b,sizeof b,0,0};
+ if(i==4){ep_fixed32(&w,1,WAKE_ENGINE_KEY);ep_string(&w,2,S.wake_config.wake_engine);if(!known)ep_uint(&w,3,1);(void)send_writer(c,53,&w);return;}
  if(i==3){ep_fixed32(&w,1,WAKE_SWITCH_KEY);ep_uint(&w,2,(unsigned)v);(void)send_writer(c,26,&w);return;}
  ep_fixed32(&w,1,i==0?VOLUME_NUMBER_KEY:i==1?SENSITIVITY_NUMBER_KEY:LED_BRIGHTNESS_KEY);if(known)put_float(&w,2,(float)v);else ep_uint(&w,3,1);(void)send_writer(c,50,&w);}
 /* Reply volume number (#409): state for one client, and broadcast only on change so the 250 ms status polls stay quiet (#396 rule). */
 static void reply_state(struct client *c){unsigned char b[16];struct ep_writer w={b,sizeof b,0,0};float f=(float)S.reply_volume;uint32_t bits;memcpy(&bits,&f,4);if(!S.last_audio_status)return;ep_fixed32(&w,1,REPLY_KEY);ep_fixed32(&w,2,bits);(void)send_writer(c,50,&w);}
 static void reply_sync(void){if(!S.last_audio_status||(S.reply_sent_known&&S.reply_volume==S.reply_sent))return;S.reply_sent_known=1;S.reply_sent=S.reply_volume;for(unsigned k=0;k<CLIENTS;k++)if(S.clients[k].fd>=0&&S.clients[k].states)reply_state(&S.clients[k]);}
 /* Sends a settings entity only when it changed (or was never sent), so the 250 ms status polls stay quiet. */
-static void settings_sync(void){for(unsigned i=0;i<4;i++){int v=0,known=setting_now(i,&v);
+static void settings_sync(void){for(unsigned i=0;i<5;i++){int v=0,known=setting_now(i,&v);
  if(known==S.set_sent_known[i]&&(!known||v==S.set_sent_value[i]))continue;
  S.set_sent_known[i]=known;S.set_sent_value[i]=v;
  for(unsigned k=0;k<CLIENTS;k++)if(S.clients[k].fd>=0&&S.clients[k].states)setting_send(&S.clients[k],i);}reply_sync();}
@@ -532,6 +538,7 @@ static void entities(struct client *c){unsigned char b[768],nested[80];struct ep
   w.length=0;ep_string(&w,1,"last_reply");ep_fixed32(&w,2,TEXT_REPLY_KEY);ep_string(&w,3,"Last reply");ep_string(&w,5,"mdi:message-reply-text");(void)send_writer(c,TEXT_LIST_TYPE,&w);}
  /* ListEntitiesServicesResponse (#397): the user-defined actions, before ListEntitiesDone. */
  services_list(c);
+ w.length=0;ep_string(&w,1,"wake_engine");ep_fixed32(&w,2,WAKE_ENGINE_KEY);ep_string(&w,3,"Wake engine");ep_string(&w,5,"mdi:account-voice");ep_string(&w,6,"executorch");ep_string(&w,6,"microwakeword");ep_uint(&w,8,1);(void)send_writer(c,52,&w);
  (void)send_msg(c,19,NULL,0);
 }
 static void configuration(struct client *c){unsigned char b[256],x[128];struct ep_writer w={b,sizeof b,0,0},n={x,sizeof x,0,0};ep_string(&n,1,"alexa_v0.1");ep_string(&n,2,"Alexa");ep_string(&n,3,"en");ep_bytes(&w,1,x,n.length);if(S.active_wake)ep_string(&w,2,"alexa_v0.1");ep_uint(&w,3,1);(void)send_writer(c,122,&w);}
@@ -549,16 +556,6 @@ static int config_set_string(const char *field,const char *value){char old[16384
  int z=snprintf(out,sizeof out,"%.*s\"%s\"%s",(int)prefix,old,escaped,end);if(z<0||(size_t)z>=sizeof out)return -1;return config_write_atomic(S.config_path,out,(size_t)z);
  }
  end=old+n;while(end>old&&isspace((unsigned char)end[-1]))end--;if(end==old||end[-1]!='}')return -1;prefix=(size_t)(end-old-1);char *q=old+1;while(isspace((unsigned char)*q))q++;int z=snprintf(out,sizeof out,"%.*s%s\"%s\":\"%s\"}\n",(int)prefix,old,*q=='}'?"":",",field,escaped);if(z<0||(size_t)z>=sizeof out)return -1;return config_write_atomic(S.config_path,out,(size_t)z);
-}
-/* Integer twin of config_set_string (#396): replaces an existing top-level number or inserts one.
- * The document is validated first; only a digit run may be replaced, so a string is never overwritten. */
-static int config_set_int(const char *field,int value){char old[16384],out[16384],needle[128],num[16];int n=config_read(S.config_path,old,sizeof old);if(n<0||!json_valid_object(old,(size_t)n)||json_duplicate_key(old,(size_t)n,field))return -1;
- snprintf(num,sizeof num,"%d",value);snprintf(needle,sizeof needle,"\"%s\"",field);char *start=top_field(old,needle),*end;size_t prefix;
- if(start){char *colon=strchr(start+strlen(needle),':');if(!colon)return -1;char *v=colon+1;while(isspace((unsigned char)*v))v++;end=v;while(*end&&*end!=','&&*end!='}'&&!isspace((unsigned char)*end)){if(!isdigit((unsigned char)*end)&&*end!='-')return -1;end++;}if(end==v)return -1;prefix=(size_t)(v-old);
- int z=snprintf(out,sizeof out,"%.*s%s%s",(int)prefix,old,num,end);if(z<0||(size_t)z>=sizeof out)return -1;return config_write_atomic(S.config_path,out,(size_t)z);
- }
- end=old+n;while(end>old&&isspace((unsigned char)end[-1]))end--;if(end==old||end[-1]!='}')return -1;prefix=(size_t)(end-old-1);char *q=old+1;while(isspace((unsigned char)*q))q++;
- int z=snprintf(out,sizeof out,"%.*s%s\"%s\":%s}\n",(int)prefix,old,*q=='}'?"":",",field,num);if(z<0||(size_t)z>=sizeof out)return -1;return config_write_atomic(S.config_path,out,(size_t)z);
 }
 static int provision(struct client *c,const void *p,size_t n){struct ep_reader r;struct ep_field f;unsigned char key[32],b[8];char base64[45];size_t z;int found=0,ok=0;ep_reader_init(&r,p,n);while(ep_next(&r,&f)>0)if(f.number==1){if(found++||f.wire!=2||f.length!=32)return -1;memcpy(key,f.data,32);}if(!found)return -1;
  if(c->mode==1&&!mbedtls_base64_encode((unsigned char*)base64,sizeof base64,&z,key,32)&&z==44){base64[z]=0;if(config_set_string("esphome_noise_key",base64)==0){memcpy(S.psk,key,32);S.provisioned=1;ok=1;}}
@@ -601,13 +598,14 @@ static int wake_set_active(int active){
  if(job(S.wake_path,"set_word","{\"word\":\"Alexa\"}",5,1)<0)return -1;S.active_wake=1;return 0;}
 /* NumberCommandRequest (#396). Integer 0-100 only, as the web API validates; each value goes to the
  * same daemon command the web API uses (set_volume, set_sensitivity, set_brightness). */
+static void wake_settings_refresh(void){char text[16384];struct le_wake_config next;config_wake_defaults(&next);if(config_read(S.config_path,text,sizeof text)>0&&!config_wake_parse(text,"wake_sensitivity",&next))S.wake_config=next;}
 static int number_command(const void *p,size_t n){unsigned key=(unsigned)ep_get_uint(p,n,1,0);uint32_t bits=(uint32_t)ep_get_uint(p,n,2,0);float v;char args[64];int target;
  memcpy(&v,&bits,4);if(!isfinite(v)||v<0.0f||v>100.0f||v!=truncf(v))return -1;target=(int)v;
  switch(key){
  case VOLUME_NUMBER_KEY:snprintf(args,sizeof args,"{\"volume\":%d}",target);if(job(S.audio_path,"set_volume",args,4,target))return -1;
   /* Same LED idle auto-off activity as the web volume change; best effort. */
   (void)job(S.led_path,"activity","{\"source\":\"volume\"}",0,0);return 0;
- case SENSITIVITY_NUMBER_KEY:snprintf(args,sizeof args,"{\"sensitivity\":%d}",target);return job(S.wake_path,"set_sensitivity",args,12,target)?-1:0;
+ case SENSITIVITY_NUMBER_KEY:if(S.wake_pending)return -1;wake_settings_refresh();snprintf(args,sizeof args,"{\"sensitivity\":%d}",target);return job(S.wake_path,"set_sensitivity",args,12,target)?-1:0;
  case REPLY_KEY:snprintf(args,sizeof args,"{\"volume\":%d}",target);return job(S.audio_path,"set_reply_volume",args,JOB_REPLY,target)?-1:0;
  case LED_BRIGHTNESS_KEY:snprintf(args,sizeof args,"{\"brightness\":%d}",target);return job(S.led_path,"set_brightness",args,9,target)?-1:0;
  default:return -1;}
@@ -619,7 +617,7 @@ static int dispatch(unsigned idx,unsigned type,const unsigned char *p,size_t n){
  switch(type){case 7:return send_msg(c,8,NULL,0);case 8:return 0;case 5:if(send_msg(c,6,NULL,0))return -1;c->closing=1;return 0;case 9:device_info(c);return 0;case 11:entities(c);return 0;
  /* The lux state goes once on subscribe, then only from light_poll: all_states() runs on every adapter status change.
   * Only clients whose entity list carried the sensor get it (a late-found sensor waits for the next list). */
- case 20:c->states=1;states_send(c);reply_state(c);for(unsigned i=0;i<4;i++)setting_send(c,i);if(c->light)light_state(c);if(c->level)level_state(c);if(c->led_light)led_state(c);text_states(c);time_request(c);return 0;
+ case 20:c->states=1;states_send(c);reply_state(c);for(unsigned i=0;i<5;i++)setting_send(c,i);if(c->light)light_state(c);if(c->level)level_state(c);if(c->led_light)led_state(c);text_states(c);time_request(c);return 0;
  case 37:time_response(p,n);return 0;
  /* LightCommandRequest (#395): HA sets the LED ring light; device indicators keep priority. */
  case 32:return led_command(p,n);
@@ -627,6 +625,7 @@ static int dispatch(unsigned idx,unsigned type,const unsigned char *p,size_t n){
  case EXECUTE_SERVICE_TYPE:return service_execute(p,n);
  /* NumberCommandRequest (#396): volume, wake sensitivity, LED brightness. */
  case 51:return number_command(p,n);
+ case 54:{char engine[32];if(S.wake_pending)return -1;wake_settings_refresh();if(ep_get_uint(p,n,1,0)!=WAKE_ENGINE_KEY||ep_get_text(p,n,2,engine,sizeof engine)||(strcmp(engine,"executorch")&&strcmp(engine,"microwakeword")))return -1;S.wake_pending_config=S.wake_config;snprintf(S.wake_pending_config.wake_engine,sizeof S.wake_pending_config.wake_engine,"%s",engine);snprintf(args,sizeof args,"{\"wake_engine\":\"%s\"}",engine);if(job(S.wake_path,"set_engine",args,JOB_WAKE_ENGINE,0))return -1;S.wake_pending=1;return 0;}
  case 89:if(!ep_get_uint(p,n,1,0)){if(S.owner==(int)idx){cancel_turn("unsubscribed");S.owner=-1;timer_owner_end();}return 0;}if(S.owner>=0&&S.owner!=(int)idx)return -1;
  /* Pinned client API_AUDIO subscription flag is 1<<2 (4), not 1. */
  if(!(ep_get_uint(p,n,2,0)&4))return -1;S.owner=(int)idx;return 0;
@@ -719,12 +718,14 @@ static void jobs_tick(void){for(unsigned i=0;i<JOBS;i++){struct io *j=&S.jobs[i]
  if(j->kind==2){int playing=0,paused=0;(void)json_get_bool(j->rx,"playing",&playing);(void)json_get_bool(j->rx,"paused",&paused);S.radio_state=paused?3:playing?2:1;}
  if(j->kind==9){S.led_master=j->target;S.led_master_known=1;}
  if(j->kind==HISTORY_GENERATION_KIND){long long generation=-1;if(json_get_int64(j->rx,"history_generation",&generation)>0&&generation>=0)history_generation_seen(generation);}
- if(j->kind==12){S.sensitivity=j->target;S.sensitivity_known=1;(void)config_set_int("wake_sensitivity",j->target);}
+ if(j->kind==JOB_WAKE_ENGINE){char args[64];int sensitivity=config_wake_sensitivity(&S.wake_pending_config);snprintf(args,sizeof args,"{\"sensitivity\":%d}",sensitivity);if(job(S.wake_path,"set_sensitivity",args,JOB_WAKE_ENGINE_SENSITIVITY,sensitivity))S.wake_pending=0;}
+ if(j->kind==JOB_WAKE_ENGINE_SENSITIVITY){if(!config_wake_write(S.config_path,&S.wake_pending_config)){S.wake_config=S.wake_pending_config;S.sensitivity=j->target;S.sensitivity_known=1;}S.wake_pending=0;}
+ if(j->kind==12){if(!strcmp(S.wake_config.wake_engine,"microwakeword"))S.wake_config.microwakeword_sensitivity=j->target;else S.wake_config.executorch_sensitivity=j->target;if(!config_wake_write(S.config_path,&S.wake_config)){S.sensitivity=j->target;S.sensitivity_known=1;}}
  /* ledd status is flat: the first "brightness" is the global ring brightness (set_brightness). */
  if(j->kind==10){int v;if(json_get_int(j->rx,"brightness",&v)>0&&v>=0&&v<=100){S.led_master=v;S.led_master_known=1;}S.led_direction=json_get_bool(j->rx,"listening_direction",&v)>0&&v;}
- if(j->kind==11){int v;if(json_get_int(j->rx,"sensitivity",&v)>0&&v>=0&&v<=100){S.sensitivity=v;S.sensitivity_known=1;}}
+ if(j->kind==11){wake_settings_refresh();char engine[32];if(json_get_string(j->rx,"wake_engine",engine,sizeof engine)>0&&(!strcmp(engine,"executorch")||!strcmp(engine,"microwakeword")))snprintf(S.wake_config.wake_engine,sizeof S.wake_config.wake_engine,"%s",engine);int v;if(json_get_int(j->rx,"sensitivity",&v)>0&&v>=0&&v<=100){S.sensitivity=v;S.sensitivity_known=1;}}
  if(j->kind==3){S.muted=j->target;S.local_mute_gate=j->target;}if(j->kind==4)S.volume=j->target;if(j->kind==JOB_REPLY)S.reply_volume=j->target;if(j->kind==6){S.output_muted=j->target;S.volume=j->target?0:S.restore_volume;}
- }else if(j->kind>=3&&j->kind<=6&&S.turn)cancel_turn("adapter_error");io_close(j);all_states();settings_sync();}timer_cleanup_tick();}
+ }else {if(j->kind==JOB_WAKE_ENGINE||j->kind==JOB_WAKE_ENGINE_SENSITIVITY)S.wake_pending=0;if(j->kind>=3&&j->kind<=6&&S.turn)cancel_turn("adapter_error");}io_close(j);all_states();settings_sync();}timer_cleanup_tick();}
 /* Local cancel (#404): buttond sends one "cancel" datagram on an Action press
  * while a request is in progress. Root-only 0600 socket; nothing else is read. */
 static void control_open(void){struct sockaddr_un a;struct stat st;size_t len=S.control_path?strlen(S.control_path):0;if(S.control_fd>=0||S.now<S.control_retry)return;S.control_retry=S.now+1000;if(!len||len>=sizeof a.sun_path)return;
@@ -792,7 +793,7 @@ static int wlan_mac(char *out){
  lo=isdigit((unsigned char)out[1])?out[1]-'0':out[1]-'a'+10;
  return ((hi<<4)|lo)&3?-1:0;
 }
-static int load_configuration(void){S.mac_pending=0;char b[16384],key[45],mac[64],name[64],wake[64];int n=config_read(S.config_path,b,sizeof b);struct le_esphome_config cfg;size_t z;if(n<0||config_esphome_read(S.config_path,&cfg))return -1;
+static int load_configuration(void){S.mac_pending=0;char b[16384],key[45],mac[64],name[64],wake[64];int n=config_read(S.config_path,b,sizeof b);struct le_esphome_config cfg;size_t z;if(n<0||config_esphome_read(S.config_path,&cfg))return -1;config_wake_defaults(&S.wake_config);if(config_wake_parse(b,"wake_sensitivity",&S.wake_config))return -1;
  int selected=json_get_string_top_level(b,"esphome_active_wake_word",wake,sizeof wake);if(selected<0||json_duplicate_key(b,(size_t)n,"esphome_active_wake_word")||(selected>0&&wake[0]&&strcmp(wake,"alexa_v0.1")))return -1;S.active_wake=selected<=0||!!wake[0];
  /* Speech text sensors (#398) are off unless the owner sets esphome_speech_text_sensors; turning them off drops what was held. */
  {int speech=0;(void)json_get_bool(b,"esphome_speech_text_sensors",&speech);S.speech_text=speech!=0;if(!S.speech_text){text_set(TEXT_TRANSCRIPT_KEY,"");text_set(TEXT_REPLY_KEY,"");}}

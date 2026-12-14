@@ -1622,6 +1622,54 @@ $(BUILD)/libreecho-waked-executorch-arm32: $(WAKE_DAEMON_ARM_OBJECTS)
 		$(ARM_SPEEX_PREFIX)/lib/libspeexdsp.a \
 		$(WAKE_ET_ARCHIVES) -lpthread -ldl -lm
 
+# Dual runtime. Platform supplies the same pinned TFLM inputs as #592; no
+# dependencies or models are fetched by this Makefile.
+WAKE_TFLM_INCLUDE ?=
+WAKE_TFLM_LIB ?=
+WAKE_TFLM_FRONTEND_LIB ?=
+
+$(BUILD)/wake_engine_mww.arm.o: src/adapter/wake_engine_mww.cpp src/adapter/wake_engine_mww.h src/adapter/wake_engine_mww_quantize.h src/wake_model_mww.h
+	@mkdir -p $(BUILD)
+	$(CROSS_COMPILE)g++ $(WAKE_ARM_CXXFLAGS) $(if $(strip $(WAKE_TFLM_INCLUDE)),-isystem $(WAKE_TFLM_INCLUDE)) -c $< -o $@
+
+$(BUILD)/wake_engine_et.dual.arm.o: src/adapter/wake_engine_executorch.cpp src/adapter/wake_engine_et_symbols.h src/adapter/wake_engine.h
+	@mkdir -p $(BUILD)
+	$(CROSS_COMPILE)g++ $(WAKE_ET_CXXFLAGS) -DLE_WAKE_DUAL_ENGINE -c $< -o $@
+
+$(BUILD)/%.dual.arm.o: src/adapter/%.c
+	@mkdir -p $(BUILD)
+	$(CROSS_COMPILE)$(CC) -D_POSIX_C_SOURCE=200809L -DLE_WAKE_ENGINE_ONNX -DLE_WAKE_DUAL_ENGINE -std=c99 -O3 -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard -ffunction-sections -fdata-sections -Wall -Wextra -Wpedantic -Werror -Isrc -Isrc/adapter -I$(ARM_SPEEX_PREFIX)/include -MMD -MP -c $< -o $@
+
+$(BUILD)/wake_model_mww.dual.arm.o: src/wake_model_mww.c src/wake_model_mww.h src/json.h
+	@mkdir -p $(BUILD)
+	$(CROSS_COMPILE)$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O3 -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard -ffunction-sections -fdata-sections -Wall -Wextra -Wpedantic -Werror -Isrc -c $< -o $@
+
+WAKE_DUAL_ARM_OBJECTS = $(filter-out $(BUILD)/waked.wake.arm.o $(BUILD)/wake_worker.wake.arm.o $(BUILD)/wake_engine_executorch.arm.o,$(WAKE_DAEMON_ARM_OBJECTS)) \
+	$(BUILD)/waked.dual.arm.o $(BUILD)/wake_worker.dual.arm.o \
+	$(BUILD)/wake_engine_dual.dual.arm.o $(BUILD)/wake_engine_et.dual.arm.o \
+	$(BUILD)/wake_engine_mww.arm.o $(BUILD)/wake_model_mww.dual.arm.o
+
+$(BUILD)/libreecho-waked-dual-arm32: $(WAKE_DUAL_ARM_OBJECTS)
+	$(CROSS_COMPILE)g++ -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard -static -static-libstdc++ -static-libgcc -Wl,--gc-sections -o $@ $^ $(ARM_SPEEX_PREFIX)/lib/libspeexdsp.a $(WAKE_ET_ARCHIVES) -Wl,--start-group $(WAKE_TFLM_LIB) $(WAKE_TFLM_FRONTEND_LIB) -Wl,--end-group -lpthread -ldl -lm
+
+$(BUILD)/test-wake-model-mww: tests/test_wake_model_mww.c src/wake_model_mww.c src/json.c
+	@mkdir -p $(BUILD)
+	$(CC) -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc $^ -lm -o $@
+
+$(BUILD)/test-wake-engine-mww-quantize: tests/test_wake_engine_mww_quantize.cpp src/adapter/wake_engine_mww_quantize.h
+	@mkdir -p $(BUILD)
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc $< -o $@
+
+$(BUILD)/test-wake-runtime-dual: tests/test_wake_runtime_dual.c src/adapter/waked.c src/adapter/wake_worker.c src/adapter/wake_engine_dual.c src/wake_model.c src/json.c src/adapter/adapter_server.c src/adapter/wake_arbiter.c src/peer_auth.c src/adapter/wake_led.c src/adapter/listening_ring.c src/adapter/adapter_client.c src/adapter/clap_detector.c src/adapter/smoke_alarm_detector.c src/adapter/voice_stream.c src/log.c
+	@mkdir -p $(BUILD)
+	$(CC) -D_POSIX_C_SOURCE=200809L -DLE_WAKE_ENGINE_ONNX -DLE_WAKE_DUAL_ENGINE -std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -Isrc -Isrc/adapter $(filter-out src/adapter/waked.c,$^) -lpthread -lm -o $@
+
+.PHONY: test-wake-runtime-dual
+test-wake-runtime-dual: $(BUILD)/test-wake-model-mww $(BUILD)/test-wake-engine-mww-quantize $(BUILD)/test-wake-runtime-dual
+	$(BUILD)/test-wake-runtime-dual
+	$(BUILD)/test-wake-model-mww
+	$(BUILD)/test-wake-engine-mww-quantize
+
 adapters: $(ADAPTER_TARGETS)
 
 $(BUILD)/adapter/watchdogd.o $(BUILD)/adapter/esphomed.o $(BUILD)/api.o: src/esphome_health.h src/json.h

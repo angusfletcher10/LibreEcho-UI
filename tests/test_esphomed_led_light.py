@@ -34,7 +34,7 @@ def command(state=None,rgb=None,level=None,effect=None):
 class LedLight(Daemon):
  def subscribe(self):
   # As Home Assistant does: list entities (LED ring light after the activity entities), then subscribe.
-  self.hello();self.s.sendall(frame(11));self.listed=[receive(self.s) for _ in range(21)]
+  self.hello();self.s.sendall(frame(11));self.listed=[receive(self.s) for _ in range(22)]
   self.s.sendall(frame(20));return self.listed
  def wait_for(self,predicate,seconds=3):
   end=time.monotonic()+seconds
@@ -56,7 +56,7 @@ class LedLight(Daemon):
 class LedLightEntity(LedLight):
  def test_list_entities_has_rgb_light_with_effects(self):
   listed=self.subscribe()
-  self.assertEqual([t for t,_ in listed],[63,17,61,49,17,49,49,49,107,107,107,107,107,107,107,15,18,41,41,41,19])
+  self.assertEqual([t for t,_ in listed],[63,17,61,49,17,49,49,49,107,107,107,107,107,107,107,15,18,41,41,41,52,19])
   light=all_fields(listed[15][1])
   self.assertEqual(light[0],(1,b'led_ring'))
   self.assertEqual(light[1],(2,struct.pack('<I',LIGHT_KEY)))

@@ -10,6 +10,12 @@ extern "C" {
 
 struct le_wake_engine;
 
+/* Exact engine identifiers: executorch or microwakeword. No cross-engine
+ * fallback: a failed switch must preserve the existing live engine. */
+struct le_wake_engine *le_wake_engine_create_selected(
+    const char *engine, const char *model_directory, unsigned int threads,
+    const char *second_classifier);
+
 struct le_wake_engine *le_wake_engine_create(const char *model_directory,
                                              unsigned int threads);
 
@@ -53,6 +59,9 @@ int le_wake_engine_feed(struct le_wake_engine *engine,
 unsigned int le_wake_engine_last_inference_us(
     const struct le_wake_engine *engine);
 
+float le_wake_engine_vad_score(const struct le_wake_engine *engine);
+int le_wake_engine_has_vad(const struct le_wake_engine *engine);
+float le_wake_engine_probability_cutoff(const struct le_wake_engine *engine, size_t word);
 void le_wake_engine_destroy(struct le_wake_engine *engine);
 
 #ifdef __cplusplus

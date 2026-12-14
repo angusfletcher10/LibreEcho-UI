@@ -6,6 +6,7 @@
 #include "wake_health.h"
 #include "wake_model.h"
 #include <time.h>
+#include <math.h>
 
 #include <pthread.h>
 #include <stdint.h>
@@ -62,6 +63,7 @@ struct wake_decoder {
     struct le_wake_observation observations[3];
     unsigned int score_count;
     uint64_t lockout_until_sample;
+    uint64_t mww_ignore_samples;
 };
 
 /* One wake word: its owner-visible name, and its own decoder state over the
@@ -75,6 +77,9 @@ struct wake_word {
 struct wake_worker_impl {
     struct le_wake_engine *engine;
     char model_directory[WAKE_MODEL_DIRECTORY_BYTES];
+    char engine_name[32];
+    char pending_directory[WAKE_MODEL_DIRECTORY_BYTES];
+    char pending_engine[32];
     /* Optional second classifier file, run on the first word's features. */
     char second_classifier[WAKE_MODEL_DIRECTORY_BYTES];
     int has_second;
@@ -289,6 +294,54 @@ static void decode_word(struct wake_worker_impl *worker,
     }
 }
 
+#ifdef LE_WAKE_DUAL_ENGINE
+static void decode_mww(struct wake_worker_impl *worker, const struct wake_block *block,
+    float score, float threshold)
+{
+    struct wake_decoder *decoder = &worker->words[0].decoder;
+    float cutoff = le_wake_engine_probability_cutoff(worker->engine, 0);
+    float vad = le_wake_engine_has_vad(worker->engine)
+        ? le_wake_engine_vad_score(worker->engine) : 1.0f;
+    int sensitivity = (int)((0.85f - threshold) / 0.0044f + 0.5f);
+    cutoff += (float)(50 - sensitivity) * 0.004f;
+    if (cutoff < 0.01f) cutoff = 0.01f;
+    if (cutoff > 0.99f) cutoff = 0.99f;
+    if (score > worker->metrics.max_score) worker->metrics.max_score = score;
+    /* Re-arm only after one second of observed below-cutoff audio; a
+     * discontinuity or sustained high window is not evidence of quiet. */
+    if (decoder->mww_ignore_samples) {
+        if (score < cutoff) decoder->mww_ignore_samples =
+            decoder->mww_ignore_samples > WAKE_BLOCK_SAMPLES
+                ? decoder->mww_ignore_samples - WAKE_BLOCK_SAMPLES : 0;
+        return;
+    }
+    if (score >= cutoff && vad >= 0.5f) {
+        struct le_wake_event event = { block->observation.detection_sample,
+            score, vad, block->observation.playback_active, "alexa" };
+        decoder->mww_ignore_samples = 16000U;
+        ++worker->metrics.events;
+        if (worker->callback) worker->callback(&event, worker->callback_opaque);
+    } else {
+        float floor;
+        le_wake_near_miss_callback callback;
+        void *opaque;
+        pthread_mutex_lock(&worker->mutex);
+        floor = worker->near_miss_floor;
+        callback = worker->near_miss_callback;
+        opaque = worker->near_miss_opaque;
+        pthread_mutex_unlock(&worker->mutex);
+        if (callback && floor > 0.0f && floor < cutoff && score >= floor &&
+            score < cutoff && vad >= 0.5f && block->observation.detection_sample >= decoder->near_miss_lockout_until_sample) {
+            struct le_wake_near_miss miss = { block->observation.detection_sample,
+                score, cutoff, vad, block->observation.playback_active };
+            decoder->near_miss_lockout_until_sample = block->observation.detection_sample + WAKE_LOCKOUT_SAMPLES;
+            ++worker->metrics.near_misses;
+            callback(&miss, worker->snapshot, history_snapshot(worker), opaque);
+        }
+    }
+}
+#endif
+
 static void decode_score(struct wake_worker_impl *worker,
                          const struct wake_block *block,
                          const float *scores)
@@ -300,6 +353,12 @@ static void decode_score(struct wake_worker_impl *worker,
     pthread_mutex_lock(&worker->mutex);
     accept_threshold = worker->accept_threshold;
     pthread_mutex_unlock(&worker->mutex);
+#ifdef LE_WAKE_DUAL_ENGINE
+    if (!strcmp(worker->engine_name, "microwakeword")) {
+        decode_mww(worker, block, scores[0], accept_threshold);
+        return;
+    }
+#endif
     for (i = 0; i < (worker->has_second ? WAKE_MAX_WORDS : 1U); ++i)
         decode_word(worker, &worker->words[i], block, scores[i],
                     accept_threshold);
@@ -327,15 +386,29 @@ static void *wake_thread(void *opaque)
              * the same inference thread. Retain the old engine until load
              * succeeds, including on a cancelled/late initialization. */
             pthread_mutex_unlock(&worker->mutex);
-            replacement = le_wake_engine_create_words(
-                worker->model_directory, worker->threads,
-                worker->has_second ? worker->second_classifier : NULL);
+#ifdef LE_WAKE_DUAL_ENGINE
+            replacement = le_wake_engine_create_selected(
+                worker->pending_engine, worker->pending_directory, worker->threads,
+                worker->has_second && !strcmp(worker->pending_engine, "executorch")
+                    ? worker->second_classifier : NULL);
+#else
+            replacement = !strcmp(worker->pending_engine, "executorch")
+                ? le_wake_engine_create_words(worker->pending_directory, worker->threads,
+                    worker->has_second ? worker->second_classifier : NULL) : NULL;
+#endif
             pthread_mutex_lock(&worker->mutex);
             retired = replacement;
             worker->reload_result = -1;
             if (replacement && !worker->reload_cancelled && !worker->stopping) {
                 retired = worker->engine;
                 worker->engine = replacement;
+                snprintf(worker->engine_name, sizeof(worker->engine_name), "%s", worker->pending_engine);
+                snprintf(worker->model_directory, sizeof(worker->model_directory), "%s", worker->pending_directory);
+                {
+                    char phrase[LE_WAKE_MODEL_NAME_MAX];
+                    (void)le_wake_model_label(worker->model_directory, phrase, sizeof(phrase),
+                        worker->words[0].name, sizeof(worker->words[0].name));
+                }
                 worker->read_position = worker->write_position = worker->queued = 0;
                 worker->accumulated = 0;
                 memset(&worker->accumulated_observation, 0,
@@ -343,6 +416,8 @@ static void *wake_thread(void *opaque)
                 for (i = 0; i < WAKE_MAX_WORDS; ++i)
                     memset(&worker->words[i].decoder, 0,
                            sizeof(worker->words[i].decoder));
+                if (!strcmp(worker->engine_name, "microwakeword"))
+                    worker->words[0].decoder.mww_ignore_samples = 16000U;
                 worker->inference_failed = 0;
                 worker->last_inference_ns = 0;
                 worker->reload_result = 0;
@@ -367,7 +442,7 @@ static void *wake_thread(void *opaque)
 
         if (le_wake_engine_feed_words(
                 worker->engine, block.samples, WAKE_BLOCK_SAMPLES,
-                scores, WAKE_MAX_WORDS, &new_score) < 0 || !new_score) {
+                scores, WAKE_MAX_WORDS, &new_score) < 0) {
             worker->metrics.failed = 1;
             pthread_mutex_lock(&worker->mutex);
             worker->inference_failed = 1;
@@ -377,6 +452,7 @@ static void *wake_thread(void *opaque)
              * to the failed engine unless reinitialization succeeds. */
             continue;
         }
+        if (!new_score) continue; /* Frontend history accumulation is not failure. */
         pthread_mutex_lock(&worker->mutex);
         worker->last_inference_ns = wake_now_ns();
         pthread_mutex_unlock(&worker->mutex);
@@ -403,6 +479,16 @@ int le_wake_worker_start(struct le_wake_worker *worker,
 }
 
 int le_wake_worker_start_words(struct le_wake_worker *worker,
+    const char *directory, unsigned int threads, float threshold,
+    const char *second, const char *second_name,
+    le_wake_event_callback callback, void *opaque)
+{
+    return le_wake_worker_start_selected(worker, "executorch", directory, threads,
+        threshold, second, second_name, callback, opaque);
+}
+
+int le_wake_worker_start_selected(struct le_wake_worker *worker,
+                               const char *engine_name,
                                const char *model_directory,
                                unsigned int threads,
                                float accept_threshold,
@@ -414,10 +500,11 @@ int le_wake_worker_start_words(struct le_wake_worker *worker,
     struct wake_worker_impl *impl;
     pthread_condattr_t condition_attributes;
 
+    if (!engine_name || (strcmp(engine_name, "executorch") && strcmp(engine_name, "microwakeword"))) return -1;
     if (!worker || worker->implementation ||
         !model_directory ||
         strnlen(model_directory, WAKE_MODEL_DIRECTORY_BYTES) >= WAKE_MODEL_DIRECTORY_BYTES ||
-        accept_threshold <= 0.0f ||
+        !isfinite(accept_threshold) || accept_threshold <= 0.0f ||
         accept_threshold >= 1.0f)
         return -1;
     if (second_classifier &&
@@ -444,6 +531,9 @@ int le_wake_worker_start_words(struct le_wake_worker *worker,
                  second_name);
         impl->has_second = 1;
     }
+    snprintf(impl->engine_name, sizeof(impl->engine_name), "%s", engine_name);
+    if (!strcmp(engine_name, "microwakeword"))
+        impl->words[0].decoder.mww_ignore_samples = 16000U;
     impl->threads = threads;
     impl->accept_threshold = accept_threshold;
     impl->callback = callback;
@@ -461,9 +551,13 @@ int le_wake_worker_start_words(struct le_wake_worker *worker,
         goto fail_mutex;
     }
     pthread_condattr_destroy(&condition_attributes);
-    impl->engine = le_wake_engine_create_words(
-        model_directory, threads,
+#ifdef LE_WAKE_DUAL_ENGINE
+    impl->engine = le_wake_engine_create_selected(engine_name, model_directory, threads,
         impl->has_second ? impl->second_classifier : NULL);
+#else
+    impl->engine = !strcmp(engine_name, "executorch") ? le_wake_engine_create_words(
+        model_directory, threads, impl->has_second ? impl->second_classifier : NULL) : NULL;
+#endif
     if (!impl->engine)
         goto fail_condition;
     if (pthread_create(&impl->thread, NULL, wake_thread, impl) != 0)
@@ -562,7 +656,7 @@ int le_wake_worker_set_threshold(
     struct wake_worker_impl *impl;
 
     if (!worker || !worker->implementation ||
-        accept_threshold <= 0.0f || accept_threshold >= 1.0f)
+        !isfinite(accept_threshold) || accept_threshold <= 0.0f || accept_threshold >= 1.0f)
         return -1;
     impl = worker->implementation;
     pthread_mutex_lock(&impl->mutex);
@@ -572,6 +666,12 @@ int le_wake_worker_set_threshold(
 }
 
 int le_wake_worker_reload(struct le_wake_worker *worker)
+{
+    return le_wake_worker_reload_selected(worker, NULL, NULL);
+}
+
+int le_wake_worker_reload_selected(struct le_wake_worker *worker,
+    const char *engine, const char *directory)
 {
     struct wake_worker_impl *impl;
     struct timespec deadline;
@@ -587,6 +687,13 @@ int le_wake_worker_reload(struct le_wake_worker *worker)
         pthread_mutex_unlock(&impl->mutex);
         return -1;
     }
+    if ((engine && strcmp(engine, "executorch") && strcmp(engine, "microwakeword")) ||
+        (directory && strnlen(directory, sizeof(impl->pending_directory)) >= sizeof(impl->pending_directory))) {
+        pthread_mutex_unlock(&impl->mutex);
+        return -1;
+    }
+    snprintf(impl->pending_engine, sizeof(impl->pending_engine), "%s", engine ? engine : impl->engine_name);
+    snprintf(impl->pending_directory, sizeof(impl->pending_directory), "%s", directory ? directory : impl->model_directory);
     impl->reload_requested = 1;
     impl->reload_cancelled = 0;
     impl->reload_result = -1;

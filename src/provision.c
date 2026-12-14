@@ -77,6 +77,9 @@ struct provision_doc {
     char hostname[LE_TEXT];
     int has_hostname;
     int volume, has_volume;
+    struct le_wake_config wake_config;
+    char wake_settings[2048];
+    int has_wake_engine;
     char wake_word[LE_TEXT];
     int has_wake_word;
     int sensitivity, has_sensitivity;
@@ -346,6 +349,7 @@ static int parse_settings(const struct json_member *members, size_t count,
 {
     static const char *const allowed[] = {
         "hostname", "volume", "wake_word", "wake_sensitivity",
+        "wake_engine", "executorch_sensitivity", "microwakeword_sensitivity",
         "privacy_local_only", "privacy_telemetry"
     };
     struct json_member inner[LE_PROVISION_MAX_MEMBERS];
@@ -385,6 +389,15 @@ static int parse_settings(const struct json_member *members, size_t count,
         return 0;
     }
     doc->has_wake_word = rc;
+    {char text[2048];
+     config_wake_defaults(&doc->wake_config);
+     if(settings->value_len>=sizeof(text)){*code="settings-wake-engine";return 0;}
+     memcpy(text,settings->value,settings->value_len);text[settings->value_len]=0;
+     memcpy(doc->wake_settings,text,settings->value_len+1);
+     if(config_wake_parse(text,"wake_sensitivity",&doc->wake_config)){*code="settings-wake-engine";return 0;}
+     doc->has_wake_engine=member_find(inner,inner_count,"wake_engine")!=NULL;
+     if(doc->has_wake_word&&strcmp(doc->wake_word,"Alexa")){*code="settings-wake-word";return 0;}
+    }
     rc = member_int(inner, inner_count, "wake_sensitivity", &doc->sensitivity,
                     0, 100, code);
     if (rc < 0) {
@@ -594,14 +607,20 @@ settings:
         /* A wake adapter that is not up yet still gets the saved values: the
            wizard tolerates LE_NOT_SUPPORTED here too, and the boot-time
            restore applies them once the daemon is running. */
+        /* Merge optional provision fields over the shipped/persisted choice,
+           not the legacy migration defaults used only for validation. */
+        struct le_wake_config next_wake=c->wake_config;
+        if(config_wake_parse(doc->wake_settings,"wake_sensitivity",&next_wake)){status.error="settings-wake-engine";goto record;}
+        if(doc->has_wake_engine&&(rc=le_set_wake_engine(c->backend,next_wake.wake_engine))&&rc!=LE_NOT_SUPPORTED){status.error="settings-wake-engine";goto record;}
+        c->wake_config=next_wake;c->wake_config_dirty=1;
         if (doc->has_wake_word &&
             (rc = le_set_wake_word(c->backend, doc->wake_word)) &&
             rc != LE_NOT_SUPPORTED) {
             status.error = "settings-wake-word";
             goto record;
         }
-        if (doc->has_sensitivity &&
-            (rc = le_set_wake_word_sensitivity(c->backend, doc->sensitivity)) &&
+        if ((doc->has_sensitivity || doc->has_wake_engine) &&
+            (rc = le_set_wake_word_sensitivity(c->backend, config_wake_sensitivity(&c->wake_config))) &&
             rc != LE_NOT_SUPPORTED) {
             status.error = "settings-wake-sensitivity";
             goto record;
@@ -610,7 +629,7 @@ settings:
             snprintf(c->configured_wake_word, sizeof(c->configured_wake_word),
                      "%s", doc->wake_word);
         if (doc->has_sensitivity)
-            c->configured_wake_sensitivity = doc->sensitivity;
+            c->configured_wake_sensitivity = config_wake_sensitivity(&c->wake_config);
         if (doc->has_wake_word || doc->has_sensitivity)
             c->configured_wake_valid = 1;
         if (doc->has_local_only)

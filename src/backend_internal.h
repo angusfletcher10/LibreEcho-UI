@@ -84,6 +84,7 @@ struct le_backend_ops {
     returns to the engine default. Appended last for the positional-init
     reason above; null reports unsupported. */
  int (*duck_percent)(struct le_backend*,int,int);
+ int (*wake_engine_set)(struct le_backend*,const char*);
 };
 struct le_backend { const struct le_backend_ops *ops; void *data; char mode[16]; };
 int le_mock_create(struct le_backend*,const char*,const char*,unsigned); int le_linux_create(struct le_backend*,const char*);

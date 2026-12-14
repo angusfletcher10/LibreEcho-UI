@@ -2,7 +2,8 @@
 set -eu
 # Tempfile-based children inherit a private directory, never a host /tmp path.
 mkdir -p "${TMPDIR:-$PWD/build}"
-SUITE_TMP=$(mktemp -d "${TMPDIR:-$PWD/build}/le-XXXXXX")
+# Keep the parent short for nested Unix socket paths in service fixtures.
+SUITE_TMP=$(mktemp -d "${TMPDIR:-$PWD/build}/XXXXXX")
 TMPDIR=$SUITE_TMP
 export TMPDIR
 cleanup(){
@@ -228,6 +229,12 @@ python3 tests/test_baby_monitor_stream_contract.py
 python3 tests/test_startup_state_contract.py
 node tests/test_sidebar_status_startup.js
 python3 tests/test_wake_word_ui_contract.py
+make test-wake-runtime-dual
+cc -std=c99 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic \
+  -Werror -Isrc \
+  tests/test_config_wake.c src/config_store.c src/json.c -o build/test-config-wake
+./build/test-config-wake
+python3 tests/test_wake_choice.py
 node tests/test_wifi_security_interaction.js
 sh tests/test_local_llm_ui_contract.sh
 python3 tests/test_home_location_panel_contract.py
@@ -716,13 +723,13 @@ curl -fsS "$URL/api/v1/setup" | jq -e \
      .data.vendor_firmware.verification == "hash-pinned" and
      .data.vendor_firmware.source_layout == "etc/firmware" and
      .data.vendor_firmware.force_next_boot == false and
-     .data.wake_word == "LibreEcho" and
+     .data.wake_word == "Alexa" and
      .data.wlan0_registered == true' >/dev/null
 mv ./build/test-vendor-import.status ./build/test-vendor-import.status.saved
 curl -fsS "$URL/api/v1/setup" | jq -e \
     '.data.vendor_firmware.state == "unavailable" and
      .data.wlan0_registered == true and
-     .data.wake_word == "LibreEcho"' >/dev/null
+     .data.wake_word == "Alexa"' >/dev/null
 mv ./build/test-vendor-import.status.saved ./build/test-vendor-import.status
 CSRF="X-LibreEcho-CSRF: $(curl -fsS "$URL/api/v1/config" | jq -r '.data.csrf_token')"
 curl -fsS -X POST "$URL/api/v1/setup/vendor-import-force-next-boot" \
