@@ -442,9 +442,40 @@ static int test_stream_error_is_not_a_clean_close(void)
     return 0;
 }
 
+static int test_large_upgrade(void)
+{
+    struct le_ws ws;
+    struct le_ws_stream stream;
+    struct peer peer;
+    int pair[2];
+    char header[12288], detail[160], wire[10240];
+    ssize_t n;
+
+    CHECK(setup(&ws, &stream, &peer, pair) == 0);
+    le_ws_close(&ws);
+    stream.recv = failing_recv; /* No server: check just the outgoing bytes. */
+    memset(header, 'x', sizeof(header));
+    memcpy(header, "X-Test: ", 8);
+    memcpy(header + sizeof(header) - 3, "\r\n", 3);
+    CHECK(le_ws_connect(&ws, &stream, "example.test", "/", header,
+                        500, detail, sizeof(detail)) < 0);
+    CHECK(strstr(detail, "handshake too large"));
+    CHECK(recv(pair[1], wire, sizeof(wire), MSG_DONTWAIT) < 0 && errno == EAGAIN);
+    memcpy(header + 8500, "\r\n", 3);
+    CHECK(le_ws_connect(&ws, &stream, "example.test", "/", header,
+                        500, detail, sizeof(detail)) < 0);
+    n = recv(pair[1], wire, sizeof(wire), MSG_DONTWAIT);
+    CHECK(n > 8504 && !memcmp(wire + n - 8504, header, 8502));
+    CHECK(!memcmp(wire + n - 4, "\r\n\r\n", 4));
+    close(pair[0]);
+    close(pair[1]);
+    return 0;
+}
+
 int main(void)
 {
     int failures = 0;
+    failures += test_large_upgrade() != 0;
 
     /* The suite runs on a build machine with no operator watching. */
     alarm(60);

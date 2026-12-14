@@ -854,6 +854,32 @@ static void sunrise_tick(struct context *ctx, long long now_epoch)
     }
 }
 
+/* A finite flash restores the previous owner (including DND) even if
+ * timerd exits. Never hold a persistent pattern on behalf of an alarm. */
+static int alarm_ringing(const struct context *ctx)
+{
+    unsigned int i;
+    for (i = 0; i < LE_TIMER_MAX; ++i) {
+        const struct le_timer *timer = &ctx->timers.timers[i];
+        if (timer->kind == LE_TIMER_ALARM && !timer->reminder &&
+            timer->state == LE_TIMER_STATE_RINGING)
+            return 1;
+    }
+    return 0;
+}
+
+static void alarm_flash(const struct context *ctx)
+{
+    struct le_adapter *led = le_adapter_connect(ctx->led_sock, 100);
+    if (!led)
+        return;
+    le_adapter_set_io_timeout(led, 100);
+    (void)le_adapter_call(led, "pattern",
+        "{\"name\":\"flash\",\"owner\":\"alarm\",\"repeats\":2,"
+        "\"r\":255,\"g\":160,\"b\":40,\"brightness\":60}", NULL, 0);
+    le_adapter_close(led);
+}
+
 static void ring_tick(struct context *ctx, long long now_ms)
 {
     remote_ring_expire(ctx, now_ms);
@@ -865,6 +891,8 @@ static void ring_tick(struct context *ctx, long long now_ms)
     if (now_ms < ctx->next_ring_ms)
         return;
     audio_cue(ctx);
+    if (alarm_ringing(ctx))
+        alarm_flash(ctx);
     /* audio_cue may block on the adapter socket. Refresh the timestamp so the
        next cue and any save in this cycle use the current monotonic time. */
     now_ms = monotonic_ms();

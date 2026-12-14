@@ -580,4 +580,52 @@ class ServerWakeDefaultOff(Daemon):
   time.sleep(.3);self.s.settimeout(.3)
   with self.assertRaises(TimeoutError):receive(self.s)
   a.wake(4000);self.s.settimeout(3);t,b=receive(self.s);self.assertEqual(t,90);self.assertIn(num(1,1),b);self.assertNotIn(num(3,3),b)
+# U541: a voice turn Home Assistant ends without a reply (TTS announced, no
+# TTS_END audio, then RUN_END) must not leave the ring thinking until the
+# 120 s turn timeout. Real playback is never cut: RUN_END while audio plays
+# still waits for it, and a delayed TTS_END before RUN_END still plays.
+class AbandonedTurn(Daemon):
+ # Reuse the HTTP audio fixture plumbing, not Fixture's inherited tests.
+ http_audio=Fixture.http_audio;wait_completion=Fixture.wait_completion
+ def start(self):
+  self.hello();self.s.sendall(frame(89,num(1,1)+num(2,4)));a=self.adapters['wake'];a.wait_streams();a.samples(0);time.sleep(.1);a.wake(100)
+  self.assertEqual(receive(self.s)[0],90);self.s.sendall(frame(91));self.s.sendall(frame(92,num(1,12)))
+  end=time.monotonic()+2
+  while time.monotonic()<end:
+   t,b=receive(self.s)
+   if t==106 and b==num(2,1):break
+  self.assertTrue(json.loads((self.p/'status.json').read_text())['in_progress']);return a
+ def announce(self,url):self.s.sendall(frame(92,num(1,7)+text(2,text(1,'url')+text(2,url))))
+ def ended(self):
+  # The turn must end bounded after RUN_END, well inside the 120 s turn
+  # timeout. No audio was ever played, so there is no 120 completion: the
+  # daemon ends the run by sending HA the stop request (90) and going idle.
+  end=time.monotonic()+4
+  while time.monotonic()<end:
+   self.s.settimeout(.1)
+   try:t,b=receive(self.s)
+   except TimeoutError:continue
+   if t==90 and b==num(1,0):break
+  else:self.fail('turn with announced TTS and no TTS_END stayed open until the turn timeout')
+  self.s.settimeout(3);time.sleep(.2);status=json.loads((self.p/'status.json').read_text());self.assertFalse(status['in_progress']);self.assertEqual(status['last_result'],'success')
+  stops=[r['args'] for r in self.adapters['led'].calls if r['cmd']=='pattern' and r['args'].get('name')=='stop' and r['args'].get('owner')=='esphome'];self.assertEqual(len(stops),1,'ring must go idle exactly once, not stay thinking')
+ def test_run_end_after_announced_tts_without_tts_end_ends_the_turn(self):
+  wav=io.BytesIO()
+  with wave.open(wav,'wb') as w:w.setnchannels(1);w.setsampwidth(2);w.setframerate(48000);w.writeframes(struct.pack('<h',1400)*1000)
+  self.start();self.announce(self.http_audio(wav.getvalue()));self.s.sendall(frame(92,num(1,2)));self.ended()
+  with contextlib.suppress(BlockingIOError):os.read(self.busfd,1<<20)
+  time.sleep(.3)
+  with contextlib.suppress(BlockingIOError):self.busbytes+=os.read(self.busfd,1<<20)
+  self.assertFalse(self.busbytes,'a run that ended without TTS_END must not play anything')
+  a=self.adapters['wake'];a.samples(6400);a.wake(6600);t,b=receive(self.s);self.assertEqual(t,90);self.assertIn(num(1,1),b,'next turn must be accepted after the abandoned one is cleared')
+ def test_run_end_with_unplayable_announced_tts_is_not_a_playback_error(self):
+  # The run ended before playback was attempted: that is a finished turn, not a playback failure.
+  self.start();self.announce('http://127.0.0.1:1/never.wav');self.s.sendall(frame(92,num(1,2)));self.ended()
+ def test_delayed_tts_before_run_end_still_plays(self):
+  wav=io.BytesIO()
+  with wave.open(wav,'wb') as w:w.setnchannels(1);w.setsampwidth(2);w.setframerate(48000);w.writeframes(struct.pack('<h',1400)*1000)
+  data=wav.getvalue();pcm=struct.pack('<h',1400)*2000
+  self.start();self.s.sendall(frame(92,num(1,100)+text(2,text(1,'tts_start_streaming')+text(2,'1'))))
+  time.sleep(.4);self.s.sendall(frame(92,num(1,8)+text(2,text(1,'url')+text(2,self.http_audio(data)))));self.wait_completion();self.assertEqual(self.sound(),pcm)
+  self.s.sendall(frame(92,num(1,2)));time.sleep(.2);self.assertFalse(json.loads((self.p/'status.json').read_text())['in_progress'])
 if __name__=='__main__':unittest.main()

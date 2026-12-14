@@ -330,7 +330,8 @@ int le_ws_connect(struct le_ws *ws, const struct le_ws_stream *stream,
 {
     unsigned char nonce[16];
     char key[32];
-    char request[1024];
+    /* Allow the realtime transport’s 8 KiB token plus headers and path. */
+    char request[10240];
     char response[2048];
     uint64_t deadline;
     size_t used = 0;

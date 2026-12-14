@@ -116,11 +116,13 @@ class WakeSource:
 
 class StopWithoutWake(unittest.TestCase):
     def run_agent(self, root, stack, heard=None, engine=None, enable=True,
-                  ringing=1, seconds=3.0, speaking=False, before=None):
+                  ringing=1, seconds=3.0, speaking=False, before=None, timer_path=None):
         os.makedirs(root, exist_ok=True)
         adapters = {}
         for name, state in [('radio', {'playing': True}), ('timer', {'ringing': ringing}),
                             ('audio', {'noise_active': False}), ('tts', {'speaking': speaking})]:
+            if name == 'timer' and timer_path is not None:
+                continue
             adapters[name] = Adapter(root / (name + '.sock'), state)
             stack.callback(adapters[name].close)
         wake = WakeSource(root / 'wake.sock'); stack.callback(wake.close)
@@ -143,6 +145,8 @@ class StopWithoutWake(unittest.TestCase):
                 '--config', str(root / 'agent.json'), '--credentials', str(root / 'creds.json'),
                 '--curl', str(ROOT / 'build/mock-llm-curl'), '--media-status', str(media),
                 '--wake-socket', str(root / 'wake.sock'), '--stt-socket', str(root / 'stt.sock')]
+        if timer_path is not None:
+            args += ['--timer-socket', str(timer_path)]
         for name in adapters: args += ['--' + name + '-socket', str(root / (name + '.sock'))]
         log = (root / 'agent.log').open('w+'); stack.callback(log.close)
         env = dict(os.environ, LE_TEST_CURL_CAPTURE=str(root / 'curl.txt'))
@@ -185,6 +189,44 @@ class StopWithoutWake(unittest.TestCase):
             self.assertEqual(adapters['timer'].state['ringing'], 1)
             self.assertNotIn('dismiss', adapters['timer'].calls)
             self.assertIsNone(proc.poll())
+
+    def test_bare_stop_dismisses_real_alarm_only(self):
+        # Product #385: exercise timerd's actual status shape and dismissal.
+        with tempfile.TemporaryDirectory(prefix='alarm-') as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            path = root / 'timer.sock'
+            now = int(time.time())
+            state = root / 'state'
+            state.write_text(f'v3 alarm 1 {now + 2} @hex:77616b65\n'
+                             f'v3 alarm 2 {now + 3600} @hex:6c61746572\n')
+            timer = subprocess.Popen([
+                ROOT / 'build/libreecho-timerd', '--socket', path, '--state', state,
+                '--sunrise-state', root / 'sunrise', '--led-socket', root / 'led',
+                '--audio-socket', root / 'silent', '--tts-socket', root / 'tts'])
+            stack.callback(timer.wait, 5)
+            stack.callback(timer.terminate)
+
+            def alarms():
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(2)
+                    client.connect(str(path))
+                    client.sendall(b'{"v":1,"id":1,"cmd":"status","args":{}}\n')
+                    with client.makefile('rb') as stream:
+                        return json.loads(stream.readline(16384))['data']['timers']
+
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                self.assertIsNone(timer.poll())
+                if path.exists() and any(a['state'] == 'ringing' for a in alarms()):
+                    break
+                time.sleep(.05)
+            self.assertCountEqual([(a['id'], a['state']) for a in alarms()],
+                                  [(1, 'ringing'), (2, 'pending')])
+            adapters, status, _, _, _ = self.run_agent(
+                root, stack, heard='stop', timer_path=path)
+            self.assertGreaterEqual(status['stops_heard'], 1)
+            self.assertEqual([(a['id'], a['state']) for a in alarms()], [(2, 'pending')])
+            self.assertNotIn('stop', adapters['radio'].calls)
 
     def test_bare_stop_silences_a_ringing_timer(self):
         with tempfile.TemporaryDirectory(prefix='le-405-') as tmp, ExitStack() as stack:

@@ -56,7 +56,8 @@ For `POST /api/v1/system/update/upload`, a rejected installer response may inclu
 `-`. For example, `current_slot_not_confirmed` identifies the installer check
 that refused the package; the field is omitted when the helper emits no `ERROR:`
 token. `manifest_update_channel_mismatch` also receives a channel-specific human
-message.
+message, and `generation_not_assembled` receives a message explaining that the
+manual package needs feature payloads the device has not downloaded yet.
 
 ### Device telemetry
 
@@ -665,7 +666,8 @@ audible effect needs a LibreEcho-Platform audio engine that reads the schema 2
 
 #### POST /api/v1/audio/test
 
-Play test tone.
+Play a test tone. This is an explicit playback request and can be audible
+while Do Not Disturb is on. It does not turn off Do Not Disturb.
 
 **Response:**
 ```json
@@ -1604,6 +1606,14 @@ healthy. Any other bind failure remains fatal and reports the probe as
 unavailable.
 
 #### PUT /api/v1/network
+
+The `rest` entry in `GET /api/v1/integrations` mirrors `api_lan_effective`
+(`enabled`) and `api_lan_forced` (`forced`). The default arguments in
+`init/libreecho-web.init` include `--allow-insecure-lan`; a different launcher
+or an explicit `ARGS` replacement may omit it. The override is not saved.
+To check for a lost preference across a restart, compare `api_lan` itself
+before and after, not the integration toggle. If only `forced` changes,
+compare the launch options and configuration file selected on each boot.
 
 `api_lan` is the persisted setting. `api_lan_effective` is the access state
 that is actually in force. `api_lan_forced` is true when the daemon was

@@ -33,7 +33,9 @@ class Adapter:
                     ok = cmd not in self.failed
                     if ok:
                         if cmd == 'stop': self.state['playing'] = False
-                        if cmd == 'dismiss': self.state['ringing'] = 0
+                        if cmd == 'dismiss':
+                            self.state['ringing'] = 0
+                            self.state['remote_ringing'] = 0
                         if cmd == 'noise_stop': self.state['noise_active'] = False
                     result = {'v':1, 'id':message['id'], 'ok':ok}
                     if ok: result['data'] = dict(self.state)
@@ -84,7 +86,16 @@ class StopIntegration(unittest.TestCase):
                     self.assertTrue(request('stop')['ok'])  # idle stop is not conversation
                     adapters['radio'].state['playing']=True
                     adapters['timer'].state['ringing']=1
+                    adapters['timer'].failed.add('dismiss')
+                    result=request('Alexa, stop!')
+                    self.assertFalse(result['ok'],result)
+                    self.assertEqual(adapters['timer'].state['ringing'],1)
+                    self.assertTrue(adapters['radio'].state['playing'])
+                    adapters['timer'].failed.clear()
                     self.assertTrue(request('quiet')['ok'])
+                    adapters['timer'].state['remote_ringing']=1
+                    self.assertTrue(request('Alexa, stop!')['ok'])
+                    self.assertEqual(adapters['timer'].state['remote_ringing'],0)
                     self.assertEqual(adapters['timer'].state['ringing'],0)
                     self.assertTrue(adapters['radio'].state['playing'])
                     adapters['timer'].state['ringing']=1

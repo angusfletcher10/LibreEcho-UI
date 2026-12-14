@@ -65,7 +65,14 @@
 #define LE_TTS_STREAM_MAX_PHRASES 8
 #define LE_TTS_STREAM_GAP_FRAMES 2048
 #define LE_TTS_STREAM_GAP_WAIT_MS 40
-#define LE_TTS_STREAM_MAX_GAP_MS 5000
+/*
+ * Issue #630: an idle bus between phrases is normal whenever the next
+ * phrase still needs synthesis (on-device voices can take far longer
+ * than 5 s), so the phrase-boundary budget is deliberately generous
+ * and only bounds a genuinely stalled stream.  Overridable for tests.
+ */
+#define LE_TTS_STREAM_MAX_GAP_MS 30000
+#define LE_TTS_STREAM_MAX_GAP_MS_DEFAULT LE_TTS_STREAM_MAX_GAP_MS
 #define LE_TTS_MAX_CPUS 16
 #define LE_TTS_REQUEST_ID_MAX 64
 #define LE_TTS_FIRST_PCM_FILE "/run/libreecho/tts-first-pcm"
@@ -743,11 +750,31 @@ static void *stream_writer(void *opaque)
         LE_TTS_STREAM_GAP_FRAMES * LE_TTS_BUS_CHANNELS] = {0};
     struct pcm_stream_chunk *chunk;
     unsigned int consecutive_gap_periods = 0;
-    unsigned int max_gap_periods =
-        (LE_TTS_STREAM_MAX_GAP_MS + LE_TTS_STREAM_GAP_WAIT_MS - 1) /
-        LE_TTS_STREAM_GAP_WAIT_MS;
+    unsigned int max_gap_periods = 0;
+    long configured_gap_ms;
     int fd = -1;
     int started = 0;
+
+    /* Test override for the phrase-boundary budget; production uses the
+     * compiled default.  Invalid values fall back to the default. */
+    configured_gap_ms = LE_TTS_STREAM_MAX_GAP_MS_DEFAULT;
+    {
+        const char *value = getenv("LE_TTS_STREAM_MAX_GAP_MS");
+
+        if (value && value[0]) {
+            char *end = NULL;
+            long parsed;
+
+            errno = 0;
+            parsed = strtol(value, &end, 10);
+            if (errno == 0 && end && end != value && *end == '\0' &&
+                parsed > 0 && parsed <= 600000)
+                configured_gap_ms = parsed;
+        }
+    }
+    max_gap_periods =
+        ((unsigned int)configured_gap_ms + LE_TTS_STREAM_GAP_WAIT_MS - 1) /
+        LE_TTS_STREAM_GAP_WAIT_MS;
 
     for (;;) {
         struct timespec deadline;
@@ -758,16 +785,14 @@ static void *stream_writer(void *opaque)
         while (!queue->head && !queue->closed && !queue->failed) {
             int wait_rc;
 
-            if (!started) {
-                wait_rc = pthread_cond_wait(&queue->ready, &queue->mutex);
-            } else {
-                realtime_deadline(&deadline, LE_TTS_STREAM_GAP_WAIT_MS);
-                wait_rc = pthread_cond_timedwait(&queue->ready, &queue->mutex,
-                                                 &deadline);
-                if (wait_rc == ETIMEDOUT) {
-                    timed_out = 1;
-                    break;
-                }
+            realtime_deadline(&deadline, LE_TTS_STREAM_GAP_WAIT_MS);
+            wait_rc = pthread_cond_timedwait(&queue->ready, &queue->mutex,
+                                             &deadline);
+            if (wait_rc == ETIMEDOUT) {
+                /* Wait ticks stay at LE_TTS_STREAM_GAP_WAIT_MS; only the
+                 * consecutive-timeout budget below fails the stream. */
+                timed_out = 1;
+                break;
             }
             if (wait_rc != 0) {
                 queue->failed = 1;
@@ -824,8 +849,8 @@ static void *stream_writer(void *opaque)
             continue;
 
         if (consecutive_gap_periods >= max_gap_periods) {
-            le_log_error("ttsd: streaming gap exceeded %d ms",
-                         LE_TTS_STREAM_MAX_GAP_MS);
+            le_log_error("ttsd: streaming gap exceeded %ld ms",
+                         configured_gap_ms);
             stream_queue_fail(queue);
             break;
         }

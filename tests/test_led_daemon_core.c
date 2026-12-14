@@ -1050,6 +1050,29 @@ int main(void)
     require_condition(response_ok() && !ctx.idle_base_asleep && max_channel(&ctx) > 0U,
                       "changing an LED setting is activity and relights the ring");
 
+    /* An alarm must not evict DND from beneath an active wake cue. */
+    reset(&ctx);
+    {
+        struct colour c = {0, 96, 255, 60};
+        start_pattern(&ctx, PATTERN_SOLID, &c, 0, "dnd", 1.0);
+        start_pattern(&ctx, PATTERN_PULSE, &c, 0, "wakeword", 2.0);
+        start_pattern(&ctx, PATTERN_FLASH, &c, 2, "alarm", 3.0);
+        update_pattern(&ctx, 10.0);
+        require_condition(!strcmp(ctx.pattern_owner, "wakeword"), "wake cue retained");
+        stop_pattern(&ctx, "wakeword", 11.0);
+        require_condition(ctx.pattern_active && !strcmp(ctx.pattern_owner, "dnd"),
+                          "DND survives alarm overlapping wake cue");
+        start_pattern(&ctx, PATTERN_FLASH, &c, 2, "alarm", 12.0);
+        require_condition(!strcmp(ctx.pattern_owner, "alarm"), "alarm flashes over DND alone");
+        update_pattern(&ctx, 20.0);
+        require_condition(!strcmp(ctx.pattern_owner, "dnd"), "alarm expiry restores DND");
+        start_pattern(&ctx, PATTERN_FLASH, &c, 2, "alarm", 21.0);
+        start_pattern(&ctx, PATTERN_PULSE, &c, 0, "wakeword", 21.1);
+        require_condition(!strcmp(ctx.pattern_owner, "wakeword"), "wake interrupts alarm");
+        stop_pattern(&ctx, "wakeword", 22.0);
+        require_condition(!strcmp(ctx.pattern_owner, "dnd"), "interrupted alarm keeps DND");
+    }
+
     /* Every kind of real activity wakes a sleeping base. */
     {
         static const char *const wakers[] = {
@@ -1400,6 +1423,18 @@ int main(void)
     require_condition(indicator_only(&ctx),
                       "the ring must return to the idle base after listening");
 
+    reset(&ctx);
+    fire(&ctx, "{\"v\":1,\"id\":1,\"cmd\":\"sunrise\",\"args\":{\"action\":\"start\",\"seconds\":600}}");
+    fire(&ctx, "{\"v\":1,\"id\":1,\"cmd\":\"pattern\",\"args\":{\"name\":\"solid\",\"owner\":\"dnd\",\"repeats\":0,\"r\":120,\"g\":0,\"b\":0,\"brightness\":60}}");
+    require_condition(ctx.sunrise_active && ctx.pattern_active, "DND over sunrise");
+    fire(&ctx, "{\"v\":1,\"id\":1,\"cmd\":\"meter\",\"args\":{\"owner\":\"buttons\",\"value\":40,\"r\":255,\"g\":255,\"b\":255,\"brightness\":60}}");
+    update_animation(&ctx, ctx.meter_expires - 0.1);
+    require_condition(pixel_energy(ctx.rendered_pixels[0]) > pixel_energy(ctx.rendered_pixels[9]),
+                      "button meter must remain visible over DND");
+    update_animation(&ctx, ctx.meter_expires + 0.1);
+    require_condition(ctx.sunrise_active && !ctx.meter_active && ctx.pattern_active &&
+                      !strcmp(ctx.pattern_owner, "dnd") && ctx.rendered_pixels[9].r &&
+                      !ctx.rendered_pixels[0].g, "meter expiry restores DND over sunrise");
     puts("LED daemon core: ok");
     return 0;
 }

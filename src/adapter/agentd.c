@@ -1205,7 +1205,7 @@ static int play_queued_sentence(void *context, const char *text)
  * keeps working with no internet at all.
  *
  * Returns 1 when the request was handled and nothing else should run, 0 to
- * pass the transcript on to the model unchanged.
+ * pass the transcript on unchanged, -1 if a ringing dismissal failed.
  */
 static int handle_timer_intent(struct agent_state *state,
                                const char *transcript, char *spoken,
@@ -1248,10 +1248,14 @@ static int handle_timer_intent(struct agent_state *state,
             return 0;
         /* "Stop" means a dozen things. It only means the timer while one is
            actually ringing; otherwise this is not our request to answer. */
-        if (ringing <= 0)
+        if (!ringing && !timer_status_count(response, "remote_ringing"))
             return 0;
-        (void)adapter_call(state->timer_socket, 1000, "dismiss", "{}",
-                           response, sizeof(response));
+        if (adapter_call(state->timer_socket, 1000, "dismiss", "{}",
+                         response, sizeof(response)) != LE_ADAPTER_OK) {
+            snprintf(spoken, spoken_size, "Timer dismissal could not be confirmed.");
+            le_log_warn("agentd: timer dismissal could not be confirmed");
+            return -1;
+        }
         /* Silence is the confirmation. */
         spoken[0] = '\0';
         return 1;
@@ -1939,8 +1943,11 @@ static int command_respond(struct agent_state *state, const char *args,
         return respond(fd, id, 0, "text is required");
     /* Timers are answered here rather than by the model, which cannot start
        one. Anything not a timer request falls straight through. */
-    if (handle_timer_intent(state, transcript, full_text,
-                            sizeof(full_text))) {
+    int timer_result = handle_timer_intent(state, transcript, full_text,
+                                           sizeof(full_text));
+    if (timer_result < 0)
+        return respond(fd, id, 0, full_text);
+    if (timer_result) {
         if (escape_json(escaped, sizeof(escaped), full_text) < 0)
             return respond(fd, id, 0, "response text is too large");
         length = snprintf(payload, sizeof(payload),
@@ -2069,9 +2076,13 @@ static void voice_outcome(void *context,
         &state->voice_history,
         state->turn_history_generation, &record);
     pthread_mutex_unlock(&state->metrics_mutex);
-    le_log_info("agentd: voice turn %s before transcript follow_up=%s",
+    le_log_info("agentd: voice turn %s before transcript follow_up=%s "
+                "audio_ms=%llu processing_ms=%llu total_ms=%llu",
                 le_voice_turn_status_name(outcome->status),
-                outcome->follow_up ? "true" : "false");
+                outcome->follow_up ? "true" : "false",
+                (unsigned long long)outcome->stt_audio_ms,
+                (unsigned long long)outcome->stt_processing_ms,
+                (unsigned long long)outcome->stt_total_ms);
 }
 
 static void voice_transcript(
@@ -2107,7 +2118,8 @@ static void voice_transcript(
      * internet -- can still set, cancel and silence one. Gating them behind
      * the model would make the one thing that works offline stop working.
      */
-    if (handle_timer_intent(state, text, reply, sizeof(reply))) {
+    int timer_result = handle_timer_intent(state, text, reply, sizeof(reply));
+    if (timer_result) {
         state->follow_up_armed = 0;
         state->follow_up_depth = 0;
         pthread_mutex_lock(&state->metrics_mutex);
@@ -2118,9 +2130,11 @@ static void voice_transcript(
          * a timer reply that never reached the speaker is visible as tts_failed.
          */
         record_voice_turn(state,
+                          timer_result < 0 ? LE_VOICE_TURN_ASSISTANT_FAILED :
                           state->turn_tts_failed ? LE_VOICE_TURN_TTS_FAILED
                                                  : LE_VOICE_TURN_COMPLETED,
-                          generation, text, reply, stt_ms, 0, 0);
+                          generation, text, timer_result < 0 ? "" : reply,
+                          stt_ms, 0, 0);
         pthread_mutex_unlock(&state->metrics_mutex);
         pthread_mutex_unlock(&state->control_mutex);
         return;

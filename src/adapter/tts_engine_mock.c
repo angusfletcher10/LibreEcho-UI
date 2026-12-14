@@ -14,9 +14,11 @@
  */
 #include "tts_engine.h"
 
+#include <errno.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -25,6 +27,42 @@
 struct tts_engine {
     int sample_rate;
 };
+
+/*
+ * Host tests simulate slow synthesis (issue #630: on-device voices take
+ * seconds per phrase) via LE_TTS_MOCK_SYNTHESIS_MS_PER_CHAR.  The default
+ * keeps every existing mock user instant.
+ */
+static void mock_synthesis_delay(const char *text)
+{
+    const char *value = getenv("LE_TTS_MOCK_SYNTHESIS_MS_PER_CHAR");
+    const char *cursor;
+    long per_char = 0;
+    double milliseconds;
+    struct timespec remaining;
+    time_t seconds;
+
+    if (!value || !value[0])
+        return;
+    for (cursor = value; *cursor >= '0' && *cursor <= '9'; ++cursor) {
+        per_char = per_char * 10 + (*cursor - '0');
+        if (per_char > 1000000)
+            per_char = 1000000;
+    }
+    if (*cursor != '\0' || per_char <= 0)
+        return;
+    milliseconds = (double)per_char * (double)strlen(text);
+    if (milliseconds > 30000.0)
+        milliseconds = 30000.0;
+    if (milliseconds <= 0.0)
+        return;
+    seconds = (time_t)(milliseconds / 1000.0);
+    remaining.tv_sec = seconds;
+    remaining.tv_nsec = (long)((milliseconds - (double)seconds * 1000.0) *
+                               1000000.0);
+    while (nanosleep(&remaining, &remaining) < 0 && errno == EINTR)
+        ;
+}
 
 struct tts_engine *tts_engine_init(const char *model_dir, const char *voice)
 {
@@ -64,6 +102,7 @@ int tts_engine_synthesize(struct tts_engine *engine, const char *text,
     *n_out = 0;
     if (!text)
         text = "";
+    mock_synthesis_delay(text);
 
     /* 60 ms per character, clamped to [0.3 s, 2.0 s]. */
     text_len = strlen(text);

@@ -38,17 +38,21 @@ io_failure = activation[activation.index('controller_command(context, MGMT_OP_SE
 assert '(void)set_powered(context, 0);' in io_failure
 assert 'context->enabled = 0;' in io_failure
 assert 'context->capability_ready = 0;' in io_failure
-assert 'context->capability_ready = 1;' in activation
+assert 'if (restore_controller_bonds(context) != 0)' in activation
+restore = source.split('static int restore_controller_bonds(', 1)[1].split('\n}', 1)[0]
+assert restore.index('if (load_keys_into_controller(context) != 0)') < restore.index('return -1;') < restore.index('context->capability_ready = 1;') < restore.index('set_controller_ready(1);')
+assert 'set_controller_ready(0);' in restore
+assert 'if (restore_controller_bonds(&context) != 0)' in source
 pairing_mode = source[source.index('static int set_pairing_mode'):source.index('static int handle_request')]
 assert 'if (!context->enabled)' in pairing_mode
 assert 'enable_secure_simple_pairing(context)' in pairing_mode
 assert 'controller_command(context, MGMT_OP_SET_IO_CAPABILITY' in pairing_mode
-assert 'context->capability_ready = 1;' in pairing_mode
+assert 'if (restore_controller_bonds(context) != 0)' in pairing_mode
 assert pairing_mode.index('if (enabled == context->pairing_mode)') < pairing_mode.index('controller_command(context, MGMT_OP_SET_IO_CAPABILITY')
 adopted_powered = activation[activation.index('if (context->enabled)'):activation.index('if (context->activation_attempted)')]
 assert 'enable_secure_simple_pairing(context)' in adopted_powered
 assert 'controller_command(context, MGMT_OP_SET_IO_CAPABILITY' in adopted_powered
-assert 'context->capability_ready = 1;' in adopted_powered
+assert 'if (restore_controller_bonds(context) != 0)' in adopted_powered
 assert '(void)set_powered(context, 0);' in adopted_powered
 
 # USER_CONFIRM_REQUEST has address + type + confirmation hint + value; the

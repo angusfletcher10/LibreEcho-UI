@@ -42,10 +42,14 @@
 #include <unistd.h>
 
 #define DEFAULT_SOCKET LE_ADAPTER_BLUETOOTH_SOCK
+#ifndef WMT_DEVICE
 #define WMT_DEVICE "/dev/stpwmt"
+#endif
 #define BT_DEVICE "/dev/stpbt"
 #define HCI_DEVICE "/sys/class/bluetooth/hci0"
+#ifndef BT_READY_PATH
 #define BT_READY_PATH "/run/libreecho/bluetooth-ready"
+#endif
 #define CONFIGURE_HELPER "/sbin/wmt_configure"
 #define BT_ON_HELPER "/sbin/wmt_bt_on"
 #define FIRMWARE_DIR "/lib/firmware"
@@ -1634,6 +1638,20 @@ static int load_keys_into_controller(struct bt_context *context)
     return 0;
 }
 
+/* Do not advertise readiness until the controller has accepted the saved
+ * bonds. On failure leave the daemon available for an explicit retry. */
+static int restore_controller_bonds(struct bt_context *context)
+{
+    set_controller_ready(0);
+    if (load_keys_into_controller(context) != 0) {
+        context->capability_ready = 0;
+        return -1;
+    }
+    context->capability_ready = 1;
+    set_controller_ready(1);
+    return 0;
+}
+
 static int refresh_info(struct bt_context *context)
 {
     uint8_t reply[512];
@@ -2138,8 +2156,8 @@ static int set_pairing_mode(struct bt_context *context, int enabled)
                      "hci0 IO capability could not be configured");
             return -1;
         }
-        context->capability_ready = 1;
-        set_controller_ready(1);
+        if (restore_controller_bonds(context) != 0)
+            return -1;
     }
     if (enabled) {
         context->pairing_saved_connectable =
@@ -2279,8 +2297,9 @@ static int handle_request(struct bt_context *context, char *message,
                 return le_adapter_respond_err(response, response_size, id,
                                                context->last_error);
             }
-            context->capability_ready = 1;
-            set_controller_ready(1);
+            if (restore_controller_bonds(context) != 0)
+                return le_adapter_respond_err(response, response_size, id,
+                                               context->last_error);
             return le_adapter_respond_ok(response, response_size, id,
                                          "{\"enabled\":true}");
         }
@@ -2362,8 +2381,6 @@ static int handle_request(struct bt_context *context, char *message,
                                                context->last_error);
             }
         }
-        context->capability_ready = 1;
-        set_controller_ready(1);
         /* Opening the management channel clears HCI_BONDABLE.  The legacy
          * HCIDEVUP path deliberately does not restore it once management is
          * active, so an incoming peer would otherwise receive an immediate
@@ -2382,7 +2399,9 @@ static int handle_request(struct bt_context *context, char *message,
             return le_adapter_respond_err(response, response_size, id,
                                            context->last_error);
         }
-        (void)load_keys_into_controller(context);
+        if (restore_controller_bonds(context) != 0)
+            return le_adapter_respond_err(response, response_size, id,
+                                           context->last_error);
         context->last_error[0] = '\0';
         if (status_json(context, data, sizeof(data)) != 0)
             return -1;
@@ -2822,10 +2841,9 @@ int main(int argc, char **argv)
             close(listener);
             return 1;
         }
-        context.capability_ready = 1;
-        set_controller_ready(1);
+        if (restore_controller_bonds(&context) != 0)
+            le_log_warn("btd: bond restoration failed; activation can retry");
     }
-    (void)load_keys_into_controller(&context);
     le_gadget_init(&context.gadget);
     context.wall_clock_enabled = le_gadget_setting_load(WALL_CLOCK_SETTING);
     le_gadget_known_load(&context.known_gadgets, WALL_CLOCK_KNOWN);

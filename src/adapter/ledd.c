@@ -3045,6 +3045,15 @@ static void start_pattern(struct daemon_context *ctx, int kind,
                           const struct colour *colour, unsigned int repeats,
                           const char *owner, double now)
 {
+    /* Only one owner can be saved. A periodic alarm flash yields to a
+       transient over DND in either arrival order; timerd retries next tick. */
+    if (ctx->pattern_active && !strcmp(ctx->pattern_previous_owner, "dnd") &&
+        owner && owner[0] && strcmp(ctx->pattern_owner, owner)) {
+        if (!strcmp(owner, "alarm"))
+            return;
+        if (!strcmp(ctx->pattern_owner, "alarm") && strcmp(owner, "mute"))
+            stop_pattern(ctx, "alarm", now);
+    }
     /* Mute is a persistent underlay, not another transient stack entry.
        Heartbeats update it without interrupting an action or pairing cue. */
     if (owner && !strcmp(owner, "mute")) {
@@ -3106,6 +3115,13 @@ static int dnd_pattern_held(const struct daemon_context *ctx, struct colour *col
         return 1;
     }
     return 0;
+}
+
+static int meter_over_dnd(const struct daemon_context *ctx)
+{
+    return ctx->meter_active && !strcmp(ctx->meter_owner, "buttons") &&
+           ctx->pattern_active && ctx->pattern_kind == PATTERN_SOLID &&
+           !strcmp(ctx->pattern_owner, "dnd");
 }
 
 static void update_pattern(struct daemon_context *ctx, double now);
@@ -3191,6 +3207,10 @@ static void update_pattern(struct daemon_context *ctx, double now)
     struct colour output = ctx->pattern_colour;
     int on = 1;
 
+    if (meter_over_dnd(ctx)) {
+        apply_meter(ctx);
+        return;
+    }
     if (ctx->pattern_kind == PATTERN_DIRECTION) {
         apply_direction_pattern(ctx);
         return;
@@ -3971,10 +3991,13 @@ static int handle_request(struct daemon_context *ctx, int fd,
                             sizeof(pattern)) == 0 && !strcmp(pattern, "stop")) {
             if (ctx->meter_active &&
                 (!owner[0] || !strcmp(owner, ctx->meter_owner))) {
+                int restore_dnd = meter_over_dnd(ctx);
                 idle_note_activity(ctx, now);
                 ctx->meter_active = 0;
                 ctx->meter_owner[0] = '\0';
-                if (!ctx->test_active && !ctx->pattern_active)
+                if (!ctx->test_active && restore_dnd)
+                    update_pattern(ctx, now);
+                else if (!ctx->test_active && !ctx->pattern_active)
                     apply_base_layer(ctx, now);
             }
             return send_response(fd, request.id, 1,
@@ -3995,7 +4018,7 @@ static int handle_request(struct daemon_context *ctx, int fd,
         colour.brightness = brightness;
         idle_note_activity(ctx, now);
         start_meter(ctx, value, &colour, hold, owner, now);
-        if (!ctx->test_active && !ctx->pattern_active)
+        if (!ctx->test_active && (!ctx->pattern_active || meter_over_dnd(ctx)))
             apply_meter(ctx);
         return send_response(fd, request.id, 1, "{\"meter_active\":true}",
                              NULL);

@@ -175,6 +175,24 @@ async function renderWith(value) {
     assert(!panel.includes('<script>') && panel.includes('&quot;&gt;&lt;script&gt;'),
         'the OTA digest was not escaped before rendering');
 
+    for (const file of ['i18n', 'i18n-en', 'i18n-de']) {
+        vm.runInThisContext(fs.readFileSync(`web/js/${file}.js`, 'utf8'), { filename: file });
+    }
+    window.LeI18n.set('de');
+    html = await renderWith(update({ allow_unsigned: true, resolved_release_tag: TAG, ota_sha256: DIGEST }));
+    for (const phrase of ['Systemupdate', 'Installierte Version', 'Update-Kanal', 'Updates automatisch installieren',
+                          'Signaturen werden bei heruntergeladenen Updates immer geprüft.',
+                          'Version 0.14.0 ist auf GitHub Releases verfügbar:', TAG, DIGEST, 'Update installieren']) {
+        assert(html.includes(phrase), `German update panel missing: ${phrase}`);
+    }
+    html = await renderWith(update({ pending_reboot: true, pending_version: '0.14.8<rc>' }));
+    assert(html.includes('Version 0.14.8&lt;rc&gt; ist zum Neustart bereit.') && html.includes('Neu starten und Update anwenden'),
+        'German restart prompt must escape the version');
+    assert(!html.includes('id="allow-unsigned"'), 'hidden setting became visible');
+    html = await renderWith(update({ check_status: 'up-to-date' }));
+    assert(html.includes('Kein Update ausgewählt.'), 'German idle message missing');
+    window.LeI18n.set('en');
+    assert(updatePanel(await renderWith(update({}))).includes('Update channel'), 'language switch did not restore English');
     console.log('update identity browser contract: ok');
 })().catch(error => {
     console.error(`update identity browser contract: FAILED - ${error.message}`);

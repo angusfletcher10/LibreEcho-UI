@@ -114,8 +114,15 @@ class SendspinService(unittest.TestCase):
         cls.tmp.cleanup()
 
     def start(self, *extra, player=True):
-        self.run_dir = Path(tempfile.mkdtemp(prefix='r', dir=self.tmp.name))
+        # The suite already nests TMPDIR. A second level under the compiler
+        # fixture can exceed Linux's 107-byte pathname limit for sendspin.sock.
+        run = tempfile.TemporaryDirectory(prefix='ss')
+        self.addCleanup(run.cleanup)
+        self.run_dir = Path(run.name)
         self.root = self.run_dir / 'root'
+        sink = self.root / 'run/libreecho-audio/sendspin.sock'
+        self.assertLessEqual(len(os.fsencode(sink)), 107,
+                             'Use a shorter TMPDIR for the Sendspin socket')
         # Per-run state file, so nothing written by one test leaks into another.
         self.state = self.run_dir / 'sendspin-state'
         sbin = self.root / 'usr/local/sbin'

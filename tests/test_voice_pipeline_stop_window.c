@@ -98,10 +98,17 @@ static int write_all(int fd, const char *text, size_t size)
     return 0;
 }
 
-static int accept_subscription(int listener, const char *data)
+void le_voice_listening_feedback_set(int active) { (void)active; }
+void le_voice_listening_end_sound(void) {}
+
+/* Either connection may be first if the worker retries the wake socket. */
+static int accept_subscription(int listener, int *wake, int *audio)
 {
     char request[LE_ADAPTER_MSG_MAX], reply[LE_ADAPTER_MSG_MAX];
     size_t used = 0;
+    char cmd[32], *args;
+    unsigned long id;
+    const char *data;
     int client = le_adapter_accept(listener), length;
 
     if (client < 0)
@@ -112,10 +119,22 @@ static int accept_subscription(int listener, const char *data)
         if (request[used++] == '\n')
             break;
     }
-    length = le_adapter_respond_ok(reply, sizeof(reply), 1, data);
+    request[used] = '\0';
+    if (le_adapter_parse_request(request, cmd, sizeof(cmd), &args, &id) < 0)
+        return -1;
+    if (!strcmp(cmd, "subscribe") && *wake < 0) {
+        *wake = client;
+        data = "{\"subscribed\":true}";
+    } else if (!strcmp(cmd, "stream_audio") && *audio < 0) {
+        *audio = client;
+        data = "{\"streaming\":true,\"sample_indexed\":true}";
+    } else {
+        return -1;
+    }
+    length = le_adapter_respond_ok(reply, sizeof(reply), id, data);
     if (length < 0 || write_all(client, reply, (size_t)length) < 0)
         return -1;
-    return client;
+    return 0;
 }
 
 /* The wake socket: optionally announces one wake word mid-stream. */
@@ -125,7 +144,7 @@ static int run_source(const char *path, int wake_at_cycle)
     int16_t speech[FRAME_SAMPLES], silence[FRAME_SAMPLES];
     uint64_t sample = 0;
     unsigned cycle, frame;
-    int listener, wake, audio;
+    int listener, wake = -1, audio = -1;
 
     signal(SIGPIPE, SIG_IGN);
     for (frame = 0; frame < FRAME_SAMPLES; ++frame) {
@@ -135,10 +154,8 @@ static int run_source(const char *path, int wake_at_cycle)
     listener = le_adapter_listen(path);
     if (listener < 0)
         return 1;
-    wake = accept_subscription(listener, "{\"subscribed\":true}");
-    audio = accept_subscription(
-        listener, "{\"streaming\":true,\"sample_indexed\":true}");
-    if (wake < 0 || audio < 0)
+    if (accept_subscription(listener, &wake, &audio) < 0 ||
+        accept_subscription(listener, &wake, &audio) < 0)
         return 1;
     for (cycle = 0; cycle < CYCLES; ++cycle) {
         if ((int)cycle == wake_at_cycle) {

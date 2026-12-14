@@ -90,6 +90,9 @@ struct le_voice_pipeline {
     int16_t pcm_ring[PCM_RING_SAMPLES];
     uint64_t ring_first_sample;
     size_t ring_count;
+    uint64_t stt_next_sample;
+    size_t stt_byte_offset;
+    int stt_read_only;
     size_t stt_line_used;
     char stt_line[LE_ADAPTER_MSG_MAX * 2U];
     char pending_transcript[TRANSCRIPT_MAX];
@@ -331,27 +334,43 @@ static void ring_append(struct le_voice_pipeline *pipeline,
     }
 }
 
-static int ring_write_from(struct le_voice_pipeline *pipeline, int fd,
-                           uint64_t first_sample)
+/* Retain the first unsent byte in the existing capture ring. A slow
+   recogniser must not block wake handling or lose a partial write. */
+static int flush_stt(struct le_voice_pipeline *pipeline, int fd)
 {
-    int16_t buffer[1024];
-    uint64_t available_first = pipeline->ring_first_sample;
-    uint64_t available_end = available_first + pipeline->ring_count;
+    uint64_t end = pipeline->ring_first_sample + pipeline->ring_count;
 
-    if (first_sample < available_first)
-        first_sample = available_first;
-    while (first_sample < available_end) {
-        size_t count = (size_t)(available_end - first_sample);
-        size_t i;
+    while (!pipeline->stt_read_only && pipeline->stt_next_sample < end) {
+        size_t index = pipeline->stt_next_sample % PCM_RING_SAMPLES;
+        size_t count = PCM_RING_SAMPLES - index;
+        const unsigned char *data = (const unsigned char *)&pipeline->pcm_ring[index];
+        ssize_t written;
 
-        if (count > sizeof(buffer) / sizeof(buffer[0]))
-            count = sizeof(buffer) / sizeof(buffer[0]);
-        for (i = 0; i < count; ++i)
-            buffer[i] = pipeline->pcm_ring[
-                (first_sample + i) % PCM_RING_SAMPLES];
-        if (write_all(fd, buffer, count * sizeof(buffer[0])) < 0)
+        if (pipeline->stt_next_sample < pipeline->ring_first_sample) {
+            /* Never splice across overwritten input. The peer may already
+               be transcribing: keep receiving until final or timeout. */
+            fprintf(stderr, "voice: STT input overrun; awaiting final result\n");
+            pipeline->stt_read_only = 1;
+            break;
+        }
+        if (count > end - pipeline->stt_next_sample)
+            count = (size_t)(end - pipeline->stt_next_sample);
+        written = send(fd, data + pipeline->stt_byte_offset,
+                       count * sizeof(int16_t) - pipeline->stt_byte_offset,
+                       MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (written < 0 && errno == EINTR)
+            continue;
+        if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            break;
+        if (written < 0 && (errno == EPIPE || errno == ECONNRESET)) {
+            pipeline->stt_read_only = 1;
+            break;
+        }
+        if (written <= 0)
             return -1;
-        first_sample += count;
+        pipeline->stt_byte_offset += (size_t)written;
+        pipeline->stt_next_sample += pipeline->stt_byte_offset / sizeof(int16_t);
+        pipeline->stt_byte_offset %= sizeof(int16_t);
     }
     return 0;
 }
@@ -440,7 +459,11 @@ static int start_recognition(struct le_voice_pipeline *pipeline,
     if (fd < 0)
         return -1;
     pipeline->stt_line_used = 0;
-    if (ring_write_from(pipeline, fd, detection_sample) < 0) {
+    pipeline->stt_next_sample = detection_sample < pipeline->ring_first_sample
+        ? pipeline->ring_first_sample : detection_sample;
+    pipeline->stt_byte_offset = 0;
+    pipeline->stt_read_only = 0;
+    if (flush_stt(pipeline, fd) < 0) {
         close(fd);
         return -1;
     }
@@ -526,7 +549,8 @@ static int handle_stop_line(struct le_voice_pipeline *pipeline,
 
 static int handle_stt_line(struct le_voice_pipeline *pipeline,
                            int stt_fd, const char *line,
-                           uint64_t detection_sample, int follow_up)
+                           uint64_t detection_sample, int follow_up,
+                           struct le_voice_pipeline_turn *timing)
 {
     struct le_voice_pipeline_turn turn;
     char text[TRANSCRIPT_MAX];
@@ -556,6 +580,7 @@ static int handle_stt_line(struct le_voice_pipeline *pipeline,
     turn.endpoint = strstr(line, "\"endpoint\":true") != NULL;
     turn.follow_up = follow_up;
     turn.whispered = classify_turn_whisper(pipeline, detection_sample);
+    *timing = turn;
     /* An empty final transcript is a recognition failure, not a turn. */
     if (!text[0])
         return -1;
@@ -641,6 +666,9 @@ static void *capture_worker(void *opaque)
         descriptors[1].revents = 0;
         descriptors[2].fd = stt_fd;
         descriptors[2].events = stt_fd >= 0 ? POLLIN : 0;
+        if (stt_fd >= 0 && !pipeline->stt_read_only &&
+            pipeline->stt_next_sample < pipeline->ring_first_sample + pipeline->ring_count)
+            descriptors[2].events |= POLLOUT;
         descriptors[2].revents = 0;
         poll_result = poll(descriptors, stt_fd >= 0 ? 3 : 2, 250);
         if (poll_result < 0 && errno == EINTR)
@@ -699,29 +727,17 @@ static void *capture_worker(void *opaque)
                                         frame.sample_count);
             }
             ring_append(pipeline, &frame);
-            if (stt_fd >= 0 &&
-                frame.first_sample + frame.sample_count >
-                    detection_sample) {
-                size_t offset = frame.first_sample < detection_sample
-                    ? (size_t)(detection_sample - frame.first_sample) : 0;
-
-                /* sttd stops draining this socket the moment its engine
-                   endpoints, because it then blocks waiting for the STT
-                   backend to transcribe.  We keep streaming into a socket
-                   nobody is reading, and when sttd finally publishes the
-                   transcript and closes, the write fails -- and tearing the
-                   recognition down here discarded the transcript that had
-                   already been sent.  Audio after the endpoint is useless
-                   anyway, so drop it and leave the socket open for the poll
-                   loop to deliver the result. */
-                if (offset < frame.sample_count &&
-                    write_all(stt_fd, frame.samples + offset,
-                              (frame.sample_count - offset) *
-                                  sizeof(frame.samples[0])) < 0 &&
-                    errno != EAGAIN && errno != EWOULDBLOCK &&
-                    errno != EPIPE && errno != ECONNRESET)
-                    close_recognition(pipeline, &stt_fd);
-            }
+        }
+        if (stt_fd >= 0 && ((descriptors[1].revents & POLLIN) ||
+                            (descriptors[2].revents & POLLOUT)) &&
+            flush_stt(pipeline, stt_fd) < 0) {
+            if (recognition_active)
+                emit_outcome(pipeline, LE_VOICE_TURN_STT_FAILED,
+                             detection_sample, recognition_follow_up,
+                             recognition_audio_ms, recognition_processing_ms,
+                             recognition_total_ms);
+            recognition_active = 0;
+            close_recognition(pipeline, &stt_fd);
         }
         if (descriptors[0].revents & POLLIN) {
             char line[LE_ADAPTER_MSG_MAX];
@@ -805,9 +821,15 @@ static void *capture_worker(void *opaque)
                     close_recognition(pipeline, &stt_fd);
                 continue;
             }
+            struct le_voice_pipeline_turn timing = {0};
             result = handle_stt_line(
                 pipeline, stt_fd, line, detection_sample,
-                recognition_follow_up);
+                recognition_follow_up, &timing);
+            if (result != 0) {
+                recognition_audio_ms = timing.stt_audio_ms;
+                recognition_processing_ms = timing.stt_processing_ms;
+                recognition_total_ms = timing.stt_total_ms;
+            }
             if (result == 1) {
                 recognition_active = 0;   /* transcript dispatched */
             } else if (result == -1) {

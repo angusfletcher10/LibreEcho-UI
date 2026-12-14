@@ -68,6 +68,13 @@ static void assert_audio_refresh_and_snapshot(const char *path,
     le_timerd_test_monotonic_enabled = 1;
     le_timerd_test_monotonic_ms = 1000;
     assert(le_timer_step(&context.timers, 1000, SYNCED_EPOCH, NULL, 0) == 1);
+    assert(!alarm_ringing(&context));
+    context.timers.timers[0].kind = LE_TIMER_ALARM;
+    assert(alarm_ringing(&context));
+    context.timers.timers[0].reminder = 1;
+    assert(!alarm_ringing(&context));
+    context.timers.timers[0].reminder = 0;
+    context.timers.timers[0].kind = LE_TIMER_COUNTDOWN;
     context.next_ring_ms = 0;
     le_timerd_test_block_audio_ms = 2000;
     ring_tick(&context, 1000);

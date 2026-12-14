@@ -25,6 +25,7 @@
 #include "adapter/adapter.h"
 
 #include <errno.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -105,7 +106,8 @@ static int accept_command(int listener, const char *expected,
         read_line(client, request, sizeof(request)) < 0 ||
         !strstr(request, expected))
         return -1;
-    length = le_adapter_respond_ok(message, sizeof(message), 1, response);
+    length = response ? le_adapter_respond_ok(message, sizeof(message), 1, response)
+                      : le_adapter_respond_err(message, sizeof(message), 1, "refused");
     if (length < 0 || write_all(client, message, (size_t)length) < 0) {
         close(client);
         return -1;
@@ -178,15 +180,17 @@ static int mock_server(char mode, const char *wake_path,
     /* The turn has begun: agentd has captured its history generation. */
     if (write_all(ready_fd, "r", 1) < 0)
         return 1;
-    close(ready_fd);
+    if (mode != 'D')
+        close(ready_fd);
     if (read(release_fd, &release, 1) != 1)
         return 1;
     close(release_fd);
-    if (mode == 't' || mode == 'T') {
+    if (mode == 't' || mode == 'T' || mode == 'D') {
         snprintf(data, sizeof(data),
                  "{\"text\":\"%s\",\"final\":true,\"endpoint\":true,"
                  "\"audio_ms\":200,\"processing_ms\":10,\"total_ms\":210}",
-                 mode == 'T' ? "set a timer for 5 minutes" : "hello");
+                 mode == 'T' ? "set a timer for 5 minutes" :
+                 mode == 'D' ? "stop" : "hello");
         length = le_adapter_format_event(event, sizeof(event), "transcript",
                                          data);
         if (length < 0 || write_all(stt, event, (size_t)length) < 0)
@@ -194,6 +198,15 @@ static int mock_server(char mode, const char *wake_path,
     } else {
         close(stt);
         stt = -1;
+    }
+    if (mode == 'D') {
+        int status = accept_command(timer_listener, "\"cmd\":\"status\"",
+                                    "{\"ringing\":1}");
+        int dismiss = accept_command(timer_listener, "\"cmd\":\"dismiss\"", NULL);
+        if (status < 0 || dismiss < 0 || write(ready_fd, "d", 1) != 1)
+            return 1;
+        close(status);
+        close(dismiss);
     }
     if (mode == 'T') {
         (void)accept_command(timer_listener, "\"cmd\":\"status\"",
@@ -225,7 +238,8 @@ int main(void)
     char config_backup_path[300];
     char history_generation_path[384];
     char history_generation_backup_path[400];
-    char audio_socket[256];
+    char audio_socket[256], radio_socket[256];
+    struct pollfd radio = { -1, POLLIN, 0 };
     char wake_socket[256];
     char stt_socket[256];
     char timer_socket[256];
@@ -239,7 +253,8 @@ int main(void)
         { 'o', 1, "outcome" },
         { 't', 1, "transcript" },
         { 't', 0, "transcript without clear" },
-        { 'T', 0, "timer intent with failing tts" }
+        { 'T', 0, "timer intent with failing tts" },
+        { 'D', 0, "refused voice dismissal" }
     };
     pid_t mock_child = -1;
     pid_t agentd_child = -1;
@@ -261,6 +276,7 @@ int main(void)
     snprintf(credentials_path, sizeof(credentials_path),
              "%s/oauth.json", directory);
     snprintf(capture_path, sizeof(capture_path), "%s/curl.conf", directory);
+    snprintf(radio_socket, sizeof(radio_socket), "%s/radio.sock", directory);
     snprintf(audio_socket, sizeof(audio_socket),
              "%s/audio.sock", directory);
     snprintf(wake_socket, sizeof(wake_socket), "%s/wake.sock", directory);
@@ -307,6 +323,7 @@ int main(void)
                   "--config", config_path,
                   "--credentials", credentials_path,
                   "--curl", "./build/mock-llm-curl",
+                  "--radio-socket", radio_socket,
                   "--audio-socket", audio_socket,
                   "--tts-socket", audio_socket,
                   "--wake-socket", wake_socket,
@@ -333,8 +350,11 @@ int main(void)
 
         /* Wait for recognition to begin: the turn's generation is captured. */
         CHECK(read(ready_pipe[0], &ready, 1) == 1);
-        close(ready_pipe[0]);
-        ready_pipe[0] = -1;
+        if (cases[m].mode == 'D') {
+            unlink(capture_path);
+            radio.fd = le_adapter_listen(radio_socket);
+            CHECK(radio.fd >= 0);
+        }
 
         /* Owner clears the private voice history while the turn is in flight. */
         if (cases[m].clear) {
@@ -346,6 +366,12 @@ int main(void)
         CHECK(write(release_pipe[1], "g", 1) == 1);
         close(release_pipe[1]);
         release_pipe[1] = -1;
+        if (cases[m].mode == 'D') {
+            struct pollfd ack = { ready_pipe[0], POLLIN, 0 };
+            CHECK(poll(&ack, 1, 3000) == 1);
+            CHECK(read(ready_pipe[0], &ready, 1) == 1 && ready == 'd');
+        }
+        close(ready_pipe[0]);
         millisleep(800);
 
         /* The ESPHome last-turn sensors poll this generation and clear when it moves (#398). */
@@ -367,6 +393,13 @@ int main(void)
                 result = 1;
                 goto cleanup;
             }
+        } else if (cases[m].mode == 'D') {
+            CHECK(poll(&radio, 1, 0) == 0);
+            CHECK(access(capture_path, F_OK) < 0 && errno == ENOENT);
+            CHECK(strstr(response, "\"transcript_preview\":\"stop\"") != NULL);
+            CHECK(strstr(response, "\"status\":\"assistant_failed\"") != NULL);
+            CHECK(strstr(response, "\"response_preview\":\"\"") != NULL);
+            CHECK(strstr(response, "\"response_length\":0") != NULL);
         } else if (cases[m].mode == 'T') {
             /*
              * A timer intent answered by the daemon but never heard: the turn
@@ -422,6 +455,10 @@ cleanup:
     unlink(config_path);
     unlink(config_backup_path);
     unlink(history_generation_path);
+    if (radio.fd >= 0) {
+        close(radio.fd);
+        unlink(radio_socket);
+    }
     unlink(history_generation_backup_path);
     unlink(credentials_path);
     unlink(capture_path);

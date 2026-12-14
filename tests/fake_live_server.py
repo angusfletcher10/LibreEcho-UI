@@ -148,6 +148,8 @@ def serve_session(conn, info, log):
             received.append(message)
         if kind == "session.update":
             session = message.get("session", {})
+            if session["audio"]["input"]["format"]["rate"] != 24000:
+                raise ValueError("expected 24 kHz input")
             log("SESSION_UPDATE model=%s voice=%s delegation=%s"
                 % (session.get("model"),
                    (session.get("audio") or {}).get("output", {}).get("voice"),
@@ -156,6 +158,12 @@ def serve_session(conn, info, log):
                              "session": {"id": "fake-session-1"}})
         elif kind == "input_audio.append":
             raw = base64.b64decode(message["audio"])
+            # fake_waked alternates -120/+120. Check the continuous 3:2
+            # interpolation across appends, including the boundary sample.
+            pattern = (-120, 40, 40)
+            for i, (sample,) in enumerate(struct.iter_unpack("<h", raw)):
+                if sample != pattern[(audio_bytes // 2 + i) % 3]:
+                    raise ValueError("discontinuous 24 kHz PCM")
             audio_bytes += len(raw)
             log("AUDIO_APPEND bytes=%d total=%d" % (len(raw), audio_bytes))
             if audio_bytes > 6400 and not delegated:

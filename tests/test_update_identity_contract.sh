@@ -131,12 +131,13 @@ assert 'function updateIdentity(ota){' in ui
 assert "const tag=String(ota&&ota.resolved_release_tag||'').trim();" in ui
 assert "const digest=String(ota&&ota.ota_sha256||'').trim();" in ui
 assert 'const identity=updateIdentity(ota);' in ui
-assert '<dt>Release tag</dt><dd class="mono wrap">${esc(identity.tag)}</dd>' in ui
+tag_label = "<dt>${esc(tr('update.tag','Release tag'))}</dt>"
+assert tag_label + '<dd class="mono wrap">${esc(identity.tag)}</dd>' in ui
 assert '<dt>OTA SHA-256</dt><dd class="mono wrap">${esc(identity.digest)}</dd>' in ui
 assert "(identity.text?': '+esc(identity.text)+'.':'.')" in ui
 # Each row is gated on its own value, so an older device or a failed check
 # leaves the version-only message standing instead of printing "undefined".
-assert '${identity.tag?`<dt>Release tag</dt>' in ui
+assert '${identity.tag?`' + tag_label in ui
 assert '${identity.digest?`<dt>OTA SHA-256</dt>' in ui
 # Whitespace-only or otherwise unusable values are trimmed to nothing, so the
 # page decides on the value it would actually render.

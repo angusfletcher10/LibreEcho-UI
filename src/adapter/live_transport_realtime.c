@@ -56,7 +56,7 @@
 #define WS_READ_TIMEOUT_MS 250
 
 /* Audio the protocol carries, and the shape the device produces. */
-#define WS_INPUT_SAMPLE_RATE 16000U
+#define WS_INPUT_SAMPLE_RATE 24000U
 #define WS_OUTPUT_SAMPLE_RATE 24000U
 #define WS_CONTEXT_CHUNK_MAX 500U
 
@@ -79,6 +79,8 @@ struct ws_state {
     char model[64];
     char voice[32];
     int session_ready;
+    int16_t input_previous;
+    unsigned input_phase;
     char ca_path[256];
     /* JSON scratch for one inbound message. */
     char message[LE_WS_MAX_PAYLOAD];
@@ -615,7 +617,29 @@ static int ws_send_audio(struct le_live_transport *transport,
     if (!state.session_ready || !samples || !count ||
         count > LE_LIVE_AUDIO_SAMPLES)
         return -1;
-    encoded_length = le_b64_encode(samples, count * sizeof(int16_t), encoded,
+    /* 16 kHz capture -> 24 kHz wire PCM. Measure time in thirds of an
+       input interval. Phase zero is the first sample of a new session;
+       subsequent intervals emit at 2/3, then 1/3 and 3/3, alternately. */
+    int16_t pcm[(LE_LIVE_AUDIO_SAMPLES * 3U + 1U) / 2U];
+    size_t used = 0;
+    unsigned phase = state.input_phase;
+    int previous = state.input_previous;
+    for (size_t i = 0; i < count; ++i) {
+        int current = samples[i];
+        if (!phase) {
+            pcm[used++] = samples[i];
+            phase = 2;
+        } else if (phase == 2) {
+            pcm[used++] = (int16_t)((previous + 2 * current) / 3);
+            phase = 1;
+        } else {
+            pcm[used++] = (int16_t)((2 * previous + current) / 3);
+            pcm[used++] = samples[i];
+            phase = 2;
+        }
+        previous = current;
+    }
+    encoded_length = le_b64_encode(pcm, used * sizeof(int16_t), encoded,
                                    sizeof(encoded));
     if (!encoded_length)
         return -1;
@@ -626,6 +650,8 @@ static int ws_send_audio(struct le_live_transport *transport,
         return -1;
     if (le_ws_send_text(&state.ws, message, (size_t)length) < 0)
         return -1;
+    state.input_phase = phase;
+    state.input_previous = samples[count - 1];
     ++state.audio_chunks_out;
     return 0;
 }

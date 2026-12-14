@@ -90,6 +90,10 @@ function harness({ saved, languages, navLanguage, elements = [] }) {
     const app = read('js/app.js');
     check(/function tr\(key,fallback\)/.test(app) && /LeI18n\.languages\(\)/.test(app), 'app.js uses the helper for nav labels and the language picker');
 
+    const german = harness({ saved: 'de' }).ctx.LeI18n;
+    for (const [key, label] of Object.entries({check:'Nach Updates suchen', install:'Update installieren', select:'Update-Datei auswählen', restart:'Neu starten und Update anwenden'})) {
+        check(german.t('update.' + key) === label && app.includes("action(tr('update." + key + "',"), 'German update action: ' + key);
+    }
     const els = [
         element({ 'data-i18n': 'header.reboot' }, 'Reboot'),
         element({ 'data-i18n-aria': 'header.menu_aria', 'aria-label': 'Toggle navigation' }, '')

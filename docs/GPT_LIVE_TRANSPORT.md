@@ -65,8 +65,9 @@ No new credential, no second login, no API key.
 Text frames carrying JSON, one event per frame, `type` as the discriminant.
 Audio is **base64 PCM**, not Opus and not a binary frame:
 
-- input: `audio/pcm` at the rate the device sends (16 kHz from the waked
-  post-AEC stream is the natural choice)
+- input: `audio/pcm` at 24 kHz, converted from the 16 kHz waked post-AEC
+  stream by continuous 3:2 linear interpolation across frames. This is a
+  local transport contract, not proof of subscription endpoint support.
 - output: base64 PCM16 **mono at 24000 Hz** — `DEFAULT_AUDIO_SAMPLE_RATE` in
   `protocol_frameless_bidi.rs`, and the only rate the parser ever reports
 
@@ -127,7 +128,7 @@ wants to describe its own VAD instead of relying on the server default:
   "output_modalities":["audio"],
   "audio":{
     "input":{
-      "format":{"type":"audio/pcm","rate":16000},
+      "format":{"type":"audio/pcm","rate":24000},
       "noise_reduction":{"type":"near_field"},
       "turn_detection":{"type":"server_vad","interrupt_response":true,
                         "create_response":true,"silence_duration_ms":500}
