@@ -13,6 +13,14 @@ except ImportError as exc:
 if importlib.metadata.version('aioesphomeapi')!='46.2.0':
  raise SystemExit('NOT RUN: expected aioesphomeapi==46.2.0, refusing a different client')
 class PinnedFixture(Fixture):
+ def assert_wake_entities(self,entities):
+  from aioesphomeapi.model import SelectInfo
+  self.assertEqual({e.key for e in entities},{1,2,50,404,10,11,12,13,20,21,22,30,40,41,42,43,44,70})
+  wake=next(e for e in entities if e.key==44)
+  self.assertIsInstance(wake,SelectInfo)
+  self.assertEqual((wake.object_id,wake.name),('wake_engine','Wake engine'))
+  self.assertEqual(list(wake.options),['executorch','microwakeword'])
+
  async def wait_for(self,predicate,description):
   end=time.monotonic()+3
   while time.monotonic()<end:
@@ -74,7 +82,7 @@ class PinnedFixture(Fixture):
    client=APIClient('127.0.0.1',self.port,client_info='LibreEcho isolated acceptance',provide_time=False)
    try:
     await client.connect(login=True);info=await client.device_info();self.assertEqual(info.name,'fixture-satellite');self.assertEqual(info.mac_address,'02:00:00:00:00:01');self.assertEqual(info.voice_assistant_feature_flags,61);self.assertEqual(info.bluetooth_proxy_feature_flags,0,'BLE proxy is opt-in (esphome_bluetooth_proxy), off by default')
-    self.assertEqual((client.api_version.major,client.api_version.minor),(1,14));entities,services=await client.list_entities_services();self.assertEqual({e.key for e in entities},{1,2,50,404,10,11,12,13,20,21,22,30,40,41,42,43,70});self.assertEqual(sorted(x.name for x in services),['announce','play_sound','set_ring'])
+    self.assertEqual((client.api_version.major,client.api_version.minor),(1,14));entities,services=await client.list_entities_services();self.assert_wake_entities(entities);self.assertEqual(sorted(x.name for x in services),['announce','play_sound','set_ring'])
     from aioesphomeapi.model import ButtonInfo
     cancel=next(e for e in entities if isinstance(e,ButtonInfo));self.assertEqual((cancel.key,cancel.object_id,cancel.name),(404,'cancel_request','Cancel request'))
     from aioesphomeapi.model import MediaPlayerEntityFeature,MediaPlayerInfo
@@ -119,7 +127,7 @@ class PinnedFixture(Fixture):
    await asyncio.sleep(.05)
    good=APIClient('127.0.0.1',self.port,noise_psk=encoded,provide_time=False)
    try:
-    await good.connect(login=True);info=await good.device_info();self.assertFalse(info.api_encryption_provisionable);entities,_=await good.list_entities_services();self.assertEqual({e.key for e in entities},{1,2,50,404,10,11,12,13,20,21,22,30,40,41,42,43,70})
+    await good.connect(login=True);info=await good.device_info();self.assertFalse(info.api_encryption_provisionable);entities,_=await good.list_entities_services();self.assert_wake_entities(entities)
     await self.exercise_controls_and_voice(good)
     await good._get_connection().send_message_await_response(PingRequest(),PingResponse);await good.disconnect()
    finally:await good.disconnect(force=True)
