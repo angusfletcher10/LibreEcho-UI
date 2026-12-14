@@ -12,8 +12,6 @@
 PAYLOAD=${PAYLOAD:-/data/libreecho/features/wakeword/payload.squashfs}
 RUNTIME_ROOT=${RUNTIME_ROOT:-/run/libreecho/features/wakeword/root}
 DAEMON=${DAEMON:-$RUNTIME_ROOT/usr/local/sbin/libreecho-waked}
-MODEL_ROOT=${MODEL_ROOT:-$RUNTIME_ROOT/usr/local/share/libreecho/openwakeword}
-MWW_MODEL_ROOT=${MWW_MODEL_ROOT:-$RUNTIME_ROOT/usr/local/share/libreecho/openwakeword/microwakeword/alexa}
 WEB_CONFIG=${WEB_CONFIG:-/data/libreecho/config/web-config.json}
 PIDFILE=${PIDFILE:-/var/run/libreecho-waked.pid}
 LOGFILE=${LOGFILE:-/var/log/libreecho-waked.log}
@@ -188,6 +186,22 @@ wait_for_microphone() {
 start_service() {
     if is_running; then echo "libreecho-waked already running"; return 0; fi
     mount_runtime || return 1
+    # Select one layout after mounting. Never mix a partial new payload with
+    # old files, or pass dual-only options to a legacy single-engine daemon.
+    share=$RUNTIME_ROOT/usr/local/share/libreecho
+    if [ -d "$share/wakeword" ]; then
+        MODEL_ROOT=${MODEL_ROOT:-$share/wakeword/openwakeword}
+        MWW_MODEL_ROOT=${MWW_MODEL_ROOT:-$share/wakeword/microwakeword/alexa}
+    else
+        MODEL_ROOT=${MODEL_ROOT:-$share/openwakeword}
+        if [ -d "$share/openwakeword/microwakeword" ]; then
+            MWW_MODEL_ROOT=${MWW_MODEL_ROOT:-$share/openwakeword/microwakeword/alexa}
+        fi
+    fi
+    DUAL_ARGS=
+    if [ -n "${MWW_MODEL_ROOT:-}" ]; then
+        DUAL_ARGS="--mww-model-dir $MWW_MODEL_ROOT --config $WEB_CONFIG"
+    fi
     # The stock model is checked even when a custom one is selected: it is
     # what the device falls back to.
     [ -x "$DAEMON" ] &&
@@ -262,7 +276,7 @@ start_service() {
         SECOND_ARG="--second-model-dir $SECOND_MODEL_ROOT"
         model_note "listening for a second wake word from $SECOND_MODEL_ROOT"
     fi
-    ARGS=${ARGS:---foreground --socket $SOCKET --mic-socket $MIC_SOCKET $AEC_REFERENCE_ARG --model-dir $MODEL_ROOT --mww-model-dir $MWW_MODEL_ROOT --config $WEB_CONFIG --wake-threads 1 --vad-floor-rms $VAD_FLOOR_RMS $DUMP_ARG $SECOND_ARG}
+    ARGS=${ARGS:---foreground --socket $SOCKET --mic-socket $MIC_SOCKET $AEC_REFERENCE_ARG --model-dir $MODEL_ROOT $DUAL_ARGS --wake-threads 1 --vad-floor-rms $VAD_FLOOR_RMS $DUMP_ARG $SECOND_ARG}
     launch_daemon
     # waked exits at startup when it cannot load its models. Only a custom
     # model gets this check, and a failure restarts on the stock model.

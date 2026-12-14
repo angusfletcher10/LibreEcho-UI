@@ -36,8 +36,13 @@
 #define DEFAULT_LED_SOCKET LE_ADAPTER_LED_SOCK
 #define DEFAULT_REFERENCE_SOCKET \
     "/run/libreecho-audio/aec-reference.sock"
-#define DEFAULT_MODEL_DIRECTORY \
-    "/usr/share/libreecho/openwakeword"
+#ifdef LE_WAKE_DUAL_ENGINE
+#define WAKE_MODEL_ROOT "/usr/local/share/libreecho/wakeword"
+#define DEFAULT_MODEL_DIRECTORY WAKE_MODEL_ROOT "/openwakeword"
+#define DEFAULT_MWW_DIRECTORY WAKE_MODEL_ROOT "/microwakeword/alexa"
+#else
+#define DEFAULT_MODEL_DIRECTORY "/usr/share/libreecho/openwakeword"
+#endif
 #define MIC_BUFFER_BYTES (LE_VOICE_AEC_FRAME_SAMPLES * 2U * 8U)
 #define PREROLL_SAMPLES (LE_VOICE_AEC_RATE * 3U)
 #define REFERENCE_TIMEOUT_NS 250000000ULL
@@ -1379,7 +1384,7 @@ int main(int argc, char **argv)
         WAKE_ACCEPT_THRESHOLD,
         NULL
 #ifdef LE_WAKE_DUAL_ENGINE
-        , "executorch", "/usr/local/share/libreecho/openwakeword/microwakeword/alexa", DEFAULT_WEB_CONFIG
+        , "executorch", DEFAULT_MWW_DIRECTORY, DEFAULT_WEB_CONFIG
 #endif
     };
     int i;

@@ -2809,8 +2809,10 @@ successful `200` response with `data.available: false` and
 Select the on-device engine and update its detection sensitivity. `wake_engine`
 is `executorch` or `microwakeword` (new install default). Both bundled models
 use **Alexa**. Engine selection does not select STT/TTS or enable server-side
-wake detection. microWakeWord requires its own compatible model pair
-under the wakeword root: `microwakeword/alexa/alexa.json` and
+wake detection. In the dual-engine payload, `/usr/local/share/libreecho/wakeword/`
+contains sibling `openwakeword/` and `microwakeword/` directories. Init also
+reads older payloads in place without moving owner models or changing settings.
+microWakeWord requires its own compatible model pair under the wakeword root: `microwakeword/alexa/alexa.json` and
 `microwakeword/alexa/alexa.tflite`; an ExecuTorch model cannot run there.
 
 `GET /api/v1/wake-word` includes the configured `wake_engine`,

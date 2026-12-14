@@ -13,7 +13,8 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$T/bin" "$T/root/usr/local/sbin" "$T/models"
-STOCK=$T/root/usr/local/share/libreecho/openwakeword
+SHARE=$T/root/usr/local/share/libreecho
+STOCK=$SHARE/openwakeword
 model() {
     mkdir -p "$1"
     for f in melspectrogram.onnx embedding_model.onnx alexa_v0.1.onnx; do
@@ -84,7 +85,25 @@ expect() {
     echo "waked init: $name"
 }
 
-expect "no selection runs the stock model" "$STOCK"
+expect "legacy single-engine payload" "$STOCK"
+if grep -Eq -- '--mww-model-dir|--config ' "$T/args"; then
+    echo "FAIL: legacy daemon received dual-only options" >&2; exit 1
+fi
+mkdir -p "$STOCK/microwakeword/alexa"
+expect "legacy nested dual payload" "$STOCK"
+grep -Fq -- "--mww-model-dir $STOCK/microwakeword/alexa --config " "$T/args"
+
+STOCK=$SHARE/wakeword/openwakeword
+MWW=$SHARE/wakeword/microwakeword/alexa
+mkdir -p "$MWW"
+if run start; then
+    echo "FAIL: incomplete new payload borrowed old models" >&2; exit 1
+fi
+model "$STOCK"
+expect "sibling model directories take precedence" "$STOCK"
+grep -Fq -- "--mww-model-dir $MWW --config " "$T/args"
+MODEL_ROOT=$SHARE/openwakeword MWW_MODEL_ROOT=$T/override expect "explicit overrides" "$SHARE/openwakeword"
+grep -Fq -- "--mww-model-dir $T/override --config " "$T/args"
 
 model "$T/models/mine"
 echo mine >"$T/wake-model"
