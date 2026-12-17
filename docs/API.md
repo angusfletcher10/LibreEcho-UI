@@ -495,6 +495,8 @@ successful `200` response with `data.available: false` and
 `data.unavailable: true`; the browser uses that explicit capability result to
 render the existing unsupported state without logging an HTTP error.
 
+On Radar, `microphone_gain` reports the requested percentage, not a measured level. `microphone_gain_hardware` (MICPGA, 0–80) and `microphone_input_gain_hardware` (DIF1, 0–1) report raw mixer values, not dB. Each group independently returns `available: false` if incomplete or unsupported. Otherwise `raw_stereo_values` contains four [left, right] pairs in `adc_order` A through D, `raw_minimum` and `raw_maximum` describe the range, and `consistent` means all eight readings match one another, not necessarily the request. Reading status does not set the gains.
+
 **Response:**
 ```json
 {
@@ -502,6 +504,8 @@ render the existing unsupported state without logging an HTTP error.
   "data": {
     "volume": 50,
     "microphone_gain": 65,
+    "microphone_gain_hardware": {"available": false},
+    "microphone_input_gain_hardware": {"available": false},
     "notification_volume": 70,
     "microphone_muted": false,
     "startup_sound": true,

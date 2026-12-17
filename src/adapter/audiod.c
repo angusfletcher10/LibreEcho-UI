@@ -238,6 +238,8 @@ struct audio_hw {
     char pcm_path[64];
     struct audio_control master;
     struct audio_control capture;
+    struct audio_control dif1[8]; /* Read-only exact differential input observations. */
+    struct audio_control micpga[4]; /* Exact Radar ADC controls, never guessed by score. */
     struct audio_control capture_switch;
     struct audio_control amplifier_switch;
     int have_card_info;
@@ -250,6 +252,7 @@ struct audio_hw {
        something asks.  Used to notice an outside writer changing the mixer. */
     int requested_volume;
     int volume_guard_warned;
+    long long guard_due_ms;
     int reference_ready;
     int volume_publish_pending;
     long long last_volume_retry_ms;
@@ -778,6 +781,28 @@ static int enumerate_controls(struct audio_hw *audio)
             info.type != SNDRV_CTL_ELEM_TYPE_INTEGER64)
             continue;
         consider_control(&audio->master, &ids[i], &info, 0);
+        {
+            static const char *const names[4] = {
+                "ADC_A MICPGA Volume Ctrl", "ADC_B MICPGA Volume Ctrl",
+                "ADC_C MICPGA Volume Ctrl", "ADC_D MICPGA Volume Ctrl"
+            };
+            unsigned int adc;
+            for (adc = 0; adc < 4; ++adc)
+                if (!strcmp((const char *)ids[i].name, names[adc]))
+                    select_control(&audio->micpga[adc], &ids[i], &info);
+        }
+        {
+            static const char *const names[8] = {
+                "ADC_A DIF1_L Input Gain", "ADC_A DIF1_R Input Gain",
+                "ADC_B DIF1_L Input Gain", "ADC_B DIF1_R Input Gain",
+                "ADC_C DIF1_L Input Gain", "ADC_C DIF1_R Input Gain",
+                "ADC_D DIF1_L Input Gain", "ADC_D DIF1_R Input Gain"
+            };
+            unsigned int channel;
+            for (channel = 0; channel < 8; ++channel)
+                if (!strcmp((const char *)ids[i].name, names[channel]))
+                    select_control(&audio->dif1[channel], &ids[i], &info);
+        }
         consider_control(&audio->capture, &ids[i], &info, 1);
         consider_control(&audio->capture_switch, &ids[i], &info, 2);
     }
@@ -1042,7 +1067,10 @@ static void owner_tone_log(const int halves[LE_EQ_BANDS], const char *preset);
 static int audio_set_volume(struct audio_hw *audio, int volume);
 static int airplay_media_active(void);
 
-static void refresh_state(struct audio_hw *audio)
+static int micpga_snapshot(const struct audio_hw *, int [4][2]);
+static int micpga_count(const struct audio_hw *);
+
+static void refresh_state_mode(struct audio_hw *audio, int maintain)
 {
     long long value;
     int reference_ok = 0;
@@ -1059,7 +1087,7 @@ static void refresh_state(struct audio_hw *audio)
         reference_ok = is_speaker_pcm_volume(&audio->master) &&
                        reference >= min && reference <= max && value == reference;
         /* Physical PCM remains at 0 dB even while sender media plays. */
-        if (!reference_ok && audio->requested_volume >= 0) {
+        if (maintain && !reference_ok && audio->requested_volume >= 0) {
             int warn = !audio->volume_guard_warned;
             if (warn)
                 le_log_warn("audiod: physical reference changed: raw %lld of %lld..%lld; restoring unity",
@@ -1077,17 +1105,36 @@ static void refresh_state(struct audio_hw *audio)
         audio->output_available = reference_ok && !audio->volume_publish_pending &&
                                   audio->master.found &&
                                   access(audio->pcm_path, F_OK) == 0;
-    if (read_control_value(audio, &audio->capture, &value) == 0) {
+    /* Radar gain is the requested configuration, not an inverse of a lossy
+     * hardware mapping or a guessed single ADC. Actual values are separate. */
+    if (!micpga_count(audio) && read_control_value(audio, &audio->capture, &value) == 0) {
         long long min = audio->capture.info.type == SNDRV_CTL_ELEM_TYPE_INTEGER64
-                      ? audio->capture.info.value.integer64.min
-                      : audio->capture.info.value.integer.min;
+                      ? audio->capture.info.value.integer64.min : audio->capture.info.value.integer.min;
         long long max = audio->capture.info.type == SNDRV_CTL_ELEM_TYPE_INTEGER64
-                      ? audio->capture.info.value.integer64.max
-                      : audio->capture.info.value.integer.max;
+                      ? audio->capture.info.value.integer64.max : audio->capture.info.value.integer.max;
         audio->gain = percent_from_range(value, min, max);
     }
     if (read_control_value(audio, &audio->capture_switch, &value) == 0)
         audio->muted = audio->capture_switch.mute_semantics ? (value != 0) : (value == 0);
+}
+
+/* Maintenance callers retain the native speaker reference guard. */
+static void refresh_state(struct audio_hw *audio) { refresh_state_mode(audio, 1); }
+
+/* Run maintenance independently of status and bound poll by the remaining
+ * interval. A busy socket or EINTR must not restart the guard clock. */
+static int reference_guard_wait(struct audio_hw *audio, long long now_ms)
+{
+    if (now_ms <= 0) {
+        refresh_state(audio);
+        audio->guard_due_ms = 0;
+        return VOLUME_GUARD_POLL_MS;
+    }
+    if (audio->guard_due_ms && now_ms >= audio->guard_due_ms)
+        refresh_state(audio);
+    if (now_ms >= audio->guard_due_ms)
+        audio->guard_due_ms = now_ms + VOLUME_GUARD_POLL_MS;
+    return (int)(audio->guard_due_ms - now_ms);
 }
 
 static int amplifier_active(const struct audio_hw *audio)
@@ -1183,6 +1230,94 @@ static int audio_set_volume(struct audio_hw *audio, int volume)
     audio->volume_publish_pending = 0;
     audio->volume_guard_warned = 0;
     return 0;
+}
+
+/* Radar's four stereo PGAs are one array setting, not the single control
+ * selected by the generic capture score. Match exact names AND metadata.
+ * Missing/partial/unknown metadata never authorizes a partial board write. */
+static int micpga_count(const struct audio_hw *audio)
+{
+    int i, count = 0;
+    for (i = 0; i < 4; ++i) count += !!audio->micpga[i].found;
+    return count;
+}
+
+static int micpga_snapshot(const struct audio_hw *audio, int raw[4][2])
+{
+    int i, channel;
+    if (audio->ctl_fd < 0 || micpga_count(audio) != 4) return -1;
+    for (i = 0; i < 4; ++i) {
+        const struct audio_control *control = &audio->micpga[i];
+        struct snd_ctl_elem_value value;
+        if (control->info.type != SNDRV_CTL_ELEM_TYPE_INTEGER ||
+            control->info.count != 2 || control->info.value.integer.min != 0 ||
+            control->info.value.integer.max != 80 ||
+            !(control->info.access & SNDRV_CTL_ELEM_ACCESS_READ)) return -1;
+        memset(&value, 0, sizeof(value)); value.id = control->id;
+        if (ioctl(audio->ctl_fd, SNDRV_CTL_IOCTL_ELEM_READ, &value) < 0) return -1;
+        for (channel = 0; channel < 2; ++channel) {
+            long v = value.value.integer.value[channel];
+            if (v < 0 || v > 80) return -1;
+            raw[i][channel] = (int)v;
+        }
+    }
+    return 0;
+}
+
+
+static int micpga_json(const struct audio_hw *audio, char *out, size_t size)
+{
+    int raw[4][2] = {{0}}, i, consistent = 1;
+    int available = micpga_snapshot(audio, raw) == 0;
+    if (!available)
+        return snprintf(out, size, "\"micpga_available\":false,");
+    for (i = 0; i < 4; ++i)
+        if (raw[i][0] != raw[0][0] || raw[i][1] != raw[0][0]) consistent = 0;
+    return snprintf(out, size,
+        "\"micpga_available\":%s,\"micpga_consistent\":%s,"
+        "\"micpga_0\":%d,\"micpga_1\":%d,\"micpga_2\":%d,\"micpga_3\":%d,"
+        "\"micpga_4\":%d,\"micpga_5\":%d,\"micpga_6\":%d,\"micpga_7\":%d,",
+        available ? "true" : "false", available && consistent ? "true" : "false",
+        raw[0][0], raw[0][1], raw[1][0], raw[1][1],
+        raw[2][0], raw[2][1], raw[3][0], raw[3][1]);
+}
+
+/* Installed SOC_SINGLE(max1) reports BOOLEAN for these names; INTEGER is
+ * also supported when an equivalent native provider supplies exact metadata.
+ * Observe all eight or publish unavailable; never write these controls. */
+static int dif1_snapshot(const struct audio_hw *audio, int raw[8])
+{
+    int observed[8], i;
+    if (audio->ctl_fd < 0) return -1;
+    for (i = 0; i < 8; ++i) {
+        const struct audio_control *c = &audio->dif1[i];
+        struct snd_ctl_elem_value value;
+        long n;
+        if (!c->found || (c->info.type != SNDRV_CTL_ELEM_TYPE_BOOLEAN &&
+            c->info.type != SNDRV_CTL_ELEM_TYPE_INTEGER) || c->info.count != 1 ||
+            c->info.value.integer.min != 0 || c->info.value.integer.max != 1 ||
+            !(c->info.access & SNDRV_CTL_ELEM_ACCESS_READ)) return -1;
+        memset(&value, 0, sizeof(value)); value.id = c->id;
+        if (ioctl(audio->ctl_fd, SNDRV_CTL_IOCTL_ELEM_READ, &value) < 0) return -1;
+        n = value.value.integer.value[0];
+        if (n < 0 || n > 1) return -1;
+        observed[i] = (int)n;
+    }
+    memcpy(raw, observed, sizeof(observed));
+    return 0;
+}
+
+static int dif1_json(const struct audio_hw *audio, char *out, size_t size)
+{
+    int raw[8], n;
+    if (dif1_snapshot(audio, raw) < 0)
+        n = snprintf(out, size, "\"dif1_available\":false,");
+    else n = snprintf(out, size,
+        "\"dif1_available\":true,\"dif1_0\":%d,\"dif1_1\":%d,"
+        "\"dif1_2\":%d,\"dif1_3\":%d,\"dif1_4\":%d,\"dif1_5\":%d,"
+        "\"dif1_6\":%d,\"dif1_7\":%d,",
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]);
+    return n >= 0 && (size_t)n < size ? n : -1;
 }
 
 static int audio_set_gain(struct audio_hw *audio, int gain)
@@ -2766,21 +2901,23 @@ static int handle_request(struct audio_hw *audio, char *message,
     unsigned long id;
     long value;
     int boolean;
-    char data[1024], eq[160];
+    char data[2048], eq[160], mic[512], dif[256];
 
     if (parse_request(message, &id, command, sizeof(command)) < 0)
         return response_error(response, response_size, 0, "malformed request");
     le_log_debug("audiod: cmd=\"%s\" id=%lu", command, id);
 
     if (!strcmp(command, "status")) {
-        refresh_state(audio);
+        refresh_state_mode(audio, 0);
         reap_noise(audio);
         audio->amplifier_on = amplifier_active(audio);
         if (le_eq_json(eq, sizeof(eq), audio->eq_preset[0] ? audio->eq_preset : "flat",
                        audio->eq_halves) < 0)
             return response_error(response, response_size, id, "status unavailable");
+        if (micpga_json(audio, mic, sizeof(mic)) < 0 || dif1_json(audio, dif, sizeof(dif)) < 0)
+            return response_error(response, response_size, id, "microphone gain readback unavailable");
         (void)snprintf(data, sizeof(data),
-                       "{\"volume\":%d,\"microphone_gain\":%d,"
+                       "{%s%s\"volume\":%d,\"microphone_gain\":%d,"
                        "\"notification_volume\":%d,\"muted\":%s,"
                        "\"startup_sound\":%s,\"amplifier_on\":%s,"
                        "\"volume_leveling\":%s,"
@@ -2793,7 +2930,7 @@ static int handle_request(struct audio_hw *audio, char *message,
                        "\"noise_level\":%d,\"noise_remaining_seconds\":%ld,"
                        "\"do_not_disturb\":%s,"
                        "\"eq\":%s,\"boost_db\":%d}",
-                       audio->volume, audio->gain,
+                       mic, dif, audio->volume, audio->gain,
                        audio->reply_volume_custom ? audio->reply_volume
                                                   : audio->notification_volume,
                        audio->muted ? "true" : "false",
@@ -3717,16 +3854,15 @@ int main(int argc, char **argv)
          * way. Two mixer reads a second is a cheap price for not being
          * startled.
          */
-        poll_result = poll(pollfds, nfds, VOLUME_GUARD_POLL_MS);
+        poll_result = poll(pollfds, nfds,
+                           reference_guard_wait(&audio, monotonic_millis()));
         if (poll_result < 0) {
             if (errno == EINTR)
                 continue;
             break;
         }
-        if (poll_result == 0) {
-            refresh_state(&audio);
+        if (poll_result == 0)
             continue;
-        }
         if (pollfds[0].revents & POLLIN)
             (void)accept_client(listen_fd, clients);
         for (i = 1; i < (int)nfds; ++i) {

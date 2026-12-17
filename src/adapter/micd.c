@@ -715,6 +715,7 @@ static int configure_capture_path(const struct micd_config *config)
         {"SpiTimeStamps", "0", NULL}
     };
     size_t i;
+    unsigned int fallback_mask = 0;
 
     for (i = 0; i < sizeof(settings) / sizeof(settings[0]); ++i) {
         if (apply_mixer_setting(config->mixer_bin, &settings[i]) < 0) {
@@ -752,9 +753,13 @@ static int configure_capture_path(const struct micd_config *config)
                              micpga_controls[i]);
                 return -1;
             }
+            fallback_mask |= 1U << i;
         }
     }
-    le_log_info("micd: capture PGA set to %s", micpga);
+    /* Successful mixer commands do not constitute independent ADC readback. */
+    le_log_info("micd: capture PGA requested_raw=%s fallback_mask=0x%x "
+                "fallback_raw=%d; actual hardware gain unverified",
+                micpga, fallback_mask, MICPGA_DEFAULT_VOLUME);
     return 0;
 }
 

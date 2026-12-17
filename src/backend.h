@@ -44,7 +44,10 @@ struct le_audio_state { int volume, microphone_gain, notification_volume, muted,
  /* Owner four-band equaliser (owner_eq.h): band gains in half-decibels
     (bass, low_mid, high_mid, treble; -12..12 = -6..+6 dB) and the display
     preset name ("" means flat). boost_db is the speaker boost: 0, 3 or 6. */
- int eq_halves[4]; char eq_preset[16]; int boost_db; };
+ int eq_halves[4]; char eq_preset[16]; int boost_db;
+ /* Optional actual stereo ADC readback; unavailable is never synthesized. */
+ int micpga_available, micpga_raw[8];
+ int dif1_available, dif1_raw[8]; };
 /*
  * Spotify Connect. installed is 0 when the librespot-based daemon is not in
  * the image, which is different from being switched off: the UI must be able

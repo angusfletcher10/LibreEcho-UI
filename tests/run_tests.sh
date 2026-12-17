@@ -161,6 +161,7 @@ make build/test-sound-store build/test-event-sound
 ./build/test-dnd-audio
 ./build/test-cue-rate-limit
 ./build/test-audiod-review
+python3 tests/run_radar_audio_qualification.py
 ./build/test-led-night-review
 ./build/test-button-settings
 ./build/test-alarm-time-consistency
