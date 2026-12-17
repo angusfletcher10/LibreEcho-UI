@@ -252,6 +252,7 @@ struct audio_hw {
        something asks.  Used to notice an outside writer changing the mixer. */
     int requested_volume;
     int volume_guard_warned;
+    long long guard_due_ms;
     int reference_ready;
     int volume_publish_pending;
     long long last_volume_retry_ms;
@@ -1119,6 +1120,22 @@ static void refresh_state_mode(struct audio_hw *audio, int maintain)
 
 /* Maintenance callers retain the native speaker reference guard. */
 static void refresh_state(struct audio_hw *audio) { refresh_state_mode(audio, 1); }
+
+/* Run maintenance independently of status and bound poll by the remaining
+ * interval. A busy socket or EINTR must not restart the guard clock. */
+static int reference_guard_wait(struct audio_hw *audio, long long now_ms)
+{
+    if (now_ms <= 0) {
+        refresh_state(audio);
+        audio->guard_due_ms = 0;
+        return VOLUME_GUARD_POLL_MS;
+    }
+    if (audio->guard_due_ms && now_ms >= audio->guard_due_ms)
+        refresh_state(audio);
+    if (now_ms >= audio->guard_due_ms)
+        audio->guard_due_ms = now_ms + VOLUME_GUARD_POLL_MS;
+    return (int)(audio->guard_due_ms - now_ms);
+}
 
 static int amplifier_active(const struct audio_hw *audio)
 {
@@ -3837,16 +3854,15 @@ int main(int argc, char **argv)
          * way. Two mixer reads a second is a cheap price for not being
          * startled.
          */
-        poll_result = poll(pollfds, nfds, VOLUME_GUARD_POLL_MS);
+        poll_result = poll(pollfds, nfds,
+                           reference_guard_wait(&audio, monotonic_millis()));
         if (poll_result < 0) {
             if (errno == EINTR)
                 continue;
             break;
         }
-        if (poll_result == 0) {
-            refresh_state(&audio);
+        if (poll_result == 0)
             continue;
-        }
         if (pollfds[0].revents & POLLIN)
             (void)accept_client(listen_fd, clients);
         for (i = 1; i < (int)nfds; ++i) {

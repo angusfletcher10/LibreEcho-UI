@@ -16,8 +16,17 @@ int main(void)
     assert(handle_request(&a, request, response, sizeof(response)) > 0);
     assert(strstr(response, "\"ok\":true") && strstr(response, "\"microphone_gain\":81"));
     assert(writes == 0 && a.gain == 81);
-    refresh_state(&a);
+    /* Busy clients keep waking poll; status must not reset the deadline. */
+    a.guard_due_ms = 1000 + VOLUME_GUARD_POLL_MS;
+    for (i = 0; i < VOLUME_GUARD_POLL_MS; i += 50) {
+        assert(reference_guard_wait(&a, 1000 + i) == VOLUME_GUARD_POLL_MS - i);
+        assert(handle_request(&a, request, response, sizeof(response)) > 0);
+        assert(writes == 0);
+    }
+    assert(reference_guard_wait(&a, 1000 + VOLUME_GUARD_POLL_MS) == VOLUME_GUARD_POLL_MS);
     assert(writes == 1 && values[0][0] == 127);
+    assert(reference_guard_wait(&a, 1001 + VOLUME_GUARD_POLL_MS) == VOLUME_GUARD_POLL_MS - 1);
+    assert(writes == 1);
     puts("maintenance refresh still restores drifted speaker unity: PASS");
     puts("actual status dispatch with speaker drift and mixed ADC: zero mixer writes; requested81 retained: PASS");
     for (i = 1; i <= 4; ++i) {
