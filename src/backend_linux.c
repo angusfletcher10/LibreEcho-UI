@@ -1315,6 +1315,46 @@ static void read_owner_eq(const char *response, struct le_audio_state *o)
     snprintf(o->eq_preset, sizeof(o->eq_preset), "%s", canonical);
 }
 
+/* Reuse native bounded JSON spans: no prefix integers, duplicate keys,
+ * nested impostors, truncated objects or malformed advertised availability. */
+static int read_gain_observation(const char *response, const char *prefix, int maximum, int *availability, int output[8])
+{
+    struct json_member members[128];
+    size_t count, i;
+    int advertised = 0, available = 0, seen = 0, raw[8] = {0};
+    *availability = 0;
+    if (json_object_members(response, strlen(response), members, 128, &count) < 0) return LE_IO;
+    for (i = 0; i < count; ++i) {
+        char key[96];
+        int channel, value;
+        char available_key[40]; size_t prefix_len = strlen(prefix);
+        snprintf(available_key, sizeof(available_key), "%s_available", prefix);
+        if (json_string_span(members[i].name - 1, members[i].name_len + 2, key, sizeof(key)) < 0) return LE_IO;
+        if (!strcmp(key, available_key)) {
+            if (advertised++ || json_bool_span(members[i].value, members[i].value_len, &available) < 0) return LE_IO;
+        } else if (!strncmp(key, prefix, prefix_len) && key[prefix_len] == '_' && key[prefix_len+1] >= '0' && key[prefix_len+1] <= '7' && !key[prefix_len+2]) {
+            channel = key[prefix_len+1] - '0';
+            /* The pinned int_span accepts decimal/exponent prefixes; raw ADC
+             * observations require a JSON integer, so exclude those forms. */
+            if ((seen & (1 << channel)) || memchr(members[i].value, '.', members[i].value_len) ||
+                memchr(members[i].value, 'e', members[i].value_len) || memchr(members[i].value, 'E', members[i].value_len) ||
+                json_int_span(members[i].value, members[i].value_len, &value) < 0 || value < 0 || value > maximum) return LE_IO;
+            seen |= 1 << channel; raw[channel] = value;
+        }
+    }
+    /* Omission supports older native daemons; advertised true requires all8. */
+    if (available) {
+        if (seen != 255) return LE_IO;
+        memcpy(output, raw, sizeof(raw)); *availability = 1;
+    }
+    return LE_OK;
+}
+
+static int read_micpga(const char *response, struct le_audio_state *o)
+{ return read_gain_observation(response, "micpga", 80, &o->micpga_available, o->micpga_raw); }
+static int read_dif1(const char *response, struct le_audio_state *o)
+{ return read_gain_observation(response, "dif1", 1, &o->dif1_available, o->dif1_raw); }
+
 static int audio(struct le_backend *b, struct le_audio_state *o)
 {
     char response[LE_ADAPTER_MSG_MAX];
@@ -1327,6 +1367,7 @@ static int audio(struct le_backend *b, struct le_audio_state *o)
     memset(o, 0, sizeof(*o));
     if (json_get_int(response, "volume", &v) > 0) { o->volume = v; found = 1; }
     if (json_get_int(response, "microphone_gain", &v) > 0) { o->microphone_gain = v; found = 1; }
+    if (read_micpga(response, o) != LE_OK || read_dif1(response, o) != LE_OK) return LE_IO;
     if (json_get_int(response, "notification_volume", &v) > 0) { o->notification_volume = v; found = 1; }
     if (json_get_bool(response, "muted", &v) > 0) { o->muted = v; found = 1; }
     /* Older audiod builds do not report it; leveling is then off (default). */

@@ -2,6 +2,7 @@
 set -eu
 URL=${LIBREECHO_TEST_URL:-http://127.0.0.1:18082}
 CFG=${LIBREECHO_TEST_CONFIG:-./build/test-suite-config.json}
+curl -fsS "$URL/api/v1/audio" | jq -e '.ok and (.data.microphone_gain | type == "number") and (.data.microphone_gain_hardware == {available:false}) and (.data.microphone_input_gain_hardware == {available:false})' >/dev/null
 OS_VERSION=$(tr -d '\r\n' < VERSION)
 CSRF="X-LibreEcho-CSRF: $(curl -fsS "$URL/api/v1/config" | jq -r '.data.csrf_token')"
 expect(){ printf '%s' "$1" | grep -q "$2" || { echo "expected $2 in $1" >&2; exit 1; }; }
