@@ -395,7 +395,7 @@ async function main() {
   });
   await telemetryPage.goto('/');
   await waitForPage(telemetryPage, 'Overview');
-  await telemetryPage.waitForFunction(() => document.querySelector('.status-panel')?.innerText.includes('20000 lux · Daylight'), null, { timeout: 8000 });
+  await telemetryPage.waitForFunction(() => document.querySelector('.hero-status')?.innerText.includes('20000 lux · Daylight'), null, { timeout: 8000 });
   assert.ok(lightStatusCalls >= 2, 'ambient light was fetched more than once');
   pass('overview: ambient-light metric refreshes with polled status telemetry');
   await telemetryPage.close();

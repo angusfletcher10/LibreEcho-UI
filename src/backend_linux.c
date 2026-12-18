@@ -1058,6 +1058,17 @@ static int device(struct le_backend *b, struct le_device_info *o)
 
     (void)b;
     memset(o, 0, sizeof(*o));
+    /* Both boards can report just MT8163 in the device tree. Use the
+       image's target_id for display only; unknown images stay generic. */
+    {
+        char target[64];
+        if (read_line("/etc/libreecho/target", target, sizeof(target)) == 0) {
+            if (!strcmp(target, "target_id=radar_puffin"))
+                copy_string(o->product, sizeof(o->product), "radar");
+            else if (!strcmp(target, "target_id=biscuit"))
+                copy_string(o->product, sizeof(o->product), "biscuit");
+        }
+    }
     read_hostname(o->hostname, sizeof(o->hostname));
     copy_string(o->name, sizeof(o->name), "LibreEcho");
     read_hardware_identity(o->model, sizeof(o->model),

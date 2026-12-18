@@ -2428,7 +2428,7 @@
      "Device"
     ],
     "summary": "Read device identity and audio capability",
-    "description": "Identity plus an optional `audio` object describing capture, output and streaming capability. `audio` and every member of it are optional: older daemons omit it and the mock backend does not synthesize one, so clients render what is present. An empty `audio.streaming.decoders` means the device cannot decode compressed streams itself; `audio.streaming.available` lists the transports that deliver already-decoded audio. `room` is the optional room this device is in (empty when unset).",
+    "description": "Optional `product` is a display hint (radar, biscuit or empty). Identity plus an optional `audio` object describing capture, output and streaming capability. `audio` and every member of it are optional: older daemons omit it and the mock backend does not synthesize one, so clients render what is present. An empty `audio.streaming.decoders` means the device cannot decode compressed streams itself; `audio.streaming.available` lists the transports that deliver already-decoded audio. `room` is the optional room this device is in (empty when unset).",
     "responses": {
      "200": {
       "$ref": "#/components/responses/Success"

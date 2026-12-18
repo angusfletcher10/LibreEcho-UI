@@ -19,7 +19,9 @@ struct le_system_status { double uptime; int cpu, memory, storage, temperature; 
 /* factory_mac is the MAC recorded in idme, empty when it could not be read.
    mac_source names where it came from, so an image whose idme spells the
    field differently can be identified from the API rather than guessed at. */
-struct le_device_info { char name[LE_TEXT], hostname[LE_TEXT], model[LE_TEXT], serial[LE_TEXT], os_version[32], kernel[64], hardware_revision[32], backend[16], factory_mac[24], mac_source[32]; };
+struct le_device_info { char name[LE_TEXT], hostname[LE_TEXT], model[LE_TEXT], serial[LE_TEXT], os_version[32], kernel[64], hardware_revision[32], backend[16], factory_mac[24], mac_source[32];
+ /* Display codename from the image target; empty when unknown. */
+ char product[24]; };
 struct le_audio_state { int volume, microphone_gain, notification_volume, muted, startup_sound, amplifier_on, output_available; char tts_voice[32];
  /* Sleep-noise generator. noise_remaining_seconds is -1 when it is
     running untimed, otherwise the seconds left on the sleep timer. */
