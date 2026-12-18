@@ -12,7 +12,7 @@
 <meta name="apple-mobile-web-app-title" content="LibreEcho" />
 <meta name="mobile-web-app-capable" content="yes" />
 <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml" />
-<link rel="stylesheet" href="/css/app.css?rev=40" />
+<link rel="stylesheet" href="/css/app.css?rev=14801" />
 <link rel="stylesheet" href="/css/theme-setup.css?rev=1" />
 <script src="/js/theme.js?rev=1"></script>
 </head>
@@ -22,7 +22,7 @@
   <symbol id="device" viewBox="0 0 24 24"><rect x="5" y="2.5" width="14" height="19" rx="2"/><path d="M9 5.5h6M11 18.5h2"/></symbol>
   <symbol id="audio" viewBox="0 0 24 24"><path d="M4 10h4l5-4v12l-5-4H4zM17 9c1.3 1.7 1.3 4.3 0 6M19.5 6.5c3 3.1 3 7.9 0 11"/></symbol>
   <symbol id="mic" viewBox="0 0 24 24"><rect x="8" y="3" width="8" height="13" rx="4"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M9 21h6"/></symbol>
-  <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4"/></symbol>
+  <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol><symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4"/></symbol>
   <symbol id="wifi" viewBox="0 0 24 24"><path d="M2.5 8.5a15 15 0 0 1 19 0M5.5 12a10.2 10.2 0 0 1 13 0M8.7 15.4a5.2 5.2 0 0 1 6.6 0M12 19h.01"/></symbol>
   <symbol id="bluetooth" viewBox="0 0 24 24"><path d="M12 3v18l5-5-5-5 5-5-5-5M6 7l12 10M6 17 18 7"/></symbol>
   <symbol id="shield" viewBox="0 0 24 24"><path d="M12 3 20 6v5c0 5-3.2 8.6-8 10-4.8-1.4-8-5-8-10V6z"/><path d="m9 12 2 2 4-4"/></symbol>
@@ -36,12 +36,12 @@
     <div class="brand"><img class="brand-mark" src="/assets/mark.svg" alt=""><div><strong><em>Libre</em>Echo</strong><small data-i18n="brand.tagline">Open. Private. Yours.</small></div></div>
     <nav id="nav"></nav>
     <div class="side-bottom">
-      <div class="status-card"><p class="sidebar-device" id="sidebar-device" hidden></p><div class="online" id="device-online"><span></span><span data-i18n="status.connecting">Connecting…</span></div><p id="sidebar-uptime"><span data-i18n="status.uptime">Uptime</span>: —</p><div class="version-line"><p id="sidebar-version">LibreEcho OS</p><button id="update-available" class="update-available" type="button" hidden data-i18n="status.update_available">Update available</button></div></div>
+      <p class="sidebar-device" id="sidebar-device" hidden></p>
       <a class="github-card" href="https://github.com/aslater3/LibreEcho"><span class="github-dot">●</span><span><span data-i18n="sidebar.github">View on GitHub</span><small>github.com/aslater3/LibreEcho</small></span></a>
     </div>
   </aside>
   <main>
-    <header><button class="menu-btn" id="menu" data-i18n-aria="header.menu_aria" aria-label="Toggle navigation">☰</button><div><p class="header-device" id="header-device" hidden></p><h1 id="page-title">Overview</h1><p id="page-subtitle">Your LibreEcho at a glance</p></div><div class="header-actions"><span class="backend-badge" id="backend-badge" data-i18n="status.connecting_short">Connecting</span><button id="reboot" class="outline-btn">↻&nbsp; <span data-i18n="header.reboot">Reboot</span></button><button class="icon-btn" id="theme" data-i18n-aria="header.theme_aria" aria-label="Toggle colour theme">☼</button><button class="outline-btn auth-control" id="auth-control" type="button" data-i18n="auth.sign_in">Sign in</button></div></header>
+    <header><button class="menu-btn" id="menu" data-i18n-aria="header.menu_aria" aria-label="Toggle navigation">☰</button><div><p class="header-device" id="header-device" hidden></p><h1 id="page-title">Overview</h1><p id="page-subtitle">Your LibreEcho at a glance</p></div><div class="header-actions"><span class="backend-badge" id="backend-badge" data-i18n="status.connecting_short">Connecting</span><button id="update-available" class="update-available" type="button" hidden data-i18n="status.update_available">Update available</button><button id="reboot" class="outline-btn">↻&nbsp; <span data-i18n="header.reboot">Reboot</span></button><button class="icon-btn" id="theme" data-i18n-aria="header.theme_aria" aria-label="Toggle colour theme">☼</button><button class="outline-btn auth-control" id="auth-control" type="button" data-i18n="auth.sign_in">Sign in</button></div></header>
     <section id="content" aria-live="polite"><div class="panel loading" data-i18n="status.loading">Loading device state…</div></section>
   </main>
 </div>
@@ -53,7 +53,7 @@
 <script src="/js/bluetooth.js?rev=38"></script>
 <script src="/js/timezones.js?rev=1"></script>
 <script src="/js/timezone-ui.js?rev=2"></script>
-<script src="/js/app.js?rev=56"></script>
+<script src="/js/app.js?rev=14801"></script>
 <script src="/js/integrations-ui.js?rev=39"></script>
 <script src="/js/privacy-ui.js?rev=42"></script>
 </body>

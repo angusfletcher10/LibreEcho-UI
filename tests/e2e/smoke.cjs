@@ -234,11 +234,11 @@ async function desktopSuite(browser) {
   assert.ok(response && response.ok(), 'dashboard document should load successfully');
   await waitForPage(page, 'Overview');
   await page.waitForFunction(() => document.querySelector('#backend-badge')?.textContent.includes('mock'), null, { timeout: 7000 });
-  assert.equal(await page.locator('#cpu-dashboard .cpu-core').count(), 4);
-  assert.equal(await page.locator('#cpu-dashboard .cpu-core-grid').evaluate(grid =>
-    getComputedStyle(grid).gridTemplateColumns.split(' ').length), 4,
-  'desktop CPU dashboard should retain four columns');
-  assert.doesNotMatch(await page.locator('#device-online').innerText(), /Connecting/i);
+  assert.equal(await page.locator('#cpu-dashboard .cpu-row').count(), 4);
+  assert.equal(await page.locator('#cpu-dashboard .cpu-row').first().evaluate(row =>
+    getComputedStyle(row).gridTemplateColumns.split(' ').length), 3,
+  'desktop CPU rows should keep the core number, frequency and load columns above the bar');
+  assert.doesNotMatch(await page.locator('#hero-uptime').innerText(), /Connecting|unavailable/i);
 
   await checkPwa(context, page);
 
@@ -274,7 +274,7 @@ async function mobileSuite(browser) {
     await page.setViewportSize({ width, height: 844 });
     const cpuLayout = await page.locator('#cpu-dashboard').evaluate(panel => {
       const panelBox = panel.getBoundingClientRect();
-      const grid = panel.querySelector('.cpu-core-grid');
+      const grid = panel.querySelector('.cpu-rows');
       return {
         panelClientWidth: panel.clientWidth,
         panelScrollWidth: panel.scrollWidth,

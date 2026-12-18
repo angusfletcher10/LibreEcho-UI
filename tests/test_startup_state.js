@@ -19,7 +19,7 @@ assert(scripts.includes('/js/app.js'));
 function target(mode) {
   const elements=new Map(), body=element(), config=deferred(), page=deferred(), redirects=[];
   const node=s=>{if(!elements.has(s))elements.set(s,element());return elements.get(s);};
-  node('#device-online').innerHTML='<span></span>Connecting…';
+  node('#device-online').title='Connecting…';node('#device-online').classList.add('connecting');
   const context={console,URL,TextEncoder,TextDecoder,
     document:{body,querySelector:node,querySelectorAll:()=>[],createElement:element,addEventListener(){}},
     window:{addEventListener(){}},localStorage:storage(),sessionStorage:storage(),
@@ -61,8 +61,8 @@ const flush=()=>new Promise(setImmediate);
     if(mode==='success')assert.equal(t.node('#content').innerHTML,'Device page ready');
     else {
       assert(t.node('#content').innerHTML.includes('Unable to load this section'));
-      assert(t.node('#device-online').innerHTML.includes('Unavailable'));
-      assert(!t.node('#device-online').innerHTML.includes('Connecting'));
+      assert(t.node('#device-online').title==='Unavailable');
+      assert(!t.node('#device-online').classList.contains('connecting'));
       assert(t.node('#device-online').classList.contains('unavailable'));
     }
     assert.equal(t.redirects.length,0);

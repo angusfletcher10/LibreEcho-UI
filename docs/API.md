@@ -229,6 +229,8 @@ capacity information, not a claim about used space.
 
 #### GET /api/v1/device
 
+`product` is a display hint (`radar`, `biscuit` or empty). Older daemons may omit it.
+
 Returns device information.
 
 **Response:**

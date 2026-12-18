@@ -44,7 +44,7 @@ function boot(pathname, opt={}) {
   const elements=new Map(), body=element(), requests=[];
   const node=s=>{if(!elements.has(s))elements.set(s,element());return elements.get(s);};
   /* index.html ships the widget in this state before any script runs. */
-  node('#device-online').innerHTML='<span></span>Connecting…';
+  node('#device-online').title='Connecting…';node('#device-online').classList.add('connecting');
   node('#sidebar-uptime').textContent='Uptime: —';
   let statusCalls=0, healed=false;
   const context={console,URL,TextEncoder,TextDecoder,
@@ -92,7 +92,7 @@ const settle=async()=>{for(let i=0;i<12;i++)await new Promise(r=>setImmediate(r)
     await settle();
     assert(!t.body.classList.contains('auth-pending'),`${route}: startup never finished`);
     assert.equal(t.page(),route==='/device'?'Device':'Privacy',`${route}: wrong route`);
-    assert.equal(t.node('#device-online').innerHTML,'<span></span>idle',
+    assert.equal(t.node('#device-online').title,'idle',
       `${route}: sidebar must show the reported device state, not Connecting`);
     assert.equal(t.node('#sidebar-uptime').textContent,'Uptime: 1d 1h 1m',
       `${route}: sidebar must show the startup uptime`);
@@ -106,7 +106,7 @@ const settle=async()=>{for(let i=0;i<12;i++)await new Promise(r=>setImmediate(r)
   await vm.runInContext("showPage('Overview')", t.context);
   await settle();
   assert.equal(t.page(),'Overview');
-  assert.equal(t.node('#device-online').innerHTML,'<span></span>listening','Overview must still write the widget');
+  assert.equal(t.node('#device-online').title,'listening','Overview must still write the widget');
   assert.equal(t.node('#sidebar-uptime').textContent,'Uptime: 1h 1m','Overview must still write the uptime');
   assert.equal(t.statusRequests(),2,'Overview is expected to fetch its own status');
 
@@ -115,16 +115,16 @@ const settle=async()=>{for(let i=0;i<12;i++)await new Promise(r=>setImmediate(r)
   await vm.runInContext("showPage(pageFromLocation(),false)", t.context);
   await settle();
   assert.equal(t.page(),'Device','history navigation must land on the deep-linked route');
-  assert.equal(t.node('#device-online').innerHTML,'<span></span>listening',
+  assert.equal(t.node('#device-online').title,'listening',
     'going back to a deep link must keep the last known state');
   assert.equal(t.node('#sidebar-uptime').textContent,'Uptime: 1h 1m');
 
   /* ---- and a failed startup status still reports Unavailable ------------- */
   const f=boot('/device',{statusFails:true});
   await settle();
-  assert(f.node('#device-online').innerHTML.includes('Unavailable'),
+  assert(f.node('#device-online').title==='Unavailable',
     'a failed startup status must leave the widget Unavailable');
-  assert(!f.node('#device-online').innerHTML.includes('Connecting'),
+  assert(!f.node('#device-online').classList.contains('connecting'),
     'a failed startup status must not keep saying Connecting');
   assert(f.node('#device-online').classList.contains('unavailable'),
     'the unavailable style must be applied');
@@ -135,7 +135,7 @@ const settle=async()=>{for(let i=0;i<12;i++)await new Promise(r=>setImmediate(r)
   f.heal();
   await vm.runInContext("showPage('Overview')", f.context);
   await settle();
-  assert.equal(f.node('#device-online').innerHTML,'<span></span>idle','a recovered device must replace Unavailable');
+  assert.equal(f.node('#device-online').title,'idle','a recovered device must replace Unavailable');
   assert(!f.node('#device-online').classList.contains('unavailable'),'the unavailable style must be cleared');
   assert.equal(f.node('#sidebar-uptime').textContent,'Uptime: 1d 1h 1m');
 
