@@ -1730,7 +1730,7 @@
      "Device"
     ],
     "summary": "Validate, apply and persist portable configuration",
-    "description": "Takes the export format. The equaliser keys (eq_preset, eq_bass, eq_low_mid, eq_high_mid, eq_treble) and boost_db are optional; present ones follow the rules of PUT /audio and an invalid one rejects the whole import with 400.",
+    "description": "Takes the export format on any backend. Non-mock backends preserve hostname, Wi-Fi/Bluetooth MAC overrides and service-owned integration bits (1, 8, 16, 32, 64); import does not start those services. Setter or persistence failures attempt to restore the previous live settings and restore the API context. The equaliser keys (eq_preset, eq_bass, eq_low_mid, eq_high_mid, eq_treble) and boost_db are optional; present ones follow the rules of PUT /audio and an invalid one rejects the whole import with 400.",
     "parameters": [
      {
       "$ref": "#/components/parameters/Csrf"
