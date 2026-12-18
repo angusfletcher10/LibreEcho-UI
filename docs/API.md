@@ -2547,6 +2547,17 @@ import accepts them optionally with the rules of `PUT /api/v1/audio`.
 
 Import configuration from JSON.
 
+The import runs on any backend. The `integrations` field carries bit 0 for
+Home Assistant and bits 8, 16, 32 and 64 for Bluetooth, AirPlay, Spotify and
+Sendspin. Each of those handlers starts its service as well as setting the bit,
+so a real backend does not apply those bits on import and keeps its current
+values; a restore therefore cannot report an integration whose service it never
+started. The mock backend applies the file because it simulates those services.
+
+Non-mock imports also preserve the device hostname and Wi-Fi/Bluetooth MAC
+overrides. Wake-word settings are applied first; a setter or persistence failure
+restores the API context and attempts to restore the previous live settings.
+
 **Request:** Raw config JSON (same format as export).
 
 **Response:**
