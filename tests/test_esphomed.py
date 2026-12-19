@@ -47,8 +47,10 @@ class Adapter:
    req=json.loads(b.split(b'\n')[0]);self.calls.append(req);cmd=req['cmd']
    if self.kind=='wake' and cmd=='set_word':time.sleep(getattr(self,'set_word_delay',0))
    if self.kind=='wake' and cmd in ('subscribe','stream_audio'):
-    self.streams[cmd]=c;data={'subscribed':True} if cmd=='subscribe' else {'streaming':True,'format':'pcm_s16_le','sample_rate':16000,'channels':1,'frame_header_bytes':24,'sample_indexed':True}
-    c.sendall((json.dumps({'v':1,'id':req['id'],'ok':True,'data':data})+'\n').encode());return
+    data={'subscribed':True} if cmd=='subscribe' else {'streaming':True,'format':'pcm_s16_le','sample_rate':16000,'channels':1,'frame_header_bytes':24,'sample_indexed':True}
+    # Publishing permits the test thread to write PCM/events immediately. Finish
+    # the JSON ack first, or those writes can precede it and break the handshake.
+    c.sendall((json.dumps({'v':1,'id':req['id'],'ok':True,'data':data})+'\n').encode());self.streams[cmd]=c;return
    if getattr(self,'track',False):
     # Opt-in (#396): daemon state follows the setters so read-back tests see the change.
     if cmd=='set_volume':self.volume=req['args']['volume']
@@ -77,6 +79,42 @@ class Adapter:
   self.stop=True;self.thread.join(2);self.sock.close()
   for c in self.clients:
    with contextlib.suppress(OSError):c.close()
+class AdapterStreamHandshake(unittest.TestCase):
+ def test_streams_are_published_only_after_the_ack_is_sent(self):
+  from unittest.mock import patch
+  original=socket.socket.sendall
+  for cmd in ('subscribe','stream_audio'):
+   with self.subTest(cmd=cmd),tempfile.TemporaryDirectory(prefix='esphomed-ack-',dir=os.environ.get('TMPDIR')) as directory:
+    adapter=Adapter(pathlib.Path(directory)/'wake.sock','wake');client=socket.socket(socket.AF_UNIX);client.settimeout(2)
+    entered=threading.Event();release=threading.Event();sent=threading.Event()
+    def gated(sock,data,*args,**kwargs):
+     if b'"ok": true' in data:
+      entered.set()
+      if not release.wait(2):raise TimeoutError('ack gate was not released')
+      try:return original(sock,data,*args,**kwargs)
+      finally:sent.set()
+     return original(sock,data,*args,**kwargs)
+    try:
+     with patch.object(socket.socket,'sendall',gated):
+      client.connect(str(pathlib.Path(directory)/'wake.sock'));client.sendall((json.dumps({'v':1,'id':1,'cmd':cmd,'args':{}})+'\n').encode())
+      try:
+       self.assertTrue(entered.wait(1),'adapter did not reach the ack')
+       self.assertNotIn(cmd,adapter.streams,'a published socket lets PCM/events overtake the JSON ack')
+      finally:release.set();sent.wait(2)
+      ack=bytearray()
+      while b'\n' not in ack:
+       chunk=client.recv(4096);self.assertTrue(chunk,'closed before the ack');ack+=chunk
+      self.assertTrue(json.loads(ack)['ok']);end=time.monotonic()+1
+      while cmd not in adapter.streams and time.monotonic()<end:time.sleep(.01)
+      self.assertIn(cmd,adapter.streams)
+      if cmd=='stream_audio':
+       adapter.samples(0,count=1);self.assertEqual(client.recv(26,socket.MSG_WAITALL),struct.pack('<IHHQIIh',0x3153564c,1,0,0,1,0,0))
+      else:
+       adapter.wake(100);event=bytearray()
+       while b'\n' not in event:
+        chunk=client.recv(4096);self.assertTrue(chunk,'closed before the wake event');event+=chunk
+       self.assertEqual(json.loads(event)['event'],'wake_detected')
+    finally:release.set();client.close();adapter.close()
 class Daemon(unittest.TestCase):
  def setUp(self):
   self.assertTrue(os.access(BIN,os.X_OK), 'daemon executable is missing')
