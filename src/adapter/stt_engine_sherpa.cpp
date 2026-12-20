@@ -7,6 +7,13 @@
 #include <new>
 #include <vector>
 
+// This streaming Zipformer can drop the beginning of a command when its
+// first feature window already contains speech. Supply quiet context to the
+// decoder only: no sleep, retained microphone history or extra wire audio.
+static constexpr int kContextMs = 960;
+static constexpr float kQuietBlock[16000 / 50] = {}; // 20 ms
+static_assert(kContextMs % 20 == 0);
+
 struct stt_engine {
     const SherpaOnnxOnlineRecognizer *recognizer;
 };
@@ -51,7 +58,8 @@ extern "C" struct stt_engine *stt_engine_init(
     config.enable_endpoint = 1;
     config.rule1_min_trailing_silence = 1.5f;
     config.rule2_min_trailing_silence = 0.5f;
-    config.rule3_min_utterance_length = 15.0f;
+    // Rule 3 counts model frames, including our prefix. Keep 15 s of real input.
+    config.rule3_min_utterance_length = 15.0f + kContextMs / 1000.0f;
     engine = new (std::nothrow) stt_engine;
     if (!engine)
         return nullptr;
@@ -89,6 +97,9 @@ extern "C" struct stt_stream *stt_engine_stream_create(
         delete stream;
         return nullptr;
     }
+    for (int ms = 0; ms < kContextMs; ms += 20)
+        SherpaOnnxOnlineStreamAcceptWaveform(
+            stream->stream, 16000, kQuietBlock, 16000 / 50);
     return stream;
 }
 

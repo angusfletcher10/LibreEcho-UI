@@ -417,6 +417,9 @@ make build/test-voice-pipeline build/test-voice-whisper
 make build/test-voice-listening-feedback
 ./build/test-voice-stream
 ./build/test-sttd
+if [ -n "${SHERPA_HOST_PREFIX:-}" ]; then
+    python3 tests/test_zipformer_start.py
+fi
 ./build/test-llm-provider
 ./build/test-llm-http
 ./build/test-llm-store
