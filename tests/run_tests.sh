@@ -437,6 +437,7 @@ make build/test-stop-intent
 python3 tests/test_stop_intent_integration.py
 ./build/test-voice-whisper
 ./build/test-voice-pipeline
+python3 tests/test_voice_handoff.py
 # Stop without the wake word (#405): the wake-free stop window in the pipeline,
 # then the real agent acting on it (timer, reply, chatter, remote STT guard).
 make build/test-voice-pipeline-stop-window build/mock-llm-curl
