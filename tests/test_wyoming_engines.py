@@ -176,6 +176,7 @@ def test_stt(directory):
 
 def test_tts(directory):
     rate = 22050
+    pcm_consumed = threading.Event()
     text = (
         "The United Kingdom is a country in northwestern Europe, "
         "made up of four constituent nations with a long shared history."
@@ -194,6 +195,9 @@ def test_tts(directory):
         audio_format = {"rate": rate, "width": 2, "channels": 1}
         send_event(connection, "audio-start", audio_format)
         send_event(connection, "audio-chunk", audio_format, pcm)
+        # Remote TTS must remain incremental: do not finish the response
+        # until the daemon has actually delivered PCM to the FIFO reader.
+        assert pcm_consumed.wait(5), "remote PCM was buffered until audio-stop"
         send_event(connection, "audio-stop", {"timestamp": None})
 
     server = WyomingServer(piper)
@@ -235,9 +239,11 @@ def test_tts(directory):
             if len(output) >= 4096:
                 break
             time.sleep(0.02)
-        server.finish()
         assert len(output) >= 4096
+        pcm_consumed.set()
+        server.finish()
     finally:
+        pcm_consumed.set()
         stop_process(process)
         os.close(fifo)
 

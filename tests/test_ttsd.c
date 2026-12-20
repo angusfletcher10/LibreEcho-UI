@@ -25,10 +25,10 @@
 
 int main(void)
 {
-    char directory[128];
-    char socket_path[160];
-    char fifo_path[160];
-    char first_pcm_path[160];
+    char directory[128] = {0};
+    char socket_path[160] = {0};
+    char fifo_path[160] = {0};
+    char first_pcm_path[160] = {0};
     struct le_adapter *adapter = NULL;
     struct timespec pause_time = {0, 20000000};
     char response[LE_ADAPTER_MSG_MAX];
@@ -37,8 +37,9 @@ int main(void)
     int result = 0;
     int i;
 
-    snprintf(directory, sizeof(directory), "/tmp/libreecho-ttsd-test-%ld",
-             (long)getpid());
+    CHECK(snprintf(directory, sizeof(directory), "%s/libreecho-ttsd-test-%ld",
+                   getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp",
+                   (long)getpid()) < (int)sizeof(directory));
     snprintf(socket_path, sizeof(socket_path), "%s/tts.sock", directory);
     snprintf(fifo_path, sizeof(fifo_path), "%s/announcement.pcm", directory);
     snprintf(first_pcm_path, sizeof(first_pcm_path),
@@ -146,8 +147,8 @@ int main(void)
      * completion on its own (status returns to speaking:false) and the
      * announcement bus carries the audible PCM of every phrase, counted
      * here as non-zero S16_LE samples read from the FIFO.  A
-     * mid-announcement failure leaves only phrase 1's samples; the
-     * inserted phrase-boundary silence is all zeros and never counts.
+     * Local playback now prebuffers both phrases (#456), so a preparation
+     * failure must leave the FIFO empty, not play a truncated prefix.
      * The no-punctuation control stays a single phrase and must also
      * drain, and a synthesis delay beyond the per-phrase budget must
      * still be treated as a stalled stream. */
@@ -179,14 +180,10 @@ int main(void)
               "Now playing second utterance with slow synthesis, "
               "and this second phrase is nine hundred characters long. ",
               900, "8", NULL, 63360, 255360, 1 },
-            /* Hang-detection guard: phrase 2 ("symphony number nine",
-             * 20 chars) at 1000 ms/char takes 20 s.  With the budget
-             * pinned to 5 s (old default: 5 s idle + phrase-1 audio
-             * 0.66 s of tolerance) and each phrase clamped to 250 ms of
-             * audio, the writer must still fail the stalled stream,
-             * leaving only phrase 1 audible. */
+            /* Preparation budget guard: second phrase exceeds 100 ms.
+             * Refuse before playback, never emit a partial announcement. */
             { "stalled-synthesis", "u630-stall",
-              "Now playing symphony number nine", 0, "1000", "5000",
+              "Now playing symphony number nine", 0, "20", "100",
               63360, 178560, 0 }
         };
         char text[1024];
@@ -200,7 +197,6 @@ int main(void)
         for (phrase = 0; phrase < 3; ++phrase) {
             size_t used = 0;
             size_t audible_samples = 0;
-            size_t floor_samples;
             size_t ceiling_samples;
             int speaking = 1;
             int slow_fd = -1;
@@ -314,17 +310,14 @@ int main(void)
                     }
                 }
             }
-            floor_samples = scenarios[phrase].phrase1_samples;
-            floor_samples -= floor_samples / 20;   /* 95 % */
             ceiling_samples = scenarios[phrase].all_samples;
             ceiling_samples -= ceiling_samples / 20;
             if (scenarios[phrase].expect_all) {
                 /* Every phrase must have played, not just the first. */
                 CHECK(audible_samples >= ceiling_samples);
             } else {
-                /* The stream must fail: phrase 1 played, phrase 2 never. */
-                CHECK(audible_samples >= floor_samples);
-                CHECK(audible_samples < ceiling_samples);
+                /* Preparation failed: neither phrase may have played. */
+                CHECK(audible_samples == 0);
             }
             CHECK(le_adapter_call(slow, "stop_speech", NULL,
                                   response, sizeof(response)) == 0);

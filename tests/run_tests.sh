@@ -465,6 +465,11 @@ cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
     src/adapter/adapter_client.c src/adapter/adapter_server.c src/log.c \
     -o build/test-ttsd
 ./build/test-ttsd
+python3 tests/test_tts_continuity.py
+cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
+    -Isrc -Isrc/adapter tests/test_tts_local_buffer.c src/log.c \
+    -pthread -lm -o build/test-tts-local-buffer
+./build/test-tts-local-buffer
 sh tests/test_timed.sh
 # GPT-Live: preroll ring indexing, the session state machine driven by the mock
 # transport, the delegation allow-list, and the whole daemon end-to-end against
