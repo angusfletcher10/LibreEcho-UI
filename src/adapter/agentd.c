@@ -530,7 +530,14 @@ static int play_sentence_internal(void *context, const char *text, int queued)
                             response, sizeof(response));
     if (access(state->tts_socket, F_OK) != 0)
         return 0;
-    for (attempt = 0; attempt < 600 && running; ++attempt) {
+    /* Forked local synthesis reports speaking during preparation too.
+     * Allow 60 s preparation plus 120 s retained PCM. Keep the original
+     * poll count for other engines; bound slow polls by elapsed time. */
+    uint64_t wait_start = monotonic_milliseconds();
+    int local_speech = 0;
+    for (attempt = 0; running && attempt < 3600 &&
+         (attempt < 600 || local_speech) &&
+         monotonic_milliseconds() - wait_start < 180000U; ++attempt) {
         if (queued && le_voice_playback_cancelled(&state->playback))
             return adapter_call(state->audio_socket, 1000, "stop_speech", NULL,
                                 response, sizeof(response));
@@ -580,8 +587,14 @@ static int play_sentence_internal(void *context, const char *text, int queued)
         }
         if (adapter_call(state->tts_socket, 250, "status", NULL,
                          response, sizeof(response)) == LE_ADAPTER_OK &&
-            json_get_bool(response, "speaking", &speaking) == 1 && !speaking)
-            return 0;
+            json_get_bool(response, "speaking", &speaking) == 1) {
+            char engine[32];
+            if (!speaking)
+                return 0;
+            local_speech = json_get_string(response, "engine", engine,
+                                           sizeof(engine)) == 1 &&
+                           !strcmp(engine, "sherpa-onnx");
+        }
         nanosleep(&delay, NULL);
     }
     note_tts_failure(state);
