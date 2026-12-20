@@ -421,6 +421,11 @@ make build/test-voice-listening-feedback
 ./build/test-llm-http
 ./build/test-llm-store
 ./build/test-agentd
+cc -D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Wall -Wextra -Werror \
+    -ffunction-sections -fdata-sections -Isrc -Isrc/adapter \
+    tests/test_agent_tts_budget.c src/adapter/voice_history.c src/json.c \
+    src/log.c -Wl,--gc-sections -pthread -o build/test-agent-tts-budget
+./build/test-agent-tts-budget
 # The voice-history clear/generation race: a clear during in-flight
 # recognition must not let the cleared transcript or failure reappear.
 make build/test-agentd-voice-history-race
