@@ -288,6 +288,7 @@ sh tests/test_pr95_followups_contract.sh
 sh tests/test_setup_connectivity_contract.sh
 sh tests/test_voice_pipeline_restart_contract.sh
 sh tests/test_service_env_isolation_contract.sh
+sh tests/test_tts_threads.sh
 make build/test-service-cancel-linux
 ./build/test-service-cancel-linux
 make build/test-service-env-isolation
