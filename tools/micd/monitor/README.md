@@ -36,6 +36,12 @@ It subscribes to `subscribe_trace` on `wakeword.sock`. The Mac runs no
 detectors and needs no ONNX runtime or model files. Older listeners still
 provide audio and wake events without scores. Demo mode uses scripted data.
 
+With a conversation-aware microphone service, the Dot pauses wake
+scoring while the assistant has a conversation stream open. Audio and
+direction updates continue. When the stream closes, the detector starts
+with fresh audio on the next 80 ms boundary. A monitor subscription
+alone never pauses scoring.
+
 Click the plot to pause, then step by **−80 ms** or **+80 ms**. Mint follows
 Discovery. The other line follows the isolated source that the Dot scored.
 Select either readout to hear its audio. Scores arrive asynchronously and

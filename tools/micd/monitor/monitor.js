@@ -1119,6 +1119,7 @@ function traceState(t) {
     if (latestTrace>=oldest()) return 'No score at this time';
     return end<63?'Waiting for scores…':'No scores from Dot';
   }
+  if (t.conversation) return 'Wake detection paused · Conversation';
   const hit=t.hit;
   if (hit) {
     const path=hit.path==='spatial'?'Discovery':'Isolated';

@@ -34,14 +34,14 @@ struct ScoreWindow {
 
 struct DetectorTrace {
     uint64_t sample, decide, lockout;
-    bool priority, guarded;
+    bool priority, guarded, conversation, scored;
     ScoreWindow discovery;
     std::optional<ScoreWindow> source;
     int calls, skipped, hold, count;
     CandidateTrace candidates[SOURCES];
 };
 
-/* The hybrid Alexa listener. It always scores micd's discovery beam and
+/* The hybrid Alexa listener. Between conversations it scores micd's discovery beam and
  * adds one isolated source using the default or opt-in priority policy. */
 class Detector {
 public:
@@ -84,7 +84,8 @@ private:
     Hit discovered = {}, isolated = {}; /* best accepted hit per stream since the last wake */
     uint64_t deadline = 0, lockout = 0;
     uint8_t growth[3] = {};
-    bool pending = false, guarded = false;
+    bool pending = false, guarded = false, conversation = false;
+    uint64_t sample = 0;
     Work counts = {};
 };
 #endif

@@ -37,6 +37,7 @@ public:
      * hop, before submitting any more work. Returns 1 for a submitted job,
      * -1 for a block under load protection, and 0 otherwise. */
     int push(const Listener &p);
+    void reset();
     void submit(Priority *batch);
     const Assist &finish();
 private:

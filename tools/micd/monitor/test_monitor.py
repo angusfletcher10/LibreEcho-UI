@@ -156,6 +156,7 @@ assert.equal(blockTarget(3,1),8);
 assert.equal(blockTarget(8,1),null);
 assert.equal(blockTarget(10,-1),3);
 assert.match(traceState(traceAt(8)),/Listening/);
+assert.match(traceState({conversation:true,discovery:null}),/paused.*Conversation/);
 assert.match(traceState({...traceAt(3),decide:4096}),/160 ms/);
 assert.match(traceState({...traceAt(3),lockout:2000}),/Cooldown/);
 assert.match(wakeLabel({id:7,angle:10,score:.872}),/0.872/);

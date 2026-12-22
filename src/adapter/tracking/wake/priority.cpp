@@ -3,6 +3,14 @@
 #include <algorithm>
 #include <string.h>
 
+void Priority::reset()
+{
+    // Keep the long-running direction penalty, never audio across a call.
+    for (auto &s : tracks) s = Track{};
+    latest = {};
+    paused = remaining = 0;
+}
+
 void Priority::retire(const Listener &p)
 {
     for (Track &s : tracks) {

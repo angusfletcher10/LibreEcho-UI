@@ -106,6 +106,31 @@ Detection Detector::decide(const Listener &p, uint64_t now)
 
 std::optional<Detection> Detector::feed(const Listener &p)
 {
+    sample = p.sample;
+    if (p.call != CALL_IDLE) {
+        if (!conversation) {
+            // Finish any outstanding job without accepting its result.
+            hybrid.reset();
+            if (priority) priority->reset();
+            pending = guarded = false;
+            deadline = 0;
+            isolated = discovered = Hit{};
+            discovery = source = Evidence{};
+            for (auto &e : tracks) e = Evidence{};
+            model.reset(history);
+            conversation = true;
+        }
+        return std::nullopt;
+    }
+    // Skip the partial block and the lookahead hop from the conversation.
+    // Start collecting fresh isolated PCM on the next aligned boundary.
+    if (conversation) {
+        if (p.sample%BLOCK) return std::nullopt;
+        conversation = false;
+        if (priority) priority->append(p);
+        else hybrid.push(p);
+        return std::nullopt;
+    }
     uint64_t now = p.sample+HOP;
     int calls = 0;
     if (priority) {
@@ -194,7 +219,9 @@ DetectorTrace Detector::trace() const
         return result;
     };
     DetectorTrace t = {};
-    t.sample = discovery.last[2].sample;
+    t.sample = sample;
+    t.conversation = conversation;
+    t.scored = sample && discovery.last[2].sample == sample;
     t.discovery = window(discovery);
     t.decide = deadline;
     t.lockout = lockout;

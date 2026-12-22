@@ -65,6 +65,7 @@ static int read_packet(FILE *in, Listener *p, uint64_t expected)
     if (got != sizeof(*p) || p->version != LISTENER_V1 ||
         (expected && p->sample != expected) || p->sample%LISTENER_HOP ||
         p->count < 0 || p->count > SOURCES || p->bearing < 0 || p->bearing >= 360) return -1;
+    if (p->call > CALL_CENTER) return -1;
     for (int i = 0; i < 3; i++) if (p->growth[i] > 36) return -1;
     for (int i = 0; i < p->count; ++i) {
         if (p->id[i] <= 0 || p->angle[i] < 0 || p->angle[i] >= 360) return -1;
@@ -151,7 +152,8 @@ struct Live {
     Focus standalone; /* the highlighted source when no stock endpoint picks one */
     uint64_t next_sample = 0;
     int head = 0, count = 0;
-    bool closed = false;
+    bool closed = false, in_call = false;
+    uint64_t call_epoch = 0;
     std::mutex lock;
     std::condition_variable ready;
     bool stats;
@@ -171,6 +173,7 @@ static void consume(Live &live)
         int64_t arrival = live.arrival[live.head];
         live.head = (live.head+1)%CAPACITY;
         --live.count;
+        uint64_t epoch = live.call_epoch;
         live.detector.backlog(live.count);
         guard.unlock();
         std::optional<Detection> wake = live.detector.feed(p);
@@ -181,7 +184,8 @@ static void consume(Live &live)
             live.over_period += ms > 80;
             ++live.processed;
         }
-        if (live.closed) continue;
+        // The microphone can enter a call while this block is in flight.
+        if (live.closed || epoch != live.call_epoch) continue;
         if (live.stock) {
             const Detection *hit = wake ? &*wake : nullptr;
             live.stock->processed(hit);
@@ -221,6 +225,11 @@ static int listen_live(Detector &detector, FILE *in, bool stats, const char *rin
             live.display.end();
             if (stock) stock->disconnect();
         } else {
+            if (p.call && !live.in_call) {
+                ++live.call_epoch;
+                live.count = 0; // Never drain pre-call audio during the conversation.
+            }
+            live.in_call = p.call != CALL_IDLE;
             int slot = stock ? stock->service(&p) : focus_slot(live.standalone,&p);
             live.next_sample = p.sample + LISTENER_HOP;
             live.display.tracks(p,slot);

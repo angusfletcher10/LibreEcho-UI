@@ -174,8 +174,46 @@ static void priority_overload()
     assert(resumed.calls == 1 && resumed.skipped == 4 && !resumed.source->score);
 }
 
+static void conversation(bool priority)
+{
+    Stub model;
+    Detector d(model,nullptr,priority);
+    Listener p = single(42,90,1400);
+    p.count = 2;
+    p.id[1] = 43;
+    p.angle[1] = 180;
+    for (auto &x : p.pcm[1]) x = 200;
+    for (auto &x : p.discovery) x = 1400;
+    auto advance = [&](uint64_t end) {
+        for (; p.sample <= end; p.sample += LISTENER_HOP)
+            assert(!d.feed(p));
+    };
+    // A call interrupts a pending wake. Neither a centre nor a
+    // directional session may leak its scores into the next turn.
+    advance(5*BLOCK);
+    assert(d.trace().decide);
+    Work before = d.work();
+    assert(before.discovery && before.extra);
+    p.call = CALL_CENTER;
+    advance(9*BLOCK);
+    assert(d.trace().conversation && !d.trace().decide && !d.trace().scored);
+    p.call = 18;
+    advance(13*BLOCK+LISTENER_HOP);
+    assert(d.work().discovery == before.discovery && d.work().extra == before.extra);
+    p.call = CALL_IDLE;
+    advance(14*BLOCK);
+    assert(!d.trace().conversation && !d.trace().scored);
+    advance(15*BLOCK);
+    auto resumed = d.trace();
+    assert(resumed.scored && !resumed.discovery.score && !resumed.discovery.support);
+    assert(resumed.source && !resumed.source->score && !resumed.source->support);
+    assert(d.work().discovery == before.discovery+1);
+}
+
 int main()
 {
+    conversation(false);
+    conversation(true);
     activity();
     coverage();
     rotation();

@@ -102,7 +102,8 @@ void Stock::trace(const Detector &detector, const Detection *wake)
     };
     append("{\"sample\":%" PRIu64 ",\"policy\":\"%s\",\"discovery\":",
            t.sample,t.priority ? "priority" : "hybrid");
-    window(t.discovery);
+    if (t.scored) window(t.discovery);
+    else append("null,\"conversation\":%s",t.conversation ? "true" : "false");
     append(",\"source\":%s",t.source ? "" : "null");
     if (t.source) window(*t.source);
     append(",\"decide\":%" PRIu64 ",\"lockout\":%" PRIu64 ",\"calls\":%d,"

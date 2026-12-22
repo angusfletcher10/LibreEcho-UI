@@ -128,6 +128,14 @@ int Hybrid::push(const Listener &p)
     return 1;
 }
 
+void Hybrid::reset()
+{
+    finish();
+    selected = remaining = paused = 0;
+    for (auto &s : source) s = Source{};
+    // The next submission starts a fresh model history.
+}
+
 void Hybrid::submit(Priority *work)
 {
     std::lock_guard guard(lock);

@@ -19,6 +19,7 @@ public:
         bool eligible;
         float score;
     };
+    void reset();
     void retire(const Listener &p);
     void append(const Listener &p);
     int prepare(const Listener &p);
