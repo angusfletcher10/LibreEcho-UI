@@ -1,17 +1,22 @@
 #ifndef WAKED_STOCK_H
 #define WAKED_STOCK_H
 #include "detect.h"
+#include <sys/stat.h>
 
 /* Follow the detected ID for five seconds of incoming audio. A track
  * can move between slots, and a replacement must never inherit focus. */
-typedef struct { int id; uint64_t until; } Focus;
+struct Focus {
+    int id = 0;
+    uint64_t until = 0;
+};
 
-static inline Focus wake_focus(int id, uint64_t next)
+inline Focus wake_focus(int id, uint64_t next)
 {
-    return (Focus){id, next + 5*16000};
+    return Focus{id, next + 5*16000};
 }
 
-static inline int focus_slot(Focus focus, const Listener *p)
+/* The one-based slot of the followed source in this packet, or zero. */
+inline int focus_slot(Focus focus, const Listener *p)
 {
     if (focus.id && p->sample < focus.until)
         for (int i = 0; i < p->count; ++i)
@@ -19,12 +24,43 @@ static inline int focus_slot(Focus focus, const Listener *p)
     return 0;
 }
 
-/* Optional LibreEcho v1 compatibility. Call serially under the live lock. */
-typedef struct Stock Stock;
-Stock *stock_open(const char *path);
-void stock_close(Stock *s);
-/* Return the one-based source slot actually used for command audio. */
-int stock_service(Stock *s, const Listener *p);
-void stock_processed(Stock *s, const Detection *wake);
-void stock_disconnect(Stock *s);
+/* Optional LibreEcho v1 compatibility: the wakeword.sock endpoint of the
+ * stock listener. Call serially under the live lock. */
+class Stock {
+public:
+    /* Bind a new socket. Null, with errno set, if the path is taken. */
+    static std::unique_ptr<Stock> open(const char *path);
+    ~Stock();
+    /* Accept and answer clients, and stream this packet's command audio.
+     * A null packet only serves clients, for use while muted. Returns the
+     * one-based source slot actually used for command audio, or zero. */
+    int service(const Listener *p);
+    /* Count one scored packet and announce its wake, if any. */
+    void processed(const Detection *wake);
+    void disconnect();
+private:
+    enum Mode { REQUEST, EVENTS, AUDIO };
+    static constexpr int CLIENTS = 12;
+    struct Client {
+        int fd = -1;
+        Mode mode = REQUEST;
+        int64_t deadline = 0;
+        size_t used = 0;
+        char line[256] = {};
+    };
+    explicit Stock(const char *path) : path(path) {}
+    void broadcast(Mode mode, const void *buf, size_t size);
+    void notify(const Detection &hit, const char *model);
+    void status(char out[768]) const;
+    void command(Client &c);
+
+    int fd = -1;
+    const char *path;
+    struct stat node = {};
+    Client clients[CLIENTS];
+    uint64_t next = 0, frames = 0, detections = 0;
+    Focus focus;
+    int sources = 0;
+    int64_t capture = 0, inference = 0;
+};
 #endif

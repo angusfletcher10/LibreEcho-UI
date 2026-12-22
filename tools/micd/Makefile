@@ -1,12 +1,18 @@
+# micd, waked and the replay harness are C++20. ringd is C11 and shares
+# only the two wire-format headers.
+CXX ?= c++
+CXXFLAGS ?= -O3 -g0
+CXXWARN = -std=c++20 -Wall -Wextra -Werror
 CC ?= cc
 CFLAGS ?= -O3 -g0
 WARN = -std=c11 -Wall -Wextra -Werror
 DIR ?= build
 TRACK = ../../src/adapter/tracking
 WARN += -I$(TRACK)
-EARS = $(addprefix $(TRACK)/,array.c beam.c ears.c spatial.c)
+CXXWARN += -I$(TRACK)
+EARS = $(addprefix $(TRACK)/,array.cpp beam.cpp ears.cpp spatial.cpp)
 HEADERS = $(addprefix $(TRACK)/,array.h beam.h fft.h ears.h spatial.h listener.h)
-SRC = main.c $(TRACK)/tracking.c $(EARS) $(TRACK)/capture.c $(TRACK)/stream.c report.c
+SRC = main.cpp $(TRACK)/tracking.cpp $(EARS) $(TRACK)/capture.cpp $(TRACK)/stream.cpp report.cpp
 BIN = $(DIR)/micd
 
 all: $(BIN) ringd
@@ -18,25 +24,25 @@ $(DIR)/ringd: $(TRACK)/ring/main.c $(TRACK)/ring.h $(TRACK)/listener.h
 	$(CC) $(CFLAGS) $(WARN) $(TRACK)/ring/main.c $(LDFLAGS) -o $@
 
 $(BIN): $(SRC) $(HEADERS) session.h $(TRACK)/capture.h $(TRACK)/stream.h $(DIR)/viewer.h
-	$(CC) $(CFLAGS) $(WARN) -I$(DIR) $(SRC) $(LDFLAGS) -lm -o $@
+	$(CXX) $(CXXFLAGS) $(CXXWARN) -I$(DIR) $(SRC) $(LDFLAGS) -lm -o $@
 
 $(DIR)/viewer.h: viewer.html
 	mkdir -p $(DIR)
 	python3 -c 'import pathlib,sys; b=pathlib.Path(sys.argv[1]).read_bytes(); print("static const unsigned char viewer[] = {", ",".join(map(str,b)), "};")' $< > $@
 
 ORT_INCLUDE ?= build/ort/include
-WAKE = $(addprefix $(TRACK)/,wake/model.c wake/detect.c wake/hybrid.c)
+WAKE = $(addprefix $(TRACK)/,wake/model.cpp wake/detect.cpp wake/hybrid.cpp)
 WAKE_HEADERS = $(addprefix $(TRACK)/,wake/model.h wake/detect.h wake/hybrid.h listener.h) $(ORT_INCLUDE)/onnxruntime_c_api.h
 waked: $(DIR)/waked
 wake-replay: $(DIR)/wake-replay
 
-$(DIR)/waked: $(TRACK)/wake/main.c $(addprefix $(TRACK)/,ring.h wake/stock.c wake/stock.h capture.c capture.h) $(WAKE) $(WAKE_HEADERS)
+$(DIR)/waked: $(TRACK)/wake/main.cpp $(addprefix $(TRACK)/,ring.h wake/stock.cpp wake/stock.h capture.cpp capture.h) $(WAKE) $(WAKE_HEADERS)
 	mkdir -p $(DIR)
-	$(CC) $(CFLAGS) $(WARN) -I$(ORT_INCLUDE) $(TRACK)/wake/main.c $(TRACK)/wake/stock.c $(TRACK)/capture.c $(WAKE) $(LDFLAGS) -pthread -ldl -lm -o $@
+	$(CXX) $(CXXFLAGS) $(CXXWARN) -I$(ORT_INCLUDE) $(TRACK)/wake/main.cpp $(TRACK)/wake/stock.cpp $(TRACK)/capture.cpp $(WAKE) $(LDFLAGS) -pthread -ldl -lm -o $@
 
-$(DIR)/wake-replay: eval/replay.c $(WAKE) $(EARS) $(WAKE_HEADERS) $(HEADERS)
+$(DIR)/wake-replay: eval/replay.cpp $(WAKE) $(EARS) $(WAKE_HEADERS) $(HEADERS)
 	mkdir -p $(DIR)
-	$(CC) $(CFLAGS) $(WARN) -I$(ORT_INCLUDE) eval/replay.c $(WAKE) $(EARS) $(LDFLAGS) -pthread -ldl -lm -o $@
+	$(CXX) $(CXXFLAGS) $(CXXWARN) -I$(ORT_INCLUDE) eval/replay.cpp $(WAKE) $(EARS) $(LDFLAGS) -pthread -ldl -lm -o $@
 
 test:
 	cd ../.. && python3 -B -m unittest tools.test_micd tools.micd.monitor.test_monitor -v

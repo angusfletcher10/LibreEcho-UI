@@ -2,14 +2,27 @@
 #define MICD_SPATIAL_H
 #include "beam.h"
 
-typedef struct Spatial Spatial;
-Spatial *spatial_array(const Mic *mics, int count);
-Spatial *spatial_copy(const Spatial *s);
-void spatial_fixed(Spatial *s, int angle);
-void spatial_lock(Spatial *s, int angle);
-void spatial_growth(const Spatial *s, uint8_t ranked[3]);
-/* Returns the bearing for the preceding hop. An optional shadow is filtered
- * with the exact same mixture weights and never used to estimate anything. */
-int spatial_process(Spatial *s, const uint8_t *raw, int16_t *output,
-                    const int16_t *shadow, int16_t *projected);
+/* A track-independent beam. It follows the direction with the most new
+ * energy until it is locked to a wake bearing or fixed on one angle. */
+class Spatial {
+public:
+    Spatial(const Mic *mics, int count);
+    Spatial(const Spatial &other);
+    ~Spatial();
+    /* Hold exactly this bearing, which may lie between search directions. */
+    void fixed(int angle);
+    /* Start at this bearing and follow nearby speech from there. */
+    void lock(int angle);
+    /* Up to three rising directions, strongest first. 1..36 means 0..350
+     * degrees and zero ends the list. */
+    void growth(uint8_t ranked[3]) const;
+    /* Returns the bearing for the preceding hop. An optional shadow is filtered
+     * with the exact same mixture weights and never used to estimate anything. */
+    int process(const uint8_t *raw, int16_t *output, const int16_t *shadow = nullptr,
+                int16_t *projected = nullptr);
+
+    struct State; /* private to spatial.cpp */
+private:
+    std::unique_ptr<State> state;
+};
 #endif

@@ -1,7 +1,9 @@
-#define _POSIX_C_SOURCE 200809L
 #include "stream.h"
 #include "capture.h"
 #include "ears.h"
+#ifdef LE_MIC_TRACKING
+#include "tracking.h"
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -15,17 +17,18 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#include <new>
+#include <vector>
 
-enum {
-    PEERS = 12, RAW_BYTES = HOP * STRIDE, GAP_MS = 1200,
+constexpr int PEERS = 12, RAW_BYTES = HOP * STRIDE, GAP_MS = 1200,
     /* Up to two lifecycle events per slot, one header and all PCM. */
     LEGACY_BYTES = TRACKS*(2*128 + 2*HOP) + 384 + RAW_BYTES,
-    QUEUE_HOPS = 8
-};
+    QUEUE_HOPS = 8;
 
 int stream_listen(const char *path)
 {
-    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    sockaddr_un addr = {};
+    addr.sun_family = AF_UNIX;
     size_t len = strlen(path);
     if (len >= sizeof(addr.sun_path)) { errno = ENAMETOOLONG; return -1; }
     memcpy(addr.sun_path,path,len+1);
@@ -42,7 +45,7 @@ int stream_listen(const char *path)
     int fd = socket(AF_UNIX,SOCK_STREAM,0);
     if (fd < 0) return -1;
     if (fcntl(fd,F_SETFD,FD_CLOEXEC) || fcntl(fd,F_SETFL,O_NONBLOCK) ||
-        bind(fd,(struct sockaddr *)&addr,sizeof(addr))) {
+        bind(fd,(sockaddr *)&addr,sizeof(addr))) {
         close(fd);
         return -1; /* Never unlink a pre-existing socket. */
     }
@@ -62,24 +65,24 @@ static int16_t calibrated[HOP];
 #endif
 
 enum Mode { REQUEST, HISTORY, LEGACY, RAW, LISTENER, SOURCE, DIRECTION, MONO };
-typedef struct {
-    int fd;
-    enum Mode mode;
-    int64_t deadline;
-    char request[160];
-    size_t received;
-    uint8_t *data;
-    size_t capacity, sent, used;
-    Focus *focus;
-    int source;
+struct Peer {
+    int fd = -1;
+    Mode mode = REQUEST;
+    int64_t deadline = 0;
+    char request[160] = {};
+    size_t received = 0;
+    std::vector<uint8_t> data; /* one reply, or a queue of QUEUE_HOPS packets */
+    size_t sent = 0, used = 0;
+    std::unique_ptr<Spatial> focus;
+    int source = 0;
     /* Legacy clients have connection-relative clocks and lifecycle events. */
-    uint64_t sample;
-    int ids[TRACKS];
-} Peer;
+    uint64_t sample = 0;
+    int ids[TRACKS] = {};
+};
 
-static int64_t now_ms(void)
+static int64_t now_ms()
 {
-    struct timespec t;
+    timespec t;
     clock_gettime(CLOCK_MONOTONIC,&t);
     return (int64_t)t.tv_sec*1000 + t.tv_nsec/1000000;
 }
@@ -88,20 +91,20 @@ static void disconnect_peer(Peer *p)
 {
     if (p->fd < 0) return;
     close(p->fd);
-    if (p->focus) ears_unfocus(p->focus);
-    free(p->data);
-    *p = (Peer){.fd=-1};
+    *p = Peer{};
 }
 
 static void accept_peer(int listener, Peer *p)
 {
-    int fd = accept(listener,NULL,NULL);
+    int fd = accept(listener,nullptr,nullptr);
     if (fd < 0) return;
     if (!p || fcntl(fd,F_SETFD,FD_CLOEXEC) || fcntl(fd,F_SETFL,O_NONBLOCK)) {
         close(fd);
         return;
     }
-    *p = (Peer){.fd=fd,.deadline=now_ms()+500};
+    *p = Peer{};
+    p->fd = fd;
+    p->deadline = now_ms()+500;
 }
 
 /* Parse only the compact v1 request grammar. In particular, never send
@@ -126,9 +129,9 @@ static int number(const char **s, uint64_t *value)
 }
 
 /* Snapshot the interval once. The ring can wrap while the client reads. */
-static int history(Peer *p, const Ears *ears, const char *args)
+static int history(Peer *p, const Ears &ears, const char *args)
 {
-    uint64_t samples, end = ears_end(ears), angle;
+    uint64_t samples, end = ears.end(), angle;
     int azimuth = -1;
     if (!end || !take(&args,"\"samples\":") || !number(&args,&samples) ||
         !samples || samples > 3*RATE) return -1;
@@ -137,7 +140,7 @@ static int history(Peer *p, const Ears *ears, const char *args)
         azimuth = (int)angle;
     }
     if (take(&args,",\"end\":")) {
-        if (!number(&args,&end) || end < samples || end > ears_end(ears)) return -1;
+        if (!number(&args,&end) || end < samples || end > ears.end()) return -1;
     } else if (samples > end) {
         samples = end;
     }
@@ -145,9 +148,8 @@ static int history(Peer *p, const Ears *ears, const char *args)
     p->mode = HISTORY;
     p->deadline = now_ms()+3000;
     p->used = samples*(azimuth < 0 ? STRIDE : sizeof(int16_t));
-    p->data = malloc(p->used);
-    if (!p->data || ears_history(ears,end,(int)samples,azimuth,p->data) != (int)samples)
-        return -1;
+    p->data.resize(p->used);
+    if (ears.history(end,(int)samples,azimuth,p->data.data()) != (int)samples) return -1;
     return 0;
 }
 
@@ -158,7 +160,7 @@ static int source_slot(const Listener *block, int id)
     return -1;
 }
 
-static int handshake(Peer *p, Ears *ears, const Listener *latest, Beam *beam)
+static int handshake(Peer *p, const Ears &ears, const Listener *latest, Beam &beam)
 {
     size_t left = sizeof(p->request)-1-p->received;
     ssize_t got = read(p->fd,p->request+p->received,left);
@@ -191,10 +193,10 @@ static int handshake(Peer *p, Ears *ears, const Listener *latest, Beam *beam)
         p->source = (int)value;
     } else if (take(&s,"subscribe_direction\",\"args\":{\"azimuth\":")) {
         if (!number(&s,&value) || value >= 360) return -1;
-        int follow = take(&s,",\"follow\":true");
+        bool follow = take(&s,",\"follow\":true");
         if (!follow) (void)take(&s,",\"follow\":false");
         p->mode = DIRECTION;
-        p->focus = follow ? ears_focus_follow(ears,(int)value) : ears_focus(ears,(int)value);
+        p->focus = ears.focus((int)value,follow);
         if (!p->focus) return -1;
     } else if (take(&s,"get_history\",\"args\":{")) {
         return history(p,ears,s);
@@ -204,24 +206,22 @@ static int handshake(Peer *p, Ears *ears, const Listener *latest, Beam *beam)
             !take(&s,",\"ms\":") || !number(&s,&ms) || ms > 30000 ||
             strcmp(s,"}}\n") || source_slot(latest,(int)value) < 0) return -1;
         /* One-shot control requests never start or keep capture alive. */
-        p->data = malloc(1);
-        if (!p->data || beam_hold(beam,(int)value,(unsigned)((ms+15)/16))) return -1;
+        if (beam.hold((int)value,(unsigned)((ms+15)/16))) return -1;
         p->mode = HISTORY;
-        p->data[0] = 1;
+        p->data.assign(1,1);
         p->used = 1;
         return 0;
     } else {
         return -1;
     }
     if (strcmp(s,"}}\n")) return -1;
-    p->capacity = bytes*QUEUE_HOPS;
     /* A three-source legacy packet exceeds the default 8 KiB Unix socket
      * buffer on macOS. Let at least a complete packet fit in one write. */
-    int buffer = (int)p->capacity;
+    int buffer = (int)(bytes*QUEUE_HOPS);
     if (buffer > 8192)
         (void)setsockopt(p->fd,SOL_SOCKET,SO_SNDBUF,&buffer,sizeof(buffer));
-    p->data = malloc(p->capacity);
-    return p->data ? 0 : -1;
+    p->data.resize(bytes*QUEUE_HOPS);
+    return 0;
 }
 
 /* One nonblocking write per poll turn. A slow reader can lose its own
@@ -229,7 +229,7 @@ static int handshake(Peer *p, Ears *ears, const Listener *latest, Beam *beam)
 static int flush(Peer *p)
 {
     size_t left = p->used-p->sent;
-    ssize_t n = write(p->fd,p->data+p->sent,left > 65536 ? 65536 : left);
+    ssize_t n = write(p->fd,p->data.data()+p->sent,left > 65536 ? 65536 : left);
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0;
     if (n <= 0) return -1;
     p->sent += n;
@@ -242,8 +242,8 @@ static int flush(Peer *p)
 
 static int append(Peer *p, const void *data, size_t size)
 {
-    if (size > p->capacity-p->used) return -1;
-    memcpy(p->data+p->used,data,size);
+    if (size > p->data.size()-p->used) return -1;
+    memcpy(p->data.data()+p->used,data,size);
     p->used += size;
     return 0;
 }
@@ -258,7 +258,7 @@ static int event(Peer *out, int id, const char *type)
 }
 
 /* A slot stays with one track until expiry. Only publish confirmed tracks.
- * A NULL frame retires all remaining IDs at the next sample boundary. */
+ * A null frame retires all remaining IDs at the next sample boundary. */
 static int changes(Peer *out, const Frame *frame)
 {
     for (int s = 0; s < TRACKS; s++) {
@@ -315,7 +315,7 @@ static int publish(Peer *p, const uint8_t *raw, const Frame *frame, const Audio 
 {
     if (p->sent) {
         p->used -= p->sent;
-        memmove(p->data,p->data+p->sent,p->used);
+        memmove(p->data.data(),p->data.data()+p->sent,p->used);
         p->sent = 0;
     }
     switch (p->mode) {
@@ -336,7 +336,7 @@ static int publish(Peer *p, const uint8_t *raw, const Frame *frame, const Audio 
     }
     case DIRECTION: {
         int16_t mono[HOP];
-        if (ears_render(p->focus,raw,mono)) return -1;
+        p->focus->process(raw,mono);
         return append(p,mono,sizeof(mono));
     }
     default:
@@ -344,35 +344,37 @@ static int publish(Peer *p, const uint8_t *raw, const Frame *frame, const Audio 
     }
 }
 
-static int subscribed(const Peer *peers)
+static bool subscribed(const Peer *peers)
 {
     for (int i = 0; i < PEERS; i++)
-        if (peers[i].mode != REQUEST && peers[i].mode != HISTORY) return 1;
-    return 0;
+        if (peers[i].mode != REQUEST && peers[i].mode != HISTORY) return true;
+    return false;
 }
 
 int stream_one(int listener, const Mic *mics, int count, const char *binary,
                volatile sig_atomic_t *stop)
 {
-    Peer peers[PEERS] = {0};
-    for (int i = 0; i < PEERS; i++) peers[i].fd = -1;
-    Beam *beam = beam_init(mics,count);
-    Ears *ears = beam ? ears_new(mics,count) : NULL;
-    if (!ears) {
+    Peer peers[PEERS];
+    std::unique_ptr<Beam> beam;
+    std::unique_ptr<Ears> ears;
+    try {
+        beam = std::make_unique<Beam>(mics,count);
+        ears = std::make_unique<Ears>(mics,count);
+    } catch (const std::bad_alloc &) {
         fputs("Failed to initialise beamformer.\n",stderr);
-        free(beam);
         return 1;
     }
-    Capture cap = {.fd=-1,.pid=-1};
-    Listener latest = {0};
+    Capture cap;
+    Listener latest = {};
     uint8_t raw[RAW_BYTES], previous[RAW_BYTES];
     int pending = 0, filled = 0, result = 0;
     int64_t expires = 0;
 
     while (!*stop) {
-        struct pollfd fds[PEERS+2] = {
-            {.fd=listener,.events=POLLIN}, {.fd=cap.fd,.events=POLLIN}
-        };
+        pollfd fds[PEERS+2] = {};
+        fds[0].fd = listener;
+        fds[1].fd = cap.descriptor();
+        fds[0].events = fds[1].events = POLLIN;
         for (int i = 0; i < PEERS; i++) {
             fds[i+2].fd = peers[i].fd;
             fds[i+2].events = POLLIN | (peers[i].used ? POLLOUT : 0);
@@ -384,7 +386,7 @@ int stream_one(int listener, const Mic *mics, int count, const char *binary,
             break;
         }
         int64_t now = now_ms();
-        if (*stop || (cap.fd >= 0 && now >= expires)) break;
+        if (*stop || (cap.running() && now >= expires)) break;
 
         /* Retire disconnected peers before considering new requests. A
          * history read or a pending handshake never keeps a capture alive. */
@@ -401,23 +403,23 @@ int stream_one(int listener, const Mic *mics, int count, const char *binary,
                 writing = 1;
             }
         }
-        if (cap.fd >= 0 && (!subscribed(peers) || (writing && !capture_permitted()))) break;
-        Peer *available = NULL;
+        if (cap.running() && (!subscribed(peers) || (writing && !capture_permitted()))) break;
+        Peer *available = nullptr;
         for (int i = 0; i < PEERS; i++) {
             Peer *p = &peers[i];
             short re = fds[i+2].revents;
-            if (p->fd >= 0 && (re & POLLIN) && handshake(p,ears,&latest,beam)) disconnect_peer(p);
+            if (p->fd >= 0 && (re & POLLIN) && handshake(p,*ears,&latest,*beam)) disconnect_peer(p);
             if (p->fd >= 0 && (re & POLLOUT) && flush(p)) disconnect_peer(p);
             if (p->fd < 0) available = p;
         }
-        if (cap.fd >= 0 && !subscribed(peers)) break;
+        if (cap.running() && !subscribed(peers)) break;
         if (fds[0].revents & POLLIN) accept_peer(listener,available);
-        if (cap.fd < 0) {
+        if (!cap.running()) {
             if (!subscribed(peers)) continue;
 #ifdef LE_MIC_TRACKING
             if (*stop || !capture_permitted() || mic_tracking_prepare()) break;
 #endif
-            if (*stop || capture_start(&cap,binary)) break;
+            if (*stop || cap.start(binary)) break;
             expires = now_ms()+GAP_MS;
             continue;
         }
@@ -425,7 +427,7 @@ int stream_one(int listener, const Mic *mics, int count, const char *binary,
             if (fds[1].revents & (POLLERR|POLLHUP|POLLNVAL)) break;
             continue;
         }
-        int got = capture_read(&cap,raw+filled,RAW_BYTES-filled);
+        int got = cap.read(raw+filled,RAW_BYTES-filled);
         if (got <= 0 || *stop) break;
         filled += got;
         if (filled < RAW_BYTES) continue;
@@ -434,14 +436,14 @@ int stream_one(int listener, const Mic *mics, int count, const char *binary,
         if (!pending && !memcmp(raw,"RIFF",4)) break;
         Frame frame;
         Audio audio;
-        beam_process(beam,raw,HOP,NULL,&frame,&audio);
+        beam->process(raw,HOP,nullptr,&frame,&audio);
         /* The overlap-add outputs belong to the previous raw hop. Commit
          * only aligned, privacy-checked audio to both the ring and streams. */
         if (pending && !*stop) {
 #ifdef LE_MIC_TRACKING
             mic_tracking_samples(previous,HOP,calibrated);
 #endif
-            ears_push(ears,previous,&frame,&audio,&latest);
+            ears->push(previous,&frame,&audio,&latest);
             for (int i = 0; i < PEERS; i++) {
                 Peer *p = &peers[i];
                 if (p->mode == REQUEST || p->mode == HISTORY) continue;
@@ -460,14 +462,12 @@ int stream_one(int listener, const Mic *mics, int count, const char *binary,
     mic_tracking_stop();
     memset(calibrated,0,sizeof(calibrated));
 #endif
-    if (cap.fd >= 0) capture_stop(&cap);
+    cap.stop();
     for (int i = 0; i < PEERS; i++) {
         Peer *p = &peers[i];
-        if (p->mode == LEGACY && !p->used && !changes(p,NULL) && p->used)
+        if (p->mode == LEGACY && !p->used && !changes(p,nullptr) && p->used)
             (void)flush(p);
         disconnect_peer(p);
     }
-    ears_free(ears);
-    free(beam);
     return result;
 }

@@ -25,9 +25,9 @@ def metrics(target, center, y, wanted, active, correct, window, audio):
 
 def build_focus(tmp):
     lib = tmp/'focus.so'
-    subprocess.run(['cc', '-O3', '-std=c11', '-fPIC', '-shared', compare.HERE/'focus.c',
-                    '-I', compare.TRACK, compare.TRACK/'spatial.c',
-                    compare.TRACK/'array.c', '-lm', '-o', lib], check=True, timeout=45)
+    subprocess.run(['c++', '-O3', '-std=c++20', '-fPIC', '-shared', compare.HERE/'focus.cpp',
+                    '-I', compare.TRACK, compare.TRACK/'spatial.cpp',
+                    compare.TRACK/'array.cpp', '-lm', '-o', lib], check=True, timeout=45)
     fn = ct.CDLL(str(lib)).focus
     fn.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_int, ct.c_int, ct.c_int,
                    ct.c_void_p, ct.c_void_p, ct.c_void_p]

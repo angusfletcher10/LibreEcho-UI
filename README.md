@@ -175,6 +175,7 @@ A recorded live Bluetooth attempt reached the UI/API and lower daemon layers but
 Core requirements:
 
 - C99 compiler and POSIX libc;
+- a C++20 compiler for the optional Dot tracking profile (`make tracking`);
 - `make`;
 - `curl` and `jq` for API tests;
 - `bubblewrap` for the rootless virtual Echo service target;

@@ -1,8 +1,6 @@
-#define _POSIX_C_SOURCE 200809L
 #include "array.h"
 #include "stream.h"
 #include <stdio.h>
-#include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -21,8 +19,14 @@ int serve_array(const char *socket, const char *binary, const Mic *mics,
 }
 
 #ifdef LE_MIC_TRACKING
+#include "capture.h"
+#include "tracking.h"
+
+static_assert(MICS == 7, "micd calibrates seven lanes");
 static volatile sig_atomic_t stopping;
 static void stop(int sig) { stopping = sig; }
+
+int mic_tracking_permitted(void) { return capture_permitted(); }
 
 int mic_tracking_main(const char *path, const char *binary)
 {

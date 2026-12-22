@@ -1,37 +1,71 @@
 #ifndef WAKED_DETECT_H
 #define WAKED_DETECT_H
 #include "../listener.h"
+#include "hybrid.h"
 #include "model.h"
+#include <functional>
+#include <optional>
+#include <string>
 
-/* The hybrid Alexa listener. It always scores micd's discovery beam and
- * adds one isolated source while two separated sources compete. */
-typedef struct Detector Detector;
-
-typedef struct {
+struct Detection {
     uint64_t sample;   /* end of the winning 80 ms block */
     uint64_t emitted;  /* end of the audio heard before deciding */
     const char *path;  /* "spatial" for discovery, "source" for the extra stream */
     int source_id;     /* zero without exactly one matching tracked source */
     int angle;         /* degrees */
     int growth_rank;   /* 1..3 if the bearing matches a rising direction, else 0 */
-    int held;          /* micd accepted the five-second hold on source_id */
+    bool held;         /* micd accepted the five-second hold on source_id */
     float confidence;  /* winning model score, uncalibrated */
-} Detection;
+};
+
+/* One complete JSON line for stdout. */
+std::string detection_json(const Detection &wake);
 
 /* Model blocks scored per stream, cold starts of the extra stream and
  * blocks it gave up under load. */
-typedef struct { uint64_t discovery, extra, starts, guarded; } Work;
+struct Work { uint64_t discovery, extra, starts, guarded; };
 
-/* Ask micd to keep an ID through pauses. Returns zero on success. */
-typedef int (*HoldRequest)(void *ctx, int id, unsigned ms);
+/* The hybrid Alexa listener. It always scores micd's discovery beam and
+ * adds one isolated source while two separated sources compete. */
+class Detector {
+public:
+    /* Ask micd to keep an ID through pauses. True if it accepted. */
+    using Hold = std::function<bool(int id, unsigned ms)>;
 
-Detector *detector_new(Model *model, HoldRequest hold, void *ctx);
-void detector_free(Detector *d);
-/* Report the packets still queued after a read so the extra stream can yield. */
-void detector_backlog(Detector *d, unsigned queued_hops);
-/* Consume one packet. Returns 1 and fills 'wake' at most once per hop. */
-int detector_feed(Detector *d, const Listener *p, Detection *wake);
-Work detector_work(const Detector *d);
-/* One complete JSON line for stdout. */
-void detection_json(const Detection *wake, char line[256]);
+    explicit Detector(Model &model, Hold hold = nullptr);
+    /* Report the packets still queued after a read so the extra stream can yield. */
+    void backlog(unsigned queued_hops);
+    /* Consume one packet. Reports at most one wake per hop. */
+    std::optional<Detection> feed(const Listener &p);
+    Work work() const { return counts; }
+private:
+    struct Hit {
+        float score;
+        int speech, id, angle;
+        uint64_t sample;
+    };
+    /* Wake evidence for one stream: its speech gate and last three blocks.
+     * Model history is kept apart, by whichever thread scores the stream. */
+    struct Evidence {
+        int id, speech_run, hang;
+        uint64_t noise;
+        Hit last[3];
+    };
+    static int voice(Evidence &e, const int16_t pcm[BLOCK]);
+    void consider(Evidence &e, const int16_t pcm[BLOCK], uint64_t end, int angle,
+                  float score, uint64_t now, Hit &best);
+    Detection decide(const Listener &p, uint64_t now);
+
+    Model &model;
+    Hybrid hybrid;
+    Hold hold;
+    History history = {};      /* discovery only */
+    int16_t block[BLOCK] = {}; /* discovery audio up to the next block boundary */
+    Evidence discovery = {}, source = {};
+    Hit discovered = {}, isolated = {}; /* best accepted hit per stream since the last wake */
+    uint64_t deadline = 0, lockout = 0;
+    uint8_t growth[3] = {};
+    bool pending = false;
+    Work counts = {};
+};
 #endif

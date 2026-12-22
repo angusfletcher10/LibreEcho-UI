@@ -6,22 +6,21 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef float complex C;
-enum { N = HOP*2, LOW = 4, HIGH = 192, LOOKS = 36, DELAY = 60 };
+constexpr int N = HOP*2, LOW = 4, HIGH = 192, LOOKS = 36, DELAY = 60;
 static const float tau = 6.28318530718f;
 
-typedef struct {
+struct Band {
     C plane[LOOKS][MICS], noise[MICS][MICS], inverse[MICS][MICS];
     C old[DELAY][MICS];
     float norm[LOOKS];
-} Band;
+};
 
-typedef struct {
+struct Channel {
     float previous[MICS][HOP], overlap[HOP];
     C x[MICS][N];
-} Channel;
+};
 
-struct Spatial {
+struct Spatial::State {
     Band band[HIGH+1];
     C roots[HOP];
     float win[N], fast[LOOKS], slow[LOOKS];
@@ -33,29 +32,23 @@ struct Spatial {
     int locked, fixed;
 };
 
-Spatial *spatial_copy(const Spatial *s)
-{
-    Spatial *result = malloc(sizeof(*result));
-    if (result) *result = *s;
-    return result;
-}
+using State = Spatial::State;
 
-Spatial *spatial_array(const Mic *mics, int count)
+static std::unique_ptr<State> create(const Mic *mics, int count)
 {
-    Spatial *s = calloc(1, sizeof(*s));
-    if (!s) return NULL;
+    auto s = std::make_unique<State>();
     s->locked = -1;
     s->count = count;
     for (int m = 0; m < count; m++)
         s->mics[m] = mics[m];
-    for (int i = 0; i < HOP; i++) s->roots[i] = cexpf(-I*tau*i/N);
+    for (int i = 0; i < HOP; i++) s->roots[i] = phasor(-I*tau*(float)i/(float)N);
     for (int i = 0; i < N; i++) s->win[i] = sinf(tau*(i+.5f)/(2*N));
     for (int a = 0; a < LOOKS; a++) {
         for (int m = 0; m < count; m++) {
             float theta = tau*a/LOOKS;
             float delay = (sinf(theta)*mics[m].x+cosf(theta)*mics[m].y)/343000;
             for (int k = LOW; k <= HIGH; k++)
-                s->band[k].plane[a][m] = cexpf(I*tau*k*RATE/N*delay);
+                s->band[k].plane[a][m] = phasor(I*tau*(float)k*(float)RATE/(float)N*delay);
         }
     }
     return s;
@@ -63,7 +56,7 @@ Spatial *spatial_array(const Mic *mics, int count)
 
 /* Keep the last pre-wake noise model for the command. The listening
  * direction may follow speech locally but cannot jump across the room. */
-void spatial_lock(Spatial *s, int angle)
+static void lock(State *s, int angle)
 {
     if (!s->tick)
         for (int k = LOW; k <= HIGH; ++k)
@@ -78,9 +71,9 @@ void spatial_lock(Spatial *s, int angle)
 static void apply(const Band *b, const C *x, C *y);
 static C inner(const C *x, const C *y);
 
-void spatial_fixed(Spatial *s, int angle)
+static void fixed(State *s, int angle)
 {
-    spatial_lock(s, angle);
+    lock(s, angle);
     s->fixed = 1;
     /* A fixed subscription can point between the search grid directions. */
     float theta = tau*angle/360;
@@ -88,11 +81,11 @@ void spatial_fixed(Spatial *s, int angle)
         Band *b = &s->band[k];
         for (int m = 0; m < s->count; m++) {
             float delay = (sinf(theta)*s->mics[m].x+cosf(theta)*s->mics[m].y)/343000;
-            b->plane[s->locked][m] = cexpf(I*tau*k*RATE/N*delay);
+            b->plane[s->locked][m] = phasor(I*tau*(float)k*(float)RATE/(float)N*delay);
         }
         C v[MICS];
         apply(b, b->plane[s->locked], v);
-        b->norm[s->locked] = 1/fmaxf(1e-9f, crealf(inner(b->plane[s->locked], v)));
+        b->norm[s->locked] = 1/fmaxf(1e-9f, inner(b->plane[s->locked], v).real());
     }
 }
 
@@ -107,7 +100,7 @@ static void apply(const Band *b, const C *x, C *y)
 static C inner(const C *x, const C *y)
 {
     C v = 0;
-    for (int i = 0; i < MICS; i++) v += conjf(x[i])*y[i];
+    for (int i = 0; i < MICS; i++) v += std::conj(x[i])*y[i];
     return v;
 }
 
@@ -117,15 +110,16 @@ static void design(Band *b)
 {
     C matrix[MICS][MICS];
     memcpy(matrix, b->noise, sizeof(matrix));
-    memset(b->inverse, 0, sizeof(b->inverse));
+    for (auto &row : b->inverse)
+        for (C &value : row) value = 0;
     float load = 1e-5f;
-    for (int i = 0; i < MICS; i++) load += .04f*crealf(matrix[i][i])/MICS;
+    for (int i = 0; i < MICS; i++) load += .04f*matrix[i][i].real()/MICS;
     for (int i = 0; i < MICS; i++) {
         matrix[i][i] += load;
         b->inverse[i][i] = 1;
     }
     for (int i = 0; i < MICS; i++) {
-        float scale = 1/crealf(matrix[i][i]);
+        float scale = 1/matrix[i][i].real();
         for (int j = 0; j < MICS; j++) {
             matrix[i][j] *= scale;
             b->inverse[i][j] *= scale;
@@ -142,11 +136,11 @@ static void design(Band *b)
     for (int a = 0; a < LOOKS; a++) {
         C v[MICS];
         apply(b, b->plane[a], v);
-        b->norm[a] = 1/fmaxf(1e-9f, crealf(inner(b->plane[a], v)));
+        b->norm[a] = 1/fmaxf(1e-9f, inner(b->plane[a], v).real());
     }
 }
 
-static void analysis(Spatial *s, Channel *c, const uint8_t *raw, const int16_t *ref)
+static void analysis(State *s, Channel *c, const uint8_t *raw, const int16_t *ref)
 {
     for (int m = 0; m < MICS; m++) {
         for (int i = 0; i < HOP; i++) {
@@ -160,29 +154,29 @@ static void analysis(Spatial *s, Channel *c, const uint8_t *raw, const int16_t *
     }
 }
 
-static void synthesis(Spatial *s, Channel *c, int a, int16_t *output)
+static void synthesis(State *s, Channel *c, int a, int16_t *output)
 {
-    C y[N] = {0};
+    C y[N] = {};
     for (int k = LOW; k <= HIGH; k++) {
         Band *b = &s->band[k];
         C x[MICS], v[MICS];
         for (int m = 0; m < MICS; m++) x[m] = c->x[m][k];
         apply(b, x, v);
         y[k] = inner(b->plane[a], v)*b->norm[a];
-        y[N-k] = conjf(y[k]);
+        y[N-k] = std::conj(y[k]);
     }
     transform(s->roots, y, 1);
     for (int i = 0; i < HOP; i++) {
-        float value = c->overlap[i]+crealf(y[i])*s->win[i];
+        float value = c->overlap[i]+y[i].real()*s->win[i];
         output[i] = lrintf(fminf(32767, fmaxf(-32768, value*32768)));
-        c->overlap[i] = crealf(y[i+HOP])*s->win[i+HOP];
+        c->overlap[i] = y[i+HOP].real()*s->win[i+HOP];
     }
 }
 
 /* The votes measure coherent energy after whitening. Compare the last
  * ~350 ms to a moving background delayed by 960 ms. Keep separated local
  * maxima only. A steady, previously loud direction need not win. */
-void spatial_growth(const Spatial *s, uint8_t ranked[3])
+static void growth(const State *s, uint8_t ranked[3])
 {
     float excess[LOOKS];
     for (int i = 0; i < LOOKS; i++)
@@ -207,11 +201,11 @@ void spatial_growth(const Spatial *s, uint8_t ranked[3])
     }
 }
 
-int spatial_process(Spatial *s, const uint8_t *raw, int16_t *output,
-                    const int16_t *shadow, int16_t *projected)
+static int process(State *s, const uint8_t *raw, int16_t *output,
+                   const int16_t *shadow, int16_t *projected)
 {
-    analysis(s, &s->mix, raw, NULL);
-    float votes[LOOKS] = {0};
+    analysis(s, &s->mix, raw, nullptr);
+    float votes[LOOKS] = {};
     for (int k = LOW; k <= HIGH; k++) {
         Band *b = &s->band[k];
         C x[MICS], v[MICS];
@@ -220,7 +214,7 @@ int spatial_process(Spatial *s, const uint8_t *raw, int16_t *output,
             C *old = b->old[s->tick%DELAY];
             for (int i = 0; i < MICS; i++)
                 for (int j = 0; j < MICS; j++)
-                    b->noise[i][j] += .018f*(old[i]*conjf(old[j])-b->noise[i][j]);
+                    b->noise[i][j] += .018f*(old[i]*std::conj(old[j])-b->noise[i][j]);
             memcpy(old, x, sizeof(x));
             if (!(s->tick%8)) design(b);
         }
@@ -228,10 +222,10 @@ int spatial_process(Spatial *s, const uint8_t *raw, int16_t *output,
         /* Compare the coherent part to total power after whitening.
          * A stationary interferer contributes little new evidence. */
         apply(b, x, v);
-        float total = fmaxf(1e-8f, crealf(inner(x, v)));
+        float total = fmaxf(1e-8f, inner(x, v).real());
         for (int a = 0; a < LOOKS; a++) {
             C z = inner(b->plane[a], v);
-            float power = crealf(z*conjf(z))*b->norm[a];
+            float power = (z*std::conj(z)).real()*b->norm[a];
             float fit = power/total;
             if (fit > .3f) votes[a] += (fit-.3f)*log1pf(.1f*power);
         }
@@ -257,9 +251,22 @@ int spatial_process(Spatial *s, const uint8_t *raw, int16_t *output,
     if (s->locked >= 0) s->locked = best;
     synthesis(s, &s->mix, best, output);
     if (shadow) {
-        analysis(s, &s->ref, NULL, shadow);
+        analysis(s, &s->ref, nullptr, shadow);
         synthesis(s, &s->ref, best, projected);
     }
     s->tick++;
     return 10*(s->locked >= 0 ? best : bearing);
+}
+
+Spatial::Spatial(const Mic *mics, int count) : state(create(mics,count)) {}
+Spatial::Spatial(const Spatial &other) : state(std::make_unique<State>(*other.state)) {}
+Spatial::~Spatial() = default;
+void Spatial::fixed(int angle) { ::fixed(state.get(),angle); }
+void Spatial::lock(int angle) { ::lock(state.get(),angle); }
+void Spatial::growth(uint8_t ranked[3]) const { ::growth(state.get(),ranked); }
+
+int Spatial::process(const uint8_t *raw, int16_t *output, const int16_t *shadow,
+                     int16_t *projected)
+{
+    return ::process(state.get(),raw,output,shadow,projected);
 }

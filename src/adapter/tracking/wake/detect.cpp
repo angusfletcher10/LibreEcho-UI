@@ -1,0 +1,155 @@
+#include "detect.h"
+#include <inttypes.h>
+#include <stdio.h>
+#include <string.h>
+
+constexpr int HOP = LISTENER_HOP, MERGE = 2*BLOCK, RECENT = 5*BLOCK, COOLDOWN = 28000;
+static_assert(BLOCK % HOP == 0, "a model block holds whole hops");
+
+Detector::Detector(Model &model, Hold hold)
+    : model(model), hybrid(model), hold(std::move(hold))
+{
+    model.reset(history);
+}
+
+void Detector::backlog(unsigned queued_hops)
+{
+    /* One normal 80 ms inference can queue five packets. At eight
+     * waiting hops (128 ms) reserve the next 400 ms for discovery. */
+    if (queued_hops >= 8) hybrid.pause();
+}
+
+/* Ten millisecond energy gate with 20 ms attack and 200 ms release.
+ * Start at the measured idle floor even when a track opens mid-syllable. */
+int Detector::voice(Evidence &e, const int16_t pcm[BLOCK])
+{
+    int active = 0;
+    for (int i = 0; i < BLOCK; i += 160) {
+        uint64_t power = 0;
+        for (int j = i; j < i+160; j++) {
+            int x = pcm[j];
+            power += x*x;
+        }
+        power /= 160;
+        if (e.noise < 16*16) e.noise = 16*16;
+        if (power > 6*e.noise) {
+            if (e.speech_run < 2) ++e.speech_run;
+            if (e.speech_run == 2) e.hang = 21;
+        } else {
+            e.speech_run = 0;
+            if (e.hang) --e.hang;
+            if (!e.hang) e.noise = (e.noise*31+power)/32;
+        }
+        active |= e.hang > 0;
+    }
+    return active;
+}
+
+/* Both streams follow the same absolute 80 ms grid. Never let a single
+ * high classifier score, or support on the other stream, trigger. */
+void Detector::consider(Evidence &e, const int16_t pcm[BLOCK], uint64_t end, int angle,
+                        float score, uint64_t now, Hit &best)
+{
+    e.last[0] = e.last[1];
+    e.last[1] = e.last[2];
+    e.last[2] = Hit{score, voice(e, pcm), e.id, angle, end};
+    int support = 0;
+    Hit peak = {};
+    for (int i = 0; i < 3; i++) {
+        support += e.last[i].score >= .20f;
+        if (e.last[i].score > peak.score) peak = e.last[i];
+    }
+    if (peak.score >= .55f && support >= 2 && peak.speech &&
+        peak.sample >= lockout && now-peak.sample <= RECENT && peak.score > best.score)
+        best = peak;
+}
+
+static bool contains(const Listener &p, int id)
+{
+    for (int i = 0; i < p.count; i++) if (p.id[i] == id) return true;
+    return false;
+}
+
+Detection Detector::decide(const Listener &p, uint64_t now)
+{
+    /* Discovery wins coincident hits. It never fabricates an ID: take
+     * one only when exactly one tracked source lies within 20 degrees. */
+    Hit hit = isolated;
+    const char *path = "source";
+    if (discovered.score) {
+        hit = discovered;
+        path = "spatial";
+        for (int i = 0; i < p.count; i++) {
+            if (bearing_gap(hit.angle, p.angle[i]) > 20) continue;
+            if (hit.id) { hit.id = 0; break; }
+            hit.id = p.id[i];
+        }
+    }
+    /* Growth can never wake or change the winner here. Report the rank
+     * of the rising direction that agrees with it. */
+    int rank = 0;
+    for (int j = 0; j < 3 && growth[j]; j++) {
+        if (bearing_gap(hit.angle, 10*(growth[j]-1)) > 20) continue;
+        rank = j+1;
+        break;
+    }
+    bool held = hit.id && hold && hold(hit.id, 5000);
+    lockout = hit.sample+COOLDOWN;
+    deadline = 0;
+    isolated = discovered = Hit{};
+    return Detection{hit.sample, now, path, hit.id, hit.angle, rank, held, hit.score};
+}
+
+std::optional<Detection> Detector::feed(const Listener &p)
+{
+    uint64_t now = p.sample+HOP;
+    /* Discovery has one extra hop of lookahead, so this packet carries
+     * the hop before its sample clock. */
+    if (p.sample) {
+        memcpy(block+(p.sample-HOP)%BLOCK, p.discovery, sizeof(p.discovery));
+        if (p.sample%BLOCK == 0) {
+            ++counts.discovery;
+            float score = model.score(history, block);
+            consider(discovery, block, p.sample, p.bearing, score, now, discovered);
+        }
+    }
+    /* The packet's complete ID list is authoritative, including removals.
+     * Slot order can change while a track lives. */
+    if (isolated.id && !contains(p, isolated.id)) isolated.id = 0;
+    if (!contains(p, source.id)) source.id = 0;
+    /* The selected source was scored concurrently. Collect it on the
+     * matching discovery block, then submit the block that just ended. */
+    if (pending) {
+        const Assist &a = hybrid.finish();
+        if (a.fresh || source.id != a.id) {
+            source = Evidence{};
+            source.id = a.id;
+            ++counts.starts;
+        }
+        if (contains(p, a.id))
+            consider(source, a.pcm, p.sample, a.angle, a.score, now, isolated);
+    }
+    int submission = hybrid.push(p);
+    pending = submission > 0;
+    counts.guarded += submission < 0;
+    counts.extra += pending;
+    /* Wait 160 ms after the first accepted hit so both streams can report. */
+    if (!deadline && (isolated.score || discovered.score)) {
+        memcpy(growth, p.growth, sizeof(growth));
+        deadline = now+MERGE;
+    }
+    if (!deadline || now < deadline) return std::nullopt;
+    return decide(p, now);
+}
+
+std::string detection_json(const Detection &wake)
+{
+    char id[16] = "null", line[256];
+    if (wake.source_id) snprintf(id, sizeof(id), "%d", wake.source_id);
+    snprintf(line, sizeof(line), "{\"type\":\"wake\",\"sample\":%" PRIu64
+        ",\"emitted_sample\":%" PRIu64 ",\"path\":\"%s\",\"source_id\":%s,"
+        "\"azimuth_deg\":%d,\"confidence\":%.6f,\"growth_rank\":%d,\"held\":%s}\n",
+        wake.sample, wake.emitted, wake.path, id, wake.angle, wake.confidence,
+        wake.growth_rank, wake.held ? "true" : "false");
+    return line;
+}

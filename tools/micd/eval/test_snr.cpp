@@ -34,31 +34,30 @@ static int north(const Frame *f)
     return -1;
 }
 
-int main(void)
+int main()
 {
     Mic mics[MICS];
     for (int m = 0; m < MICS; ++m) {
         double a = m*tau/6, r = m == 6 ? 0 : 36;
-        mics[m] = (Mic){m, r*sin(a), r*cos(a), 1};
+        mics[m] = Mic{m, (float)(r*sin(a)), (float)(r*cos(a)), 1};
     }
-    Beam *b = beam_init(mics,MICS), *control = beam_init(mics,MICS);
-    assert(b && control);
-    uint8_t raw[STRIDE*HOP] = {0};
+    auto b = std::make_unique<Beam>(mics,MICS), control = std::make_unique<Beam>(mics,MICS);
+    uint8_t raw[STRIDE*HOP] = {};
     Frame f, other;
     Audio audio, reference;
-    assert(beam_hold(b,0,10) == -1);
+    assert(b->hold(0,10) == -1);
     int id = 0;
     for (int pass = 0; pass < 2; ++pass) {
         double noise = pass ? .06 : .012;
         for (int i = 0; i < 100; ++i) {
             wave(raw,mics,noise);
-            beam_process(b,raw,HOP,NULL,&f,&audio);
-            beam_process(control,raw,HOP,NULL,&other,&reference);
+            b->process(raw,HOP,nullptr,&f,&audio);
+            control->process(raw,HOP,nullptr,&other,&reference);
             assert(!memcmp(&audio,&reference,sizeof(audio)));
             assert(f.target == -1);
             if (!id && north(&f) >= 0) {
                 id = f.id[north(&f)];
-                assert(!beam_hold(b,id,300));
+                assert(!b->hold(id,300));
             }
         }
         int s = north(&f);
@@ -69,30 +68,29 @@ int main(void)
         printf("SNR %.2f dB, expected %.2f dB\n", f.snr_db[s], expected);
         assert(fabs(f.snr_db[s]-expected) < 3);
     }
-    free(control);
+    control.reset();
     memset(raw,0,sizeof(raw));
     /* A four-second hold outlasts ordinary source retention. */
-    assert(!beam_hold(b,id,250));
+    assert(!b->hold(id,250));
     for (int i = 0; i < 250; ++i) {
-        assert(beam_held(b,id));
-        beam_process(b,raw,HOP,NULL,&f,&audio);
+        assert(b->held(id));
+        b->process(raw,HOP,nullptr,&f,&audio);
         int s = north(&f);
         assert(s >= 0 && f.id[s] == id && f.held[s] && isfinite(f.snr_db[s]));
     }
-    assert(!beam_held(b,id));
-    beam_process(b,raw,HOP,NULL,&f,&audio);
+    assert(!b->held(id));
+    b->process(raw,HOP,nullptr,&f,&audio);
     assert(north(&f) < 0);
     for (int i = 0; i < 12; ++i) {
         wave(raw,mics,.012);
-        beam_process(b,raw,HOP,NULL,&f,&audio);
+        b->process(raw,HOP,nullptr,&f,&audio);
     }
     int slot = north(&f);
     assert(slot >= 0 && f.id[slot] != id && !f.held[slot]);
-    assert(beam_hold(b,id,5) == -1);
+    assert(b->hold(id,5) == -1);
     int fresh = f.id[slot];
-    assert(!beam_hold(b,fresh,80));
-    assert(beam_hold(b,id,0) == -1 && beam_held(b,fresh));
-    assert(!beam_hold(b,fresh,0) && !beam_held(b,fresh));
-    free(b);
+    assert(!b->hold(fresh,80));
+    assert(b->hold(id,0) == -1 && b->held(fresh));
+    assert(!b->hold(fresh,0) && !b->held(fresh));
     return 0;
 }

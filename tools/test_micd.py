@@ -87,16 +87,16 @@ class Evaluation(unittest.TestCase):
     def test_source_snr_and_hold(self):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp)/'test-snr'
-            invoke('cc', '-O2', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                   '-I', TRACK, SOURCE/'eval/test_snr.c', TRACK/'beam.c', '-lm', '-o', binary)
+            invoke('c++', '-O2', '-std=c++20', '-Wall', '-Wextra', '-Werror',
+                   '-I', TRACK, SOURCE/'eval/test_snr.cpp', TRACK/'beam.cpp', '-lm', '-o', binary)
             invoke(binary)
 
     def test_hybrid_overload_preserves_discovery_and_resets_the_extra_stream(self):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp)/'test-hybrid'
-            invoke('cc', '-O2', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                   '-I', TRACK, SOURCE/'eval/test_hybrid.c', TRACK/'wake/hybrid.c',
-                   TRACK/'wake/detect.c', '-pthread', '-lm', '-o', binary)
+            invoke('c++', '-O2', '-std=c++20', '-Wall', '-Wextra', '-Werror',
+                   '-I', TRACK, SOURCE/'eval/test_hybrid.cpp', TRACK/'wake/hybrid.cpp',
+                   TRACK/'wake/detect.cpp', '-pthread', '-lm', '-o', binary)
             invoke(binary)
 
     def test_level_changes_are_not_noise_reduction(self):
@@ -134,10 +134,10 @@ class Micd(unittest.TestCase):
         cls.bin = cls.base / 'bin/micd'
         invoke('make', '-C', SOURCE, f'DIR={cls.bin.parent}')
         cls.mock = cls.base / 'fake-device'
-        invoke('cc', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
+        invoke('c++', '-std=c++20', '-O2', '-Wall', '-Wextra', '-Werror',
                f'-DPATH_ROOT="{cls.base}"', '-I', cls.bin.parent, '-I', TRACK,
-               *sorted(TRACK.glob('*.c')),
-               *sorted(SOURCE.glob('*.c')), '-lm', '-o', cls.mock)
+               *sorted(TRACK.glob('*.cpp')),
+               *sorted(SOURCE.glob('*.cpp')), '-lm', '-o', cls.mock)
         cls.room = cls.base / 'room'
         cls.signals = scene.generate(cls.room)
         cls.raw = cls.room / 'scene.raw'
@@ -653,7 +653,7 @@ for i in range(0, len(data), step):
         self.latch.write_text('1\n')
         endpoint = self.work/'wakeword.sock'
         invoke('make', '-C', SOURCE, 'waked', f'DIR={self.work}',
-               f'CFLAGS=-O2 -DPATH_ROOT=\\"{self.base}\\"')
+               f'CXXFLAGS=-O2 -DPATH_ROOT=\\"{self.base}\\"')
         signal = np.zeros(5*RATE)
         word = rooms.read(SOURCE/'build/alexa-voices/Samantha-wake.wav')/32768
         signal[2*RATE:2*RATE+len(word)] = word

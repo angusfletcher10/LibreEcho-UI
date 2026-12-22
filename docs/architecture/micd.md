@@ -44,8 +44,8 @@ are relative to [src/adapter/tracking](../../src/adapter/tracking/).
 
 | Program | Source | Owns |
 |---|---|---|
-| `micd` | `tracking.c`, `array.c`, `capture.c`, `stream.c`, `beam.c`, `spatial.c`, `ears.c` | tinycap, direction finding, source IDs, every beam, the raw history |
-| `waked` | `wake/main.c`, `wake/detect.c`, `wake/hybrid.c`, `wake/model.c`, `wake/stock.c` | the Alexa model, the wake decision, the socket the agent connects to |
+| `micd` | `tracking.cpp`, `array.cpp`, `capture.cpp`, `stream.cpp`, `beam.cpp`, `spatial.cpp`, `ears.cpp` | tinycap, direction finding, source IDs, every beam, the raw history |
+| `waked` | `wake/main.cpp`, `wake/detect.cpp`, `wake/hybrid.cpp`, `wake/model.cpp`, `wake/stock.cpp` | the Alexa model, the wake decision, the socket the agent connects to |
 | `ringd` | `ring/main.c` | the LED display of directions and the wake |
 
 ## Capture and mute
@@ -91,7 +91,7 @@ flowchart TB
   RAW --> HIST["Raw history ring<br/>last 3 s"]
   RAW --> CEN["Centre microphone<br/>passed through"]
 
-  subgraph TRACKED["Tracked sources (beam.c)"]
+  subgraph TRACKED["Tracked sources (beam.cpp)"]
     direction TB
     FFT --> VOTE["Each frequency votes for<br/>its best-fitting direction<br/>72 sectors of 5°"]
     VOTE --> PEAK["Smooth and pick<br/>up to 3 peaks"]
@@ -101,7 +101,7 @@ flowchart TB
     MASK --> SRC["Source audio and<br/>an SNR estimate"]
   end
 
-  subgraph DISC["Discovery beam (spatial.c)"]
+  subgraph DISC["Discovery beam (spatial.cpp)"]
     direction TB
     FFT2["32 ms window, FFT"] --> NOISE["Noise model learned from<br/>audio 960 ms ago"]
     NOISE --> LOOK["Score 36 directions of 10°<br/>against that noise"]
@@ -118,7 +118,7 @@ flowchart TB
 
 ### Finding directions
 
-For each frequency between 500 Hz and 4 kHz, `beam.c` compares the phases at
+For each frequency between 500 Hz and 4 kHz, `beam.cpp` compares the phases at
 the seven microphones with what a flat wavefront from each of 72 directions
 would produce. A frequency casts a vote for its best direction only if the
 fit is good (above 0.65 on a 0 to 1 scale) and it carries enough energy.
@@ -174,7 +174,7 @@ the speech level with residual noise over roughly 300 ms.
 ### The discovery beam
 
 Tracked sources take time to appear, and the wake word is short. So
-`spatial.c` runs a second, independent beam whose only job is to catch a
+`spatial.cpp` runs a second, independent beam whose only job is to catch a
 voice that has just started.
 
 It keeps a model of the room's noise built from audio that is 960 ms old.

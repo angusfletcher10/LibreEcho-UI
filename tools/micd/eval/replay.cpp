@@ -8,37 +8,27 @@
 #include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
-typedef struct { Ears *ears; Beam *beam; } Session;
-
-typedef struct {
+struct Packet {
     uint64_t sample;
     int count, id[SOURCES], angle[SOURCES];
     uint8_t growth[3];
     int ranked;
     uint8_t raw[HOP*STRIDE];
     int16_t pcm[SOURCES][HOP];
-} Packet;
+};
 
-static int hold(void *ctx, int id, unsigned ms)
+static int report(Detector &d, const Listener &p)
 {
-    return beam_hold(((Session *)ctx)->beam, id, (ms+15)/16);
-}
-
-static int report(Detector *d, const Listener *p)
-{
-    Detection wake;
-    char line[256];
-    if (!detector_feed(d,p,&wake)) return 0;
-    detection_json(&wake,line);
-    return fputs(line,stdout) == EOF ? -1 : 0;
+    std::optional<Detection> wake = d.feed(p);
+    if (!wake) return 0;
+    return fputs(detection_json(*wake).c_str(),stdout) == EOF ? -1 : 0;
 }
 
 /* Replay the complete capture, including the effect of a wake hold on
  * subsequent tracking. No clean stems or timestamps enter this path. */
-static int raw_capture(Detector *d, Session *s)
+static int raw_capture(Detector &d, Ears &ears, Beam &beam)
 {
     uint8_t buffer[2][HOP*STRIDE];
     unsigned hops = 0, held = 0, ranked = 0;
@@ -49,20 +39,20 @@ static int raw_capture(Detector *d, Session *s)
         if (got != HOP*STRIDE) return -1;
         Frame frame;
         Audio audio;
-        beam_process(s->beam,raw,HOP,NULL,&frame,&audio);
+        beam.process(raw,HOP,nullptr,&frame,&audio);
         if (hops++) {
             Listener p;
-            ears_push(s->ears,buffer[hops%2],&frame,&audio,&p);
+            ears.push(buffer[hops%2],&frame,&audio,&p);
             ranked += p.growth[0] != 0;
             for (int k=0; k<TRACKS; k++) held += frame.held[k];
-            if (report(d,&p)) return -1;
+            if (report(d,p)) return -1;
         }
     }
     fprintf(stderr,"hops=%u ranked=%u held=%u\n",hops,ranked,held);
     return hops < 2 ? -1 : 0;
 }
 
-/* Accept the compact stream.c v1 grammar only. Never continue a model
+/* Accept the compact stream.cpp v1 grammar only. Never continue a model
  * history across a gap, an invalid length, or a truncated payload. */
 static int read_packet(FILE *in, Packet *p, uint64_t expected)
 {
@@ -129,14 +119,14 @@ static int read_packet(FILE *in, Packet *p, uint64_t expected)
     return 1;
 }
 
-static int offline(Detector *d, Ears *ears)
+static int offline(Detector &d, Ears &ears)
 {
     Packet p;
     for (uint64_t sample = 0;; sample += HOP) {
         int rc = read_packet(stdin, &p, sample);
         if (rc <= 0) return rc;
         Listener listener;
-        ears_push(ears, p.raw, NULL, NULL, &listener);
+        ears.push(p.raw, nullptr, nullptr, &listener);
         if (p.ranked) memcpy(listener.growth,p.growth,sizeof(p.growth));
         listener.count = p.count;
         for (int i = 0; i < p.count; i++) {
@@ -144,33 +134,31 @@ static int offline(Detector *d, Ears *ears)
             listener.angle[i] = p.angle[i];
             memcpy(listener.pcm[i], p.pcm[i], sizeof(p.pcm[i]));
         }
-        if (report(d, &listener)) return -1;
+        if (report(d, listener)) return -1;
     }
 }
 
 int main(int argc, char **argv)
 {
     if (argc != 6 || strcmp(argv[1], "--models") || strcmp(argv[3], "--runtime")) return 2;
-    int raw = !strcmp(argv[5],"--raw");
+    bool raw = !strcmp(argv[5],"--raw");
     if (!raw && strcmp(argv[5],"--stdin")) return 2;
-    Model *model = model_open(argv[4], argv[2]);
+    std::unique_ptr<Model> model = model_open(argv[4], argv[2]);
     if (!model) return 1;
     Mic mics[MICS];
     int count = array_default(mics);
-    Beam *beam = raw ? beam_init(mics,count) : NULL;
-    if (raw && !beam) return 1;
-    Ears *ears = ears_new(mics,count);
-    if (!ears) return 1;
-    Session s = {ears,beam};
-    Detector *d = detector_new(model, raw ? hold : NULL, &s);
-    if (!d) return 1;
-    int rc = raw ? raw_capture(d,&s) : offline(d, ears);
-    Work w = detector_work(d);
+    std::unique_ptr<Beam> beam;
+    Ears ears(mics,count);
+    /* A wake holds its source in the tracker, as hold_source does live. */
+    Detector::Hold hold;
+    if (raw) {
+        beam = std::make_unique<Beam>(mics,count);
+        hold = [&beam](int id, unsigned ms) { return beam->hold(id,(ms+15)/16) == 0; };
+    }
+    Detector d(*model, hold);
+    int rc = raw ? raw_capture(d,ears,*beam) : offline(d,ears);
+    Work w = d.work();
     fprintf(stderr,"discovery=%" PRIu64 " extra=%" PRIu64 " starts=%" PRIu64 "\n",
             w.discovery,w.extra,w.starts);
-    detector_free(d);
-    ears_free(ears);
-    free(beam);
-    model_close(model);
     return rc ? 1 : 0;
 }

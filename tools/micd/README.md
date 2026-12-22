@@ -30,9 +30,10 @@ With the hybrid listener running and USB connected, use
 
 ## Listen to a simulated room
 
-From this directory, build with a C11 compiler, make and Python 3. The scene
-generator and tests also need NumPy. Dot Monitor tests use Node.js. The executable itself needs only libc
-and libm on a little-endian system.
+From this directory, build with a C++20 compiler, make and Python 3. `ringd`
+is C11 and also needs a C compiler. The scene generator and tests also need
+NumPy. Dot Monitor tests use Node.js. The executable itself needs only libc,
+libm and the C++ runtime on a little-endian system.
 
 ```sh
 make
@@ -520,7 +521,8 @@ No microphone access is needed. For a standalone
 32-bit ARM Linux build with Zig 0.14.1 on the host, use the following command.
 
 ```sh
-make DIR=build/arm CC="zig cc -target arm-linux-musleabihf -mcpu=cortex_a53 -static"
+TARGET="-target arm-linux-musleabihf -mcpu=cortex_a53 -static"
+make DIR=build/arm CXX="zig c++ $TARGET" CC="zig cc $TARGET"
 ```
 
 Before a device trial, verify the mixer and lane map. Record isolated taps

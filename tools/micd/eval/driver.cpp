@@ -1,24 +1,26 @@
 /* Test-only bridge. No parameters, steering or detector state are shared
  * between implementations. Source files are compiled from their own trees. */
-#include "beam.c"
+#include "beam.cpp"
+extern "C" {
 #include "ar_pipeline.h"
 #include "ar_io.h"
+}
 
-_Static_assert(HOP == 2*AR_HOP && RATE == AR_RATE && MICS == AR_MICS, "array mismatch");
+static_assert(HOP == 2*AR_HOP && RATE == AR_RATE && MICS == AR_MICS, "array mismatch");
 
-typedef struct {
+struct Result {
     /* [engine][target followed by four slots][track ID, degrees] */
     float tracks[2][5][2];
     /* [Codex filtered, linear, Claude default, MVDR][mixture, wanted]
      * In the separate no-wake pass, [source slot][engine]. */
     int16_t audio[4][2][HOP];
     int16_t source_stem[4][2][HOP];
-} Result;
+};
 
 /* Apply micd's frozen linear weights and the exact mask learned on the
  * mixture to one isolated input. No localisation or tracking on the stem.
  * The mixture-as-stem control verifies this against the actual audio path. */
-static void project(const Beam *b, Beam *ref, const int16_t *stem,
+static void project(const State *b, State *ref, const int16_t *stem,
                     const Frame *f, Result *r, int sources)
 {
     for (int m = 0; m < MICS; ++m) {
@@ -32,7 +34,7 @@ static void project(const Beam *b, Beam *ref, const int16_t *stem,
     }
     for (int s = 0; s < TRACKS; ++s) {
         int d = f->bearing[s], rivals[2], n = 0;
-        C linear[N] = {0}, filtered[N] = {0};
+        C linear[N] = {}, filtered[N] = {};
         int16_t scratch[HOP];
         if (d >= 0) {
             for (int j = 0; j < TRACKS; ++j)
@@ -42,11 +44,11 @@ static void project(const Beam *b, Beam *ref, const int16_t *stem,
             for (int k = 1; k < HOP; ++k) {
                 C w[MICS];
                 weights(b->steering[d][k],
-                        n && k >= 8 ? b->steering[rivals[0]][k] : NULL,
-                        n == 2 && k >= 8 ? b->steering[rivals[1]][k] : NULL,
+                        n && k >= 8 ? b->steering[rivals[0]][k] : nullptr,
+                        n == 2 && k >= 8 ? b->steering[rivals[1]][k] : nullptr,
                         MICS,w);
                 for (int m = 0; m < MICS; ++m)
-                    linear[k] += conjf(w[m])*ref->spectrum[m][k];
+                    linear[k] += std::conj(w[m])*ref->spectrum[m][k];
                 filtered[k] = linear[k]*b->mask[s][k];
             }
         }
@@ -62,8 +64,8 @@ static void project(const Beam *b, Beam *ref, const int16_t *stem,
  * remove the initial overlap-add latency and crop the incomplete tail.
  * Each receives the same timestamp after consuming exactly 'delivery'
  * samples. Bearing and clean speech are never provided to either tracker. */
-int run_core(int engine, const uint8_t *raw, const int16_t *stem, int samples,
-             int wake, int delivery, Result *results)
+extern "C" int run_core(int engine, const uint8_t *raw, const int16_t *stem, int samples,
+                        int wake, int delivery, Result *results)
 {
     if (samples % HOP || delivery % HOP || delivery < wake) return -1;
     if (engine == 0) {
@@ -71,17 +73,17 @@ int run_core(int engine, const uint8_t *raw, const int16_t *stem, int samples,
         for (int m = 0; m < MICS; ++m) {
             double angle = (150+60*m)*AR_PI/180;
             float radius = m == 6 ? 0 : 36;
-            mics[m] = (Mic){m,radius*sinf(angle),radius*cosf(angle),1};
+            mics[m] = Mic{m,radius*sinf(angle),radius*cosf(angle),1};
         }
-        Beam *b = beam_init(mics,MICS);
-        Beam *ref = stem ? beam_init(mics,MICS) : NULL;
-        if (!b || (stem && !ref)) { free(b); free(ref); return -1; }
+        std::unique_ptr<State> mixture = create(mics,MICS), isolated;
+        if (stem) isolated = create(mics,MICS);
+        State *b = mixture.get(), *ref = isolated.get();
         for (int pos = 0; pos < samples; pos += HOP) {
             Frame f;
             Audio a;
             Wake marker = {wake,-1};
-            beam_process(b,raw+STRIDE*pos,HOP,pos+HOP == delivery ? &marker : NULL,&f,&a);
-            Result *r = pos ? &results[pos/HOP-1] : NULL;
+            process(b,raw+STRIDE*pos,HOP,pos+HOP == delivery ? &marker : nullptr,&f,&a);
+            Result *r = pos ? &results[pos/HOP-1] : nullptr;
             if (stem) project(b,ref,stem+MICS*pos,&f,r,!wake);
             if (!r) continue;
             for (int s = 0; s < TRACKS; ++s) {
@@ -99,12 +101,10 @@ int run_core(int engine, const uint8_t *raw, const int16_t *stem, int samples,
                     memcpy(r->audio[s][0],a.source[s],sizeof(a.source[s]));
             }
         }
-        free(ref);
-        free(b);
     } else {
         struct ar_pipeline_config config;
         ar_pipeline_config_default(&config);
-        config.shadows = stem != NULL;
+        config.shadows = stem != nullptr;
         struct ar_pipeline *p = ar_pipeline_create(&config);
         if (!p) return -1;
         for (int pos = 0; pos < samples; pos += AR_HOP) {
@@ -117,7 +117,7 @@ int run_core(int engine, const uint8_t *raw, const int16_t *stem, int samples,
                 }
             }
             if (wake && pos == delivery) ar_pipeline_wake(p,(delivery-wake)/AR_HOP);
-            ar_pipeline_hop(p,in,stem ? shadow : NULL,&a);
+            ar_pipeline_hop(p,in,stem ? shadow : nullptr,&a);
             int sample = pos-AR_HOP;
             if (sample < 0 || sample >= samples-HOP) continue;
             Result *r = &results[sample/HOP];

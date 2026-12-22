@@ -1,32 +1,26 @@
 #include "beam.h"
 #include "fft.h"
 
-#include <complex.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
-enum { N = 2 * HOP, HISTORY = 160, FEATURES = 18, WORD = 124 };
+constexpr int N = 2 * HOP, HISTORY = 160, FEATURES = 18, WORD = 124;
 /* A hop is 16 ms. Every published ID gets the full pause window.
  * Unconfirmed peaks can expire sooner without a visible removal. */
-enum {
-    CONFIRM_HOPS = 3,
-    HALF_SECOND = (RATE/2 + HOP-1)/HOP,
-    PAUSE_GAP = (3*RATE + HOP-1)/HOP,
-    LOCK_GAP = 140
-};
+constexpr int CONFIRM_HOPS = 3, HALF_SECOND = (RATE/2 + HOP-1)/HOP,
+              PAUSE_GAP = (3*RATE + HOP-1)/HOP, LOCK_GAP = 140;
 static const float tau = 6.28318530718f;
-typedef float complex C;
-typedef struct { float v[FEATURES]; } Feature;
+struct Feature { float v[FEATURES]; };
 
-typedef struct {
+struct Track {
     int id, missed, age;
     float angle, strength;
     unsigned hold;
     float output_power, noise_power;
-} Track;
+};
 
-struct Beam {
+struct Beam::State {
     Mic mic[MICS];
     int count, tick, sequence, locked;
     Track track[TRACKS];
@@ -40,21 +34,24 @@ struct Beam {
     float threshold, cost[TRACKS][WORD+1];
 };
 
+using State = Beam::State;
+
 static float power(C x)
 {
-    return crealf(x)*crealf(x) + cimagf(x)*cimagf(x);
+    return x.real()*x.real() + x.imag()*x.imag();
 }
 
 static int wrap(int a) { return (a + SECTORS) % SECTORS; }
 static float delta(float a, float b) { return remainderf(a-b, SECTORS); }
 
-static void fft(const Beam *b, C a[N], int inverse)
+static void fft(const State *b, C a[N], int inverse)
 {
     transform(b->roots, a, inverse);
 }
 
-int beam_hold(Beam *b, int id, unsigned hops)
+int Beam::hold(int id, unsigned hops)
 {
+    State *b = state.get();
     for (int i = 0; i < TRACKS; i++) {
         Track *t = &b->track[i];
         if (t->id == id && t->age >= CONFIRM_HOPS) {
@@ -65,27 +62,27 @@ int beam_hold(Beam *b, int id, unsigned hops)
     return -1;
 }
 
-int beam_held(const Beam *b, int id)
+bool Beam::held(int id) const
 {
+    const State *b = state.get();
     for (int i = 0; i < TRACKS; i++)
-        if (b->track[i].id == id && b->track[i].hold) return 1;
-    return 0;
+        if (b->track[i].id == id && b->track[i].hold) return true;
+    return false;
 }
 
-Beam *beam_init(const Mic *mics, int count)
+static std::unique_ptr<State> create(const Mic *mics, int count)
 {
-    Beam *b = calloc(1, sizeof(*b));
-    if (!b) return NULL;
+    auto b = std::make_unique<State>();
     b->count = count;
     memcpy(b->mic, mics, count * sizeof(Mic));
     for (int i = 0; i < N; i++) b->win[i] = sinf(tau*(i+.5f)/(2*N));
-    for (int i = 0; i < HOP; i++) b->roots[i] = cexpf(-I*tau*i/N);
+    for (int i = 0; i < HOP; i++) b->roots[i] = phasor(-I*tau*(float)i/(float)N);
     for (int a = 0; a < SECTORS; a++) {
         float theta = tau*a/SECTORS;
         for (int m = 0; m < count; m++) {
             float seconds = (sinf(theta)*mics[m].x + cosf(theta)*mics[m].y)/343000;
             for (int k = 0; k <= HOP; k++)
-                b->steering[a][k][m] = cexpf(I*tau*k*RATE/N*seconds);
+                b->steering[a][k][m] = phasor(I*tau*(float)k*(float)RATE/(float)N*seconds);
         }
     }
     return b;
@@ -94,9 +91,9 @@ Beam *beam_init(const Mic *mics, int count)
 /* Each coherent speech-band bin votes for its best plane wave. Combining
  * these votes instead of taking a single broad-band maximum lets concurrent
  * speakers occupying different bins form separate peaks. */
-static void localize(Beam *b, Frame *frame)
+static void localize(State *b, Frame *frame)
 {
-    float hist[SECTORS] = {0}, peak = 0;
+    float hist[SECTORS] = {}, peak = 0;
     float *row = b->history[b->tick % HISTORY];
     memset(row, 0, SECTORS * sizeof(float));
     for (int k = 16; k <= 128; k++) {
@@ -106,7 +103,7 @@ static void localize(Beam *b, Frame *frame)
             C x = b->spectrum[m][k];
             float amp = sqrtf(power(x));
             energy += amp;
-            phase[m] = conjf(x) / (amp + 1e-8f);
+            phase[m] = std::conj(x) / (amp + 1e-8f);
         }
         energy /= b->count;
         if (energy < 0.002f) continue;
@@ -136,7 +133,7 @@ static void localize(Beam *b, Frame *frame)
     b->floor = fmaxf(.055f, .095f*peak);
 }
 
-static int available_slot(const Beam *b, const int used[TRACKS])
+static int available_slot(const State *b, const int used[TRACKS])
 {
     int oldest = -1;
     for (int s = 0; s < TRACKS; ++s) {
@@ -150,10 +147,10 @@ static int available_slot(const Beam *b, const int used[TRACKS])
 
 /* Match returning sources before assigning new peaks. A louder newcomer
  * must not reclaim the slot of a quieter speaker resuming in this hop. */
-static void associate(Beam *b)
+static void associate(State *b)
 {
     float candidates[SECTORS];
-    int used[TRACKS] = {0};
+    int used[TRACKS] = {};
     int incoming[TRACKS], count = 0;
     memcpy(candidates, b->votes, sizeof(candidates));
     for (int j = 0; j < TRACKS; j++) {
@@ -183,7 +180,7 @@ static void associate(Beam *b)
         t->missed = 0;
         ++t->age;
     }
-    uint8_t pending[SECTORS] = {0};
+    uint8_t pending[SECTORS] = {};
     for (int i = 0; i < count; ++i) {
         int slot = available_slot(b,used);
         if (slot < 0) break;
@@ -199,8 +196,12 @@ static void associate(Beam *b)
             }
             if (prior < CONFIRM_HOPS-1) { pending[a] = prior+1; continue; }
         }
-        b->track[slot] = (Track){.id=++b->sequence, .angle=(float)a,
-                                .strength=b->votes[a], .age=1};
+        Track fresh = {};
+        fresh.id = ++b->sequence;
+        fresh.angle = (float)a;
+        fresh.strength = b->votes[a];
+        fresh.age = 1;
+        b->track[slot] = fresh;
         used[slot] = 1;
     }
     memcpy(b->pending,pending,sizeof(pending));
@@ -211,11 +212,11 @@ static void associate(Beam *b)
         if (t->missed <= PAUSE_GAP) ++t->missed;
         if (t->id == b->locked && t->missed > LOCK_GAP) b->locked = 0;
         int expiry = t->age >= CONFIRM_HOPS ? PAUSE_GAP : HALF_SECOND;
-        if (!t->hold && t->id != b->locked && t->missed > expiry) *t = (Track){0};
+        if (!t->hold && t->id != b->locked && t->missed > expiry) *t = Track{};
     }
 }
 
-static void lock_wake(Beam *b, const Wake *wake)
+static void lock_wake(State *b, const Wake *wake)
 {
     /* Reward evidence during the word over established background activity.
      * A mono detector supplies timing, not speaker identity. Abstain on ties. */
@@ -251,7 +252,7 @@ static void lock_wake(Beam *b, const Wake *wake)
 static C dot(const C *a, const C *b, int n)
 {
     C z = 0;
-    for (int i = 0; i < n; i++) z += conjf(a[i]) * b[i];
+    for (int i = 0; i < n; i++) z += std::conj(a[i]) * b[i];
     return z;
 }
 
@@ -261,7 +262,7 @@ static C dot(const C *a, const C *b, int n)
 static void weights(const C *a, const C *u, const C *v, int n, C *w)
 {
     if (!u) {
-        for (int i = 0; i < n; i++) w[i] = a[i]/n;
+        for (int i = 0; i < n; i++) w[i] = a[i]/(float)n;
         return;
     }
     float d = n * 1.0625f;
@@ -270,16 +271,16 @@ static void weights(const C *a, const C *u, const C *v, int n, C *w)
         C cross = dot(u,v,n), h = dot(u,a,n), g = dot(v,a,n);
         float det = d*d - power(cross);
         x = (d*h - cross*g)/det;
-        y = (d*g - conjf(cross)*h)/det;
+        y = (d*g - std::conj(cross)*h)/det;
     }
-    for (int i = 0; i < n; i++) w[i] = a[i] - u[i]*x - (v ? v[i]*y : 0);
-    float norm = fmaxf(.0001f, crealf(dot(a,w,n)));
+    for (int i = 0; i < n; i++) w[i] = a[i] - u[i]*x - (v ? v[i]*y : C());
+    float norm = fmaxf(.0001f, dot(a,w,n).real());
     for (int i = 0; i < n; i++) w[i] /= norm;
-    float noise = crealf(dot(w,w,n));
+    float noise = dot(w,w,n).real();
     if (noise > 1) {
         float blend = sqrtf((1-1.f/n)/(noise-1.f/n));
         for (int i = 0; i < n; i++)
-            w[i] = blend*w[i] + (1-blend)*a[i]/n;
+            w[i] = blend*w[i] + (1-blend)*a[i]/(float)n;
     }
 }
 
@@ -303,8 +304,9 @@ static float features(const C *x, Feature *f)
     return total;
 }
 
-int beam_enroll(Beam *b, const int16_t *word, int n, float threshold)
+int Beam::enroll(const int16_t *word, int n, float threshold)
 {
+    State *b = state.get();
     float e[WORD], peak = 0;
     int last = 0;
     for (int i = 0; i+N <= n && last < WORD; i += HOP) {
@@ -324,7 +326,7 @@ int beam_enroll(Beam *b, const int16_t *word, int n, float threshold)
     return 0;
 }
 
-static float match(Beam *b, int slot, int id, const C *x)
+static float match(State *b, int slot, int id, const C *x)
 {
     float *row = b->cost[slot];
     if (b->match_id[slot] != id) {
@@ -349,37 +351,37 @@ static int16_t pcm(float value)
     return (int16_t)lrintf(fmaxf(-32768, fminf(32767, value*32768)));
 }
 
-static void synth(Beam *b, int slot, C *spectrum, int16_t *out)
+static void synth(State *b, int slot, C *spectrum, int16_t *out)
 {
-    for (int k = 1; k < HOP; k++) spectrum[N-k] = conjf(spectrum[k]);
+    for (int k = 1; k < HOP; k++) spectrum[N-k] = std::conj(spectrum[k]);
     fft(b, spectrum, 1);
     for (int i = 0; i < HOP; i++) {
-        out[i] = pcm(b->overlap[slot][i] + crealf(spectrum[i])*b->win[i]);
-        b->overlap[slot][i] = crealf(spectrum[i+HOP])*b->win[i+HOP];
+        out[i] = pcm(b->overlap[slot][i] + spectrum[i].real()*b->win[i]);
+        b->overlap[slot][i] = spectrum[i+HOP].real()*b->win[i+HOP];
     }
 }
 
 /* Residual after projecting one frequency bin onto the expected wavefront.
  * Even where a small array cannot form a deep null, the ratio between
  * residuals gives a soft, signal-dependent measure of which source dominates. */
-static float residual(const Beam *b, int k, const C *a)
+static float residual(const State *b, int k, const C *a)
 {
     C mean = 0;
-    for (int m = 0; m < b->count; m++) mean += conjf(a[m])*b->spectrum[m][k];
-    mean /= b->count;
+    for (int m = 0; m < b->count; m++) mean += std::conj(a[m])*b->spectrum[m][k];
+    mean /= (float)b->count;
     float error = 1e-9f;
     for (int m = 0; m < b->count; m++)
         error += power(b->spectrum[m][k] - a[m]*mean);
     return error;
 }
 
-static void render(Beam *b, Frame *f, Audio *out)
+static void render(State *b, Frame *f, Audio *out)
 {
     static const int bins[BANDS] = {16,32,64,96,128};
     int16_t linear[TRACKS][HOP], baseline[TRACKS][HOP];
     for (int s = 0; s < TRACKS; s++) {
-        C beam[N] = {0}, base[N] = {0}, filtered[N] = {0};
-        float mask[HOP] = {0}, noise[HOP] = {0};
+        C beam[N] = {}, base[N] = {}, filtered[N] = {};
+        float mask[HOP] = {}, noise[HOP] = {};
         int dir = f->bearing[s], other[2], count = 0;
         if (dir >= 0) {
             for (int j = 0; j < TRACKS; j++) {
@@ -390,12 +392,12 @@ static void render(Beam *b, Frame *f, Audio *out)
             for (int k = 1; k < HOP; k++) {
                 C w[MICS];
                 C *a = b->steering[dir][k];
-                C *u = count && k >= 8 ? b->steering[other[0]][k] : NULL;
-                C *v = count == 2 && k >= 8 ? b->steering[other[1]][k] : NULL;
+                C *u = count && k >= 8 ? b->steering[other[0]][k] : nullptr;
+                C *v = count == 2 && k >= 8 ? b->steering[other[1]][k] : nullptr;
                 weights(a,u,v,b->count,w);
                 for (int m = 0; m < b->count; m++) {
-                    beam[k] += conjf(w[m])*b->spectrum[m][k];
-                    base[k] += conjf(a[m])*b->spectrum[m][k]/b->count;
+                    beam[k] += std::conj(w[m])*b->spectrum[m][k];
+                    base[k] += std::conj(a[m])*b->spectrum[m][k]/(float)b->count;
                 }
                 mask[k] = 1;
                 int speech = k >= 16 && k <= 128;
@@ -412,7 +414,7 @@ static void render(Beam *b, Frame *f, Audio *out)
                  * A better fit to a rival counts as leakage in this bin. */
                 if (speech)
                     noise[k] = rival < own ? power(beam[k]) :
-                        own * crealf(dot(w,w,b->count)) / (b->count-1);
+                        own * dot(w,w,b->count).real() / (b->count-1);
                 for (int band = 0; band < BANDS; band++) {
                     if (k != bins[band]) continue;
                     for (int i = 0; i < SECTORS; i++) {
@@ -474,12 +476,12 @@ static void render(Beam *b, Frame *f, Audio *out)
     }
 }
 
-void beam_process(Beam *b, const uint8_t *samples, int n, const Wake *wake,
-                  Frame *f, Audio *out)
+static void process(State *b, const uint8_t *samples, int n, const Wake *wake,
+                    Frame *f, Audio *out)
 {
     memset(f,0,sizeof(*f));
     memset(out,0,sizeof(*out));
-    float average[HOP] = {0};
+    float average[HOP] = {};
     for (int m = 0; m < b->count; m++) {
         const Mic *mic = &b->mic[m];
         for (int i = 0; i < HOP; i++) {
@@ -510,4 +512,12 @@ void beam_process(Beam *b, const uint8_t *samples, int n, const Wake *wake,
     }
     render(b,f,out);
     ++b->tick;
+}
+
+Beam::Beam(const Mic *mics, int count) : state(create(mics,count)) {}
+Beam::~Beam() = default;
+
+void Beam::process(const uint8_t *samples, int n, const Wake *wake, Frame *frame, Audio *out)
+{
+    ::process(state.get(),samples,n,wake,frame,out);
 }
