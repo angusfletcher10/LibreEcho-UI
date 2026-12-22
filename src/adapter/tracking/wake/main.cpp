@@ -65,6 +65,7 @@ static int read_packet(FILE *in, Listener *p, uint64_t expected)
     if (got != sizeof(*p) || p->version != LISTENER_V1 ||
         (expected && p->sample != expected) || p->sample%LISTENER_HOP ||
         p->count < 0 || p->count > SOURCES || p->bearing < 0 || p->bearing >= 360) return -1;
+    if (p->call > CALL_CENTER) return -1;
     for (int i = 0; i < 3; i++) if (p->growth[i] > 36) return -1;
     for (int i = 0; i < p->count; ++i) {
         if (p->id[i] <= 0 || p->angle[i] < 0 || p->angle[i] >= 360) return -1;
@@ -83,7 +84,7 @@ public:
         if (!path) return;
         address.sun_family = AF_UNIX;
         strcpy(address.sun_path,path);
-        latest.version = RING_V2;
+        latest.version = RING_V3;
         fd = socket(AF_UNIX,SOCK_DGRAM,0);
         if (fd < 0 || fcntl(fd,F_SETFL,O_NONBLOCK)) {
             if (fd >= 0) close(fd);
@@ -100,7 +101,8 @@ public:
     void tracks(const Listener &p, int focus)
     {
         if (fd < 0) return;
-        bool change = latest.count != p.count || latest.focus != focus;
+        bool change = latest.count != p.count || latest.focus != focus || latest.call != p.call;
+        latest.call = p.call;
         latest.focus = focus;
         latest.count = p.count;
         for (int i = 0; i < SOURCES; ++i)
@@ -111,6 +113,7 @@ public:
      * against the live slots. */
     void wake()
     {
+        if (latest.call) return;
         latest.focus = 0;
         send(true);
     }
@@ -118,6 +121,7 @@ public:
     void end()
     {
         latest.count = RING_END;
+        latest.call = CALL_IDLE;
         latest.focus = 0;
         send(false);
     }
@@ -284,7 +288,7 @@ int main(int argc, char **argv)
     }
     std::unique_ptr<Model> model = model_open(library, directory);
     if (!model) return 1;
-    std::unique_ptr<Stock> stock = endpoint ? Stock::open(endpoint,path) : nullptr;
+    std::unique_ptr<Stock> stock = endpoint ? Stock::open(endpoint,path,ring != nullptr) : nullptr;
     if (endpoint && !stock) { perror("wakeword socket"); return 1; }
     int rc = -1;
     do {

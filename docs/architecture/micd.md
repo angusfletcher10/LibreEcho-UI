@@ -339,7 +339,10 @@ no second agent process or feature switch.
    is discarded. The stream stays directional beyond the old five-second
    hold. Directional tracking cannot guarantee speaker identity.
 4. The first complete frame triggers two short cyan flashes through
-   `ledd`. The agent consumes PCM locally and reports sample counts.
+   `ledd` when no directional ring is configured. With `--ring`, the
+   listener sets `call_ring` on the wake event. The agent marks its
+   `subscribe_turn` request with `"call":true` and leaves feedback to
+   `ringd`. The agent consumes PCM locally and reports sample counts.
    This stage does not record, send audio to a provider, run voice tools
    or speak. Silent frames count as live capture. The session loop does
    no local voice activity detection. A 120-second cap, 1.2 seconds
@@ -375,11 +378,15 @@ through the device speaker can trigger a false wake.
 command audio about every 48 ms, plus updates on focus changes, changes in
 track count and wake events. These messages contain no audio.
 
-- Empty directions are pale blue at 70%. Tracked sources are red at 100%.
-- An Alexa detection flashes the whole ring green at 100% for 200 ms,
-  including detections without an assigned source.
-- A mapped source stays green while selected for command audio, for up to
-  five seconds. A missing or unassigned source leaves just blue and red.
+- While idle, empty directions are pale blue at 70%. Tracked sources are
+  red at 100%. A wake flashes green for up to 200 ms. The legacy stream
+  highlights its selected source for up to five seconds.
+- During a conversation the background is yellow. Green follows the live
+  microphone beam, including when the wake has no source ID. Other sources
+  are red. An Action start uses the centre microphone and has no green target.
+  The call display takes precedence over wake flashes and legacy focus.
+- `micd` includes the call bearing in each listener packet while the marked
+  stream is open. Closing it restores the idle display. Muting releases the ring.
 
 `ringd` submits RGB frames to `ledd` through `/run/libreecho/led.sock`.
 Brightness is relative to the lower of the global and listening limits.

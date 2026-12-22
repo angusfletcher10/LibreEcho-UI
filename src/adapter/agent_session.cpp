@@ -40,6 +40,7 @@ private:
     le_voice_pipeline *pipeline;
     int fd = -1;
     bool active = false;
+    bool call_ring = false;
     int64_t started = 0, last_frame = 0;
     long long first = 0;
     uint64_t samples = 0;
@@ -90,7 +91,7 @@ void Session::finish(const char *reason)
     if (active) {
         active = false;
         le_voice_session_audio(pipeline,0);
-        feedback(led,0);
+        if (!call_ring) feedback(led,0);
     }
     printf("idle reason=%s samples=%" PRIu64 "\n",reason,samples);
     samples = 0;
@@ -126,10 +127,13 @@ int Session::wake(const char *line)
         return 0;
     }
     first = button ? sample : (sample>PREROLL ? sample-PREROLL : 0);
+    int enabled = 0;
+    call_ring = json_get_bool(line,"call_ring",&enabled)==1 && enabled;
     char target[32] = "\"button\":true";
     if (!button) snprintf(target,sizeof(target),"\"azimuth\":%d",(int)angle);
     int n = snprintf(cmd,sizeof(cmd),"{\"v\":1,\"id\":1,\"cmd\":\"subscribe_turn\","
-        "\"args\":{\"capture_id\":%lld,\"first\":%lld,%s}}\n",capture,first,target);
+        "\"args\":{\"capture_id\":%lld,\"first\":%lld,%s%s}}\n",capture,first,target,
+        call_ring ? ",\"call\":true" : "");
     if (n<=0 || (size_t)n>=sizeof(cmd)) return -1;
     fd = request(tracking,cmd);
     if (fd<0) return -1;
@@ -153,7 +157,7 @@ int Session::audio()
     if (!active) {
         active = true;
         le_voice_session_audio(pipeline,1);
-        feedback(led,1);
+        if (!call_ring) feedback(led,1);
         printf("active first=%lld\n",first);
     }
     return 0;

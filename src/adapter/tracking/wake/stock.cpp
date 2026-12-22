@@ -18,7 +18,7 @@ static void drop(int &fd)
     fd = -1;
 }
 
-std::unique_ptr<Stock> Stock::open(const char *path, const char *tracking)
+std::unique_ptr<Stock> Stock::open(const char *path, const char *tracking, bool call_ring)
 {
     sockaddr_un a = {};
     a.sun_family = AF_UNIX;
@@ -28,7 +28,7 @@ std::unique_ptr<Stock> Stock::open(const char *path, const char *tracking)
     for (const char *p = tracking; *p; ++p)
         if ((unsigned char)*p < 32 || *p == '"' || *p == '\\') { errno=EINVAL; return nullptr; }
     strcpy(a.sun_path,path);
-    std::unique_ptr<Stock> s(new Stock(path,tracking));
+    std::unique_ptr<Stock> s(new Stock(path,tracking,call_ring));
     s->fd = socket(AF_UNIX,SOCK_STREAM,0);
     if (s->fd<0 || fcntl(s->fd,F_SETFL,O_NONBLOCK) ||
         bind(s->fd,(sockaddr *)&a,sizeof(a))) {
@@ -70,8 +70,9 @@ void Stock::notify(const Detection &hit, const char *model)
     int n = snprintf(line,sizeof(line),
         "{\"v\":1,\"event\":\"wake_detected\",\"data\":{\"detection_sample\":%" PRIu64
         ",\"score\":%.6f,\"model\":\"%s\",\"source_id\":%d,\"azimuth_deg\":%d,"
-        "\"capture_id\":%" PRIu64 ",\"emitted_sample\":%" PRIu64 "}}\n",
-        hit.sample,hit.confidence,model,hit.source_id,hit.angle,capture_id,next);
+        "\"capture_id\":%" PRIu64 ",\"emitted_sample\":%" PRIu64 ",\"call_ring\":%s}}\n",
+        hit.sample,hit.confidence,model,hit.source_id,hit.angle,capture_id,next,
+        call_ring ? "true" : "false");
     if (n<=0 || (size_t)n>=sizeof(line)) return;
     detections++;
     focus = wake_focus(hit.source_id, next);

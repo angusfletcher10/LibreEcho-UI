@@ -74,6 +74,7 @@ struct Peer {
     std::vector<uint8_t> data; /* one reply, or a queue of QUEUE_HOPS packets */
     size_t sent = 0, used = 0;
     std::unique_ptr<Spatial> focus;
+    uint8_t call = CALL_IDLE;
     int source = 0;
     /* Legacy clients have connection-relative clocks and lifecycle events. */
     uint64_t sample = 0;
@@ -172,17 +173,21 @@ static int turn(Peer *p, const Ears &ears, const char *args)
     bool button = take(&args,",\"button\":true");
     if (!button && (!take(&args,",\"azimuth\":") || !number(&args,&angle) || angle>=360))
         return -1;
+    /* A history inspection or monitor subscription must not light the ring. */
+    bool call = take(&args,",\"call\":true");
     if (strcmp(args,"}}\n")) return -1;
     int count = (int)(end-first);
     p->used = count*sizeof(int16_t);
     p->data.resize(p->used + QUEUE_HOPS*HOP*sizeof(int16_t));
     if (button) {
         p->mode = BUTTON;
+        if (call) p->call = CALL_CENTER;
         return ears.center_history(first,p->data.data());
     }
     if (count && ears.history(end,count,(int)angle,p->data.data()) != count) return -1;
     p->focus = ears.focus((int)angle,true);
     if (!p->focus) return -1;
+    if (call) p->call = 1 + ((angle+5)/10)%36;
     p->mode = TURN;
     return 0;
 }
@@ -377,7 +382,8 @@ static int publish(Peer *p, const uint8_t *raw, const Frame *frame, const Audio 
     case TURN:
     case DIRECTION: {
         int16_t mono[HOP];
-        p->focus->process(raw,mono);
+        int bearing = p->focus->process(raw,mono);
+        if (p->call) p->call = 1 + bearing/10;
         /* Spatial output lags input by one hop. The first output is
          * already in history, and still contains discovery overlap. */
         if (p->mode == TURN) { p->mode = DIRECTION; return 0; }
@@ -488,6 +494,10 @@ int stream_one(int listener, const Mic *mics, int count, const char *binary,
             mic_tracking_samples(previous,HOP,calibrated);
 #endif
             ears->push(previous,&frame,&audio,&latest);
+            /* Snapshot the last rendered beam before publishing to any peer.
+             * Closing the agent stream clears the indication on the next hop. */
+            for (const Peer &p : peers)
+                if (p.call) { latest.call = p.call; break; }
             for (int i = 0; i < PEERS; i++) {
                 Peer *p = &peers[i];
                 if (p->mode == REQUEST || p->mode == HISTORY) continue;

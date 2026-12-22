@@ -186,16 +186,21 @@ While the microphone is live, each of the Dot’s 12 LEDs shows a direction.
 Empty directions are pale blue (#99D9FF at 70%). Tracked sources are red at
 100%. Each source lights the nearest LED, or both LEDs at an exact boundary.
 
-Every Alexa detection flashes the whole ring green at 100% for 200 ms.
-After the flash, a mapped source stays green at 100% while selected for
-command audio, for up to five seconds. Green wins if sources share an LED.
-A wake can have a bearing but no unique track ID. In that case, or if the
-ID disappears, only the normal blue and red display remains after the flash.
+An Alexa detection flashes the ring green for up to 200 ms. The legacy
+audio stream highlights a selected source in green for up to five seconds.
+
+An open `agentd` call takes precedence over both effects. The background
+turns yellow, the live beam direction turns green and other sources stay
+red. Green wins if directions share an LED. The beam can move and stays
+visible even without a track ID. Action starts use the centre microphone,
+so there is no green direction. Closing the call returns the ring to blue.
 
 This requires a LibreEcho-UI LED daemon with the local `visualizer` action
 `rgb` and `visualizer_rgb_supported` in its status. Stock 0.14.7 only accepts
-music levels. On an older daemon this display stays inactive. Build `waked`
-and `ringd` together because they share the private v2 ring protocol.
+music levels. On an older daemon this display stays inactive. Build `micd`,
+`waked`, `agentd` and `ringd` together for the call display. The private v3
+ring snapshot carries the call direction. `ringd` also accepts v2 snapshots
+from older listeners.
 
 Build with `make all waked` using the [local ONNX assets](eval/ALEXA.md).
 Run alongside [the private audio server](#serve-live-audio-without-recording)

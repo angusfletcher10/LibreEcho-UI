@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 from test_mic_tracking import audio_status, call, request, wait_for
 
@@ -76,10 +77,36 @@ std::unique_ptr<Model> model_open(const char *, const char *) {
                    check=True, timeout=45)
 
 
-def exercise(root):
-    latch = root/'sys/devices/platform/amz_privacy/privacy_state'
-    latch.parent.mkdir(parents=True)
-    latch.write_text('0\n')
+def check_call_display(agent, wake, led, display, muted):
+    # Observe the real micd -> waked -> ringd datagrams. Keep the LED
+    # fallback socket open to catch patterns that would hide the call.
+    def snapshot(predicate):
+        deadline = time.monotonic()+3
+        while time.monotonic() < deadline:
+            _, version, count, *fields = struct.unpack('<q10i', display.recv(64))
+            assert version == 0x52494e03
+            if predicate(count, fields[-2]):
+                return
+        raise AssertionError('missing ring update')
+
+    snapshot(lambda count, call: 1 <= call <= 36)
+    assert not select.select([led], [], [], 0)[0], 'cyan pattern obscures the call'
+    assert call(wake, 'listen')['listening']
+    expect(agent, 'idle reason=button')
+    snapshot(lambda count, call: count >= 0 and call == 0)
+    assert call(wake, 'listen')['listening']
+    expect(agent, 'connecting')
+    expect(agent, 'active')
+    snapshot(lambda count, call: call == 37)
+    muted.set()
+    expect(agent, 'idle reason=capture-ended')
+    snapshot(lambda count, call: count == -1 and call == 0)
+    assert not select.select([led], [], [], 0)[0]
+
+
+def exercise(binaries, muted, directional=False):
+    root = binaries/('ring' if directional else 'fallback')
+    root.mkdir(mode=0o700)
     fake = root/'tinycap'
     fake.write_text("""#!/usr/bin/env python3
 import math, os, struct, time
@@ -99,23 +126,27 @@ for hop in range(2400):
 """)
     fake.chmod(0o700)
     mic, tracking, wake, led = (root/name for name in ('mic', 'tracking.sock', 'wake', 'led'))
-    muted = threading.Event()
     with ExitStack() as stack:
-        stack.enter_context(audio_status(root, muted))
+        options = []
+        if directional:
+            display = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+            display.bind(str(root/'ring'))
+            display.settimeout(3)
+            options = ['--ring', root/'ring', '--priority']
         ring = stack.enter_context(socket.socket(socket.AF_UNIX))
         ring.bind(str(led))
         ring.settimeout(3)
         ring.listen()
-        stack.enter_context(child([root/'tracking/libreecho-micd', '--socket', mic,
+        stack.enter_context(child([binaries/'tracking/libreecho-micd', '--socket', mic,
             '--tracking-socket', tracking, '--idme-dir', root, '--dt-idme-dir', root,
             '--pcm-path', '/dev/null', '--capture-bin', fake, '--mixer-bin', '/usr/bin/true']))
         wait_for(tracking.is_socket)
-        agent = stack.enter_context(child([root/'libreecho-agentd', '--wake-socket', wake,
+        agent = stack.enter_context(child([binaries/'libreecho-agentd', '--wake-socket', wake,
             '--socket', root/'agent', '--config', root/'cfg', '--credentials', root/'creds',
             '--web-config', root/'web', '--timer-socket', root/'timer', '--led-socket', led]))
-        detector = stack.enter_context(child([root/'waked', '--socket', tracking,
+        detector = stack.enter_context(child([binaries/'waked', '--socket', tracking,
             '--runtime', 'mock', '--models', 'mock',
-            '--libreecho', wake]))
+            '--libreecho', wake, *options]))
         expect(agent, 'idle')
         events = stack.enter_context(request(wake, 'subscribe'))
         subscription = json.loads(events.readline())
@@ -126,6 +157,9 @@ for hop in range(2400):
         start = expect(agent, 'connecting')
         assert int(start['first']) == first and int(start['angle']) == data['azimuth_deg']
         expect(agent, 'active')
+        if directional:
+            check_call_display(agent, wake, ring, display, muted)
+            return
         feedback(ring, 'flash')
         status = call(root/'agent', 'status')
         assert status['wake_connected'] and status['audio_connected']
@@ -185,5 +219,12 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
         root = Path(tmp)
         build(root)
-        exercise(root)
+        latch = root/'sys/devices/platform/amz_privacy/privacy_state'
+        latch.parent.mkdir(parents=True)
+        latch.write_text('0\n')
+        muted = threading.Event()
+        with audio_status(root, muted):
+            exercise(root, muted, directional=True)
+            muted.clear()
+            exercise(root, muted)
     print('tracking agent wake, pre-roll, live PCM, mute, stale capture, button, silence and LEDs: ok')
