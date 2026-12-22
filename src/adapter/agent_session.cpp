@@ -19,7 +19,7 @@ extern "C" {
 
 namespace {
 constexpr int PREROLL = 10*LISTENER_HOP;
-constexpr int GAP_MS = 1200, IDLE_MS = 20000, LIMIT_MS = 120000;
+constexpr int GAP_MS = 1200, LIMIT_MS = 120000;
 
 class Session {
 public:
@@ -40,7 +40,7 @@ private:
     le_voice_pipeline *pipeline;
     int fd = -1;
     bool active = false;
-    int64_t started = 0, last_audio = 0, activity = 0;
+    int64_t started = 0, last_frame = 0;
     long long first = 0;
     uint64_t samples = 0;
     size_t used = 0;
@@ -133,13 +133,12 @@ int Session::wake(const char *line)
     if (n<=0 || (size_t)n>=sizeof(cmd)) return -1;
     fd = request(tracking,cmd);
     if (fd<0) return -1;
-    started = last_audio = activity = ring_now();
+    started = last_frame = ring_now();
     printf("connecting first=%lld trigger=%lld source=%lld angle=%lld\n",first,sample,source,angle);
     return 0;
 }
 
-/* Phase 1 sink. Consume whole 16 ms mono frames only. Energy is a local
- * inactivity heuristic, not voice identification or turn detection. */
+/* Every complete 16 ms mono frame, including silence, proves capture is live. */
 int Session::audio()
 {
     ssize_t n = recv(fd,reinterpret_cast<char *>(pcm)+used,sizeof(pcm)-used,0);
@@ -147,10 +146,7 @@ int Session::audio()
     if (n<=0) return -1;
     used += (size_t)n;
     if (used < sizeof(pcm)) return 0;
-    last_audio = ring_now();
-    uint64_t power = 0;
-    for (int i=0; i<LISTENER_HOP; i++) power += pcm[i]*pcm[i];
-    if (power > 128*128*LISTENER_HOP) activity = last_audio;
+    last_frame = ring_now();
     samples += LISTENER_HOP;
     memset(pcm,0,sizeof(pcm));
     used = 0;
@@ -169,8 +165,8 @@ void Session::poll_audio(short events)
     int64_t now = ring_now();
     // Mute closes the turn. Discard even readable bytes on hangup.
     if (events & (POLLHUP|POLLERR|POLLNVAL)) finish("capture-ended");
-    else if (now-last_audio>=GAP_MS) finish("gap");
-    else if (now-activity>=IDLE_MS || now-started>=LIMIT_MS) finish("timeout");
+    else if (now-last_frame>=GAP_MS) finish("gap");
+    else if (now-started>=LIMIT_MS) finish("timeout");
     else if ((events&POLLIN) && audio()) finish("capture-ended");
 }
 } // namespace

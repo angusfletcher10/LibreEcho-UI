@@ -83,8 +83,14 @@ def exercise(root):
     fake = root/'tinycap'
     fake.write_text("""#!/usr/bin/env python3
 import math, os, struct, time
+from pathlib import Path
+quiet = Path(__file__).with_name('quiet')
 # A single broadside tone on all lanes, with a different level each hop.
-for hop in range(800):
+for hop in range(2400):
+    if quiet.exists():
+        os.write(1, bytes(256*9*3))
+        time.sleep(.016)
+        continue
     level = 2000 + (hop % 70)*120
     block = b''.join((b'\\0'+struct.pack('<h', round(level*math.sin(i*math.pi/8))))*9
                      for i in range(256))
@@ -163,8 +169,13 @@ for hop in range(800):
         assert manual['first'] == manual['trigger'] and manual['angle'] == '-1'
         expect(agent, 'active')
         feedback(ring, 'flash')
+        # Keep capture running past the former 20-second energy timeout.
+        (root/'quiet').touch()
+        assert not select.select([agent.stdout], [], [], 21)[0], 'silent session ended early'
+        assert call(root/'agent', 'status')['audio_connected']
         detector.terminate()
-        expect(agent, 'idle reason=wake-disconnected')
+        result = expect(agent, 'idle reason=wake-disconnected')
+        assert int(result['samples']) >= 16_000 * 10
         feedback(ring, 'stop')
         agent.terminate()
         assert agent.wait(timeout=3) == 0
@@ -175,4 +186,4 @@ if __name__ == '__main__':
         root = Path(tmp)
         build(root)
         exercise(root)
-    print('tracking agent wake, pre-roll, live PCM, mute, stale capture, button and LEDs: ok')
+    print('tracking agent wake, pre-roll, live PCM, mute, stale capture, button, silence and LEDs: ok')

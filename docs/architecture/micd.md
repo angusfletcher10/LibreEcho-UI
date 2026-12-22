@@ -341,7 +341,8 @@ no second agent process or feature switch.
 4. The first complete frame triggers two short cyan flashes through
    `ledd`. The agent consumes PCM locally and reports sample counts.
    This stage does not record, send audio to a provider, run voice tools
-   or speak. Idle energy for 20 seconds, a 120-second cap, 1.2 seconds
+   or speak. Silent frames count as live capture. The session loop does
+   no local voice activity detection. A 120-second cap, 1.2 seconds
    without a complete frame, mute or socket loss ends the turn. A new
    capture rejects outstanding requests from the old sample clock.
 
