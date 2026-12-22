@@ -153,7 +153,7 @@ $(BUILD)/libreecho-audiod: $(AUDIOD_OBJECTS)
 
 # Optional Dot profile. Keep each binary separate from the stock build so
 # switching profiles never reuses an incompatible target or installs by default.
-# micd.c, ledd and ringd stay C99. The rest of tracking/ is C++20 and meets
+# micd.c and ledd stay C99. Everything under tracking/ is C++20 and meets
 # micd.c only through tracking/tracking.h.
 TRACK_DIR = $(BUILD)/tracking
 TRACK_SRC = src/adapter/tracking
@@ -186,9 +186,9 @@ $(TRACK_DIR)/libreecho-waked: $(TRACK_WAKE) $(TRACK_HEADERS) \
 	mkdir -p $(@D)
 	$(TRACK_CXX) -I$(ORT_INCLUDE) $(TRACK_WAKE) $(LDFLAGS) -pthread -ldl -lm -o $@
 
-$(TRACK_DIR)/libreecho-ringd: $(TRACK_SRC)/ring/main.c $(TRACK_SRC)/ring.h $(TRACK_SRC)/listener.h
+$(TRACK_DIR)/libreecho-ringd: $(TRACK_SRC)/ring/main.cpp $(TRACK_SRC)/ring.h $(TRACK_SRC)/listener.h
 	mkdir -p $(@D)
-	$(TRACK_CC) $< $(LDFLAGS) -o $@
+	$(TRACK_CXX) $< $(LDFLAGS) -o $@
 
 $(TRACK_DIR)/libreecho-ledd: $(LEDD_SOURCES) $(wildcard src/adapter/led*.h) src/adapter/adapter.h
 	mkdir -p $(@D)

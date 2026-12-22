@@ -46,7 +46,7 @@ are relative to [src/adapter/tracking](../../src/adapter/tracking/).
 |---|---|---|
 | `micd` | `tracking.cpp`, `array.cpp`, `capture.cpp`, `stream.cpp`, `beam.cpp`, `spatial.cpp`, `ears.cpp` | tinycap, direction finding, source IDs, every beam, the raw history |
 | `waked` | `wake/main.cpp`, `wake/detect.cpp`, `wake/hybrid.cpp`, `wake/model.cpp`, `wake/stock.cpp` | the Alexa model, the wake decision, the socket the agent connects to |
-| `ringd` | `ring/main.c` | the LED display of directions and the wake |
+| `ringd` | `ring/main.cpp` | the LED display of directions and the wake |
 
 ## Capture and mute
 
