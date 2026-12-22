@@ -342,15 +342,77 @@ no second agent process or feature switch.
    `ledd` when no directional ring is configured. With `--ring`, the
    listener sets `call_ring` on the wake event. The agent marks its
    `subscribe_turn` request with `"call":true` and leaves feedback to
-   `ringd`. The agent consumes PCM locally and reports sample counts.
-   This stage does not record, send audio to a provider, run voice tools
-   or speak. Silent frames count as live capture. The session loop does
+   `ringd`. Without a device key the agent consumes PCM locally and
+   reports sample counts. Silent frames count as live capture. The session loop does
    no local voice activity detection. A 120-second cap, 1.2 seconds
    without a complete frame, mute or socket loss ends the turn. A new
    capture rejects outstanding requests from the old sample clock.
 
 Run `python3 -B tests/test_tracking_agent.py` from the repository root
 for a paced three-daemon test with simulated hardware and classifier.
+
+### GPT-Live WebRTC
+
+The first complete frame starts a single-use C++ media worker when a device
+key is present. The listener must advertise `call_ring`. This checks the
+configuration only. It cannot confirm that the physical LEDs are lit.
+The worker has no microphone device access through the agent protocol.
+It receives only the selected PCM stream over a private socket. Mute,
+Action, lost capture and shutdown terminate the worker even during DNS,
+HTTPS or playback. The agent clears its queue before returning to idle.
+Samples already handed to the system playback FIFO may still drain.
+
+The worker exchanges an Opus send/receive offer via
+[GPT-Live WebRTC](https://developers.openai.com/api/docs/guides/voice-webrtc)
+using `POST /v1/live/sessions`, model `gpt-live-1.2` and `store: false`.
+The capture queue holds at most six seconds including history. If setup
+exceeds this limit the agent discards the call. After setup it sends
+20 ms Opus frames, including silence, with 960 RTP ticks per packet.
+Returned Opus is decoded to 24 kHz mono and resampled onto the existing
+48 kHz stereo `audiod` system bus.
+
+The `oai-events` channel receives lifecycle events only. GPT-Live's
+[speech standby](https://developers.openai.com/api/docs/guides/live-conversations#managing-idle-sessions)
+handles turn-taking. Allow 20 seconds for the first `session.resumed`.
+After a 20-second server idle timeout, `session.paused` starts a drain
+window. A resume cancels the pending close. Drain uses received audio
+duration and a short allowance for late packets. There is no per-turn
+commit, local speech gate, tool dispatch or WebSocket fallback.
+
+Keep a single raw device key in `/data/libreecho/agentd/openai.key`
+under a service-private directory. The file must be owned by the service
+user, mode 0600, with one link. Replace it atomically to rotate it or
+remove it to disable future connections. End any current call first.
+The key is read afresh by each worker. Never package it or pass it on
+the command line. The existing `LE_AGENT_CA_BUNDLE` selects CA trust.
+
+#### Build and verify
+
+Use CMake, OpenSSL, Opus and libcurl development files for the build
+target. Stage libdatachannel with media enabled. For a native Linux build
+with Opus and curl in the system paths, run the following from the UI root.
+
+```sh
+prefix="$PWD/build/rtc/install"
+git clone --branch v0.24.0 --depth 1 --recurse-submodules --shallow-submodules \
+    https://github.com/paullouisageneau/libdatachannel.git build/rtc/libdatachannel
+test "$(git -C build/rtc/libdatachannel rev-parse HEAD)" = 8c31097ea78f051e857d0aa1b2f6efb26cd12b7e || exit 1
+cmake -S build/rtc/libdatachannel -B build/rtc/obj -DNO_WEBSOCKET=ON \
+    -DNO_EXAMPLES=ON -DNO_TESTS=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$prefix"
+cmake --build build/rtc/obj --target install -j4
+export AGENT_RTC_CPPFLAGS="-I$prefix/include"
+export LDFLAGS="-L$prefix/lib -Wl,-rpath,$prefix/lib"
+make agent-webrtc test-agent-webrtc
+sh tests/test_agent_live.sh
+```
+
+The loopback test replaces HTTPS with a local peer and uses synthetic
+audio. No test needs an API key. For a target build, use ARM libraries,
+set `AGENT_RTC_LIBS` for the target linker and omit the host rpath.
+`make install-agent-webrtc DESTDIR=...` stages both binaries inside
+the assistant payload. Include their runtime libraries separately.
+Hardware acceptance still needs an authenticated call, follow-on speech
+without another wake, LED verification, idle close and physical mute.
 
 ## Compatibility with the stock listener
 

@@ -52,6 +52,7 @@ def feedback(server, name):
 def build(root):
     flags = ['CFLAGS=-O2 -D_DARWIN_C_SOURCE -Dst_mtim=st_mtimespec'] if sys.platform == 'darwin' else []
     subprocess.run(['make', '-j4', f'BUILD={root}', f'TRACKING_CPPFLAGS=-DPATH_ROOT=\\"{root}\\"',
+                    f'CXXFLAGS=-DLE_AGENT_KEY=\\"{root}/key\\" -DLE_AGENT_RTC=\\"{root}/rtc\\"',
                     *flags, 'tracking-micd', f'{root}/libreecho-agentd'], check=True, timeout=90)
     # Replace only the ONNX classifier. Real detector still requires sustained
     # audio, multiple supporting scores and the normal arbitration interval.
@@ -78,6 +79,22 @@ std::unique_ptr<Model> model_open(const char *, const char *) {
 
 
 def check_call_display(agent, wake, led, display, muted):
+    root = wake.parent.parent
+
+    def worker():
+        marker = root/'streaming'
+        wait_for(marker.exists)
+        pid = int(marker.read_text())
+        marker.unlink()
+        return pid
+
+    def stopped(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        raise AssertionError('WebRTC worker survived capture shutdown')
+
     # Observe the real micd -> waked -> ringd datagrams. Keep the LED
     # fallback socket open to catch patterns that would hide the call.
     def snapshot(predicate):
@@ -90,16 +107,20 @@ def check_call_display(agent, wake, led, display, muted):
         raise AssertionError('missing ring update')
 
     snapshot(lambda count, call: 1 <= call <= 36)
+    first = worker()
     assert not select.select([led], [], [], 0)[0], 'cyan pattern obscures the call'
     assert call(wake, 'listen')['listening']
     expect(agent, 'idle reason=button')
+    stopped(first)
     snapshot(lambda count, call: count >= 0 and call == 0)
     assert call(wake, 'listen')['listening']
     expect(agent, 'connecting')
     expect(agent, 'active')
     snapshot(lambda count, call: call == 37)
+    second = worker()
     muted.set()
     expect(agent, 'idle reason=capture-ended')
+    stopped(second)
     snapshot(lambda count, call: count == -1 and call == 0)
     assert not select.select([led], [], [], 0)[0]
 
@@ -224,7 +245,28 @@ if __name__ == '__main__':
         latch.write_text('0\n')
         muted = threading.Event()
         with audio_status(root, muted):
+            # Exercise the real bounded agentd -> worker socket. A delayed
+            # handshake forces capture to queue the directional pre-roll.
+            (root/'key').touch(mode=0o600)
+            transport = root/'rtc'
+            transport.write_text(f"""#!{sys.executable}
+import os, socket, time
+from pathlib import Path
+root = Path(__file__).parent
+sock = socket.socket(fileno=0)
+sock.settimeout(2)
+time.sleep(.12)
+sock.sendall(b'R')
+audio = sock.recv(640, socket.MSG_WAITALL)
+assert len(audio)==640 and any(audio)
+(root/'started').write_text(str(os.getpid()))
+(root/'started').rename(root/'streaming')
+while sock.recv(640):
+    pass
+""")
+            transport.chmod(0o700)
             exercise(root, muted, directional=True)
+            (root/'key').unlink()
             muted.clear()
             exercise(root, muted)
     print('tracking agent wake, pre-roll, live PCM, mute, stale capture, button, silence and LEDs: ok')

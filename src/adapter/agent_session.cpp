@@ -1,7 +1,7 @@
-/* Phase 1 conversation loop. Local PCM terminates here until the
- * conversation transport exists. No playback, recording or tools. */
+/* Tracking capture stays responsive even when WebRTC setup or playback stalls. */
 #define _POSIX_C_SOURCE 200809L
 #include "agent_session.h"
+#include "agent_live.h"
 #include "tracking/ring.h"
 extern "C" {
 #include "voice_pipeline.h"
@@ -11,15 +11,116 @@ extern "C" {
 #include <fcntl.h>
 #include <inttypes.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 namespace {
 constexpr int PREROLL = 10*LISTENER_HOP;
 constexpr int GAP_MS = 1200, LIMIT_MS = 120000;
+
+/* One disposable transport per wake. Only the parent touches the capture
+ * and wake sockets. Keep the beginning intact through signalling, then
+ * send paced 20 ms frames, catching up gradually rather than bursting. */
+class Uplink {
+    static constexpr size_t CAP = live::START_MS*16;
+    int16_t *queue = nullptr;
+    size_t head = 0, count = 0;
+    int fd = -1;
+    pid_t pid = -1;
+    int64_t next = 0;
+public:
+    bool start(bool indicator)
+    {
+        struct stat st{};
+        if (lstat(LE_AGENT_KEY,&st)) return errno==ENOENT;
+        if (!indicator || !S_ISREG(st.st_mode)) return false;
+        int pair[2];
+        if (socketpair(AF_UNIX,SOCK_STREAM,0,pair)) return false;
+        fd = pair[0];
+        queue = static_cast<int16_t *>(calloc(CAP,sizeof(int16_t)));
+        long limit = sysconf(_SC_OPEN_MAX);
+        char ca[1024]{};
+        const char *bundle = getenv("LE_AGENT_CA_BUNDLE");
+        if (bundle && snprintf(ca,sizeof(ca),"LE_AGENT_CA_BUNDLE=%s",bundle)>=(int)sizeof(ca)) {
+            close(pair[1]);
+            return false;
+        }
+        if (queue && limit>0 && !fcntl(fd,F_SETFL,O_NONBLOCK)) {
+            pid = fork();
+            if (!pid) {
+                if (dup2(pair[1],STDIN_FILENO)<0) _exit(126);
+                for (long i=3;i<limit;++i) close((int)i);
+                char app[] = LE_AGENT_RTC;
+                char *argv[] = {app,nullptr};
+                char *env[] = {bundle ? ca : nullptr,nullptr};
+                execve(app,argv,env);
+                _exit(127);
+            }
+        }
+        close(pair[1]);
+        return pid>0;
+    }
+
+    void stop()
+    {
+        if (pid>0) {
+            kill(pid,SIGKILL);
+            while (waitpid(pid,nullptr,0)<0 && errno==EINTR) {}
+        }
+        if (fd>=0) close(fd);
+        if (queue) {
+            volatile int16_t *wipe = queue;
+            for (size_t i=0;i<CAP;++i) wipe[i] = 0;
+            free(queue);
+        }
+        *this = Uplink{};
+    }
+
+    bool push(const int16_t *pcm)
+    {
+        if (!queue) return true;
+        if (CAP-count<LISTENER_HOP) return false;
+        for (int i=0;i<LISTENER_HOP;++i) queue[(head+count++)%CAP] = pcm[i];
+        return true;
+    }
+
+    const char *tick(int64_t now, int64_t started)
+    {
+        if (fd<0) return nullptr;
+        char status;
+        ssize_t n = recv(fd,&status,1,0);
+        if (n==0 || (n<0 && errno!=EINTR && errno!=EAGAIN && errno!=EWOULDBLOCK))
+            return "transport-ended";
+        if (n==1) {
+            if (status=='I') return "standby";
+            if (status!='R' || next) return "transport-error";
+            next = now;
+        }
+        if (!next) return now-started>=live::START_MS ? "connect-timeout" : nullptr;
+        if (now>=next && count>=live::FRAME) {
+            constexpr size_t bytes = live::FRAME*sizeof(int16_t);
+            static_assert(CAP%live::FRAME==0);
+            if (send(fd,queue+head,bytes,0)!=(ssize_t)bytes) return "transport-stalled";
+            memset(queue+head,0,bytes);
+            head = (head+live::FRAME)%CAP;
+            count -= live::FRAME;
+            next = now+15;
+        }
+        return nullptr;
+    }
+    int timeout() const {
+        if (!next || count<live::FRAME) return 100;
+        int64_t delay = next-ring_now();
+        return delay>0 ? (int)delay : 0;
+    }
+};
 
 class Session {
 public:
@@ -30,11 +131,13 @@ public:
     Session &operator=(const Session &) = delete;
 
     int stream() const { return fd; }
+    int timeout() const { return uplink.timeout(); }
     int wake(const char *line);
     void poll_audio(short events);
     void finish(const char *reason);
 
 private:
+    Uplink uplink;
     const char *tracking;
     const char *led;
     le_voice_pipeline *pipeline;
@@ -84,6 +187,7 @@ static void feedback(const char *path, int active)
 void Session::finish(const char *reason)
 {
     if (fd<0) return;
+    uplink.stop();
     close(fd);
     fd = -1;
     memset(pcm,0,sizeof(pcm));
@@ -152,14 +256,19 @@ int Session::audio()
     if (used < sizeof(pcm)) return 0;
     last_frame = ring_now();
     samples += LISTENER_HOP;
-    memset(pcm,0,sizeof(pcm));
-    used = 0;
     if (!active) {
         active = true;
         le_voice_session_audio(pipeline,1);
         if (!call_ring) feedback(led,1);
         printf("active first=%lld\n",first);
+        if (!uplink.start(call_ring)) {
+            finish("transport-unavailable");
+            return 0;
+        }
     }
+    if (!uplink.push(pcm)) finish("startup-overflow");
+    memset(pcm,0,sizeof(pcm));
+    used = 0;
     return 0;
 }
 
@@ -172,6 +281,9 @@ void Session::poll_audio(short events)
     else if (now-last_frame>=GAP_MS) finish("gap");
     else if (now-started>=LIMIT_MS) finish("timeout");
     else if ((events&POLLIN) && audio()) finish("capture-ended");
+    if (fd>=0) {
+        if (auto reason = uplink.tick(now,started)) finish(reason);
+    }
 }
 } // namespace
 
@@ -185,7 +297,7 @@ void le_agent_session(int events, const char *tracking, const char *led,
     puts("idle");
     while (le_voice_session_running(pipeline)) {
         pollfd fds[] = {{events,POLLIN,0},{session.stream(),POLLIN,0}};
-        int rc = poll(fds,2,100);
+        int rc = poll(fds,2,session.timeout());
         if (rc<0 && errno==EINTR) continue;
         if (rc<0 || (fds[0].revents & (POLLHUP|POLLERR|POLLNVAL))) return;
         session.poll_audio(fds[1].revents);

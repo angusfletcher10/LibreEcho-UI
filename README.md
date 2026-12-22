@@ -28,8 +28,9 @@ The host tests require Python 3 with NumPy and Node.js.
 
 The standard `libreecho-agentd` build includes the
 [C++17 conversation loop](docs/architecture/micd.md#agentd-conversation-audio).
-With the tracking listener it consumes directional audio locally. Spoken
-replies, cloud sessions and tool calls are outside Phase 1. Test it with
+With the tracking listener it consumes directional audio locally until a
+device key is provisioned. The [Phase 2 WebRTC build](docs/architecture/micd.md#gpt-live-webrtc)
+adds GPT-Live conversations through the shared audio bus. Test capture with
 `python3 -B tests/test_tracking_agent.py`. The test supplies its own audio,
 wake scores and private sockets. No API key or device is required.
 
