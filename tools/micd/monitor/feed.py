@@ -107,6 +107,7 @@ class Align:
     """Join peers on the capture clock. Never substitute a different speaker."""
 
     def __init__(self):
+        self.traces = deque(maxlen=32)
         self.listeners = deque()
         self.raw = deque(maxlen=16)
         self.agent = {}
@@ -117,6 +118,11 @@ class Align:
     def accept(self, name, buf):
         if name == 'raw':
             self.raw.extend(raw_blocks(buf))
+        elif name == 'trace':
+            while b'\n' in buf:
+                line, _, rest = buf.partition(b'\n')
+                buf[:] = rest
+                self.traces.append(json.loads(line))
         elif name == 'wake':
             while b'\n' in buf:
                 line, _, rest = buf.partition(b'\n')
@@ -124,8 +130,12 @@ class Align:
                 message = json.loads(line)
                 if message.get('event') == 'wake_detected':
                     data = message['data']
-                    self.wakes.append([int(data['detection_sample']), int(data['source_id']),
-                                       int(data['azimuth_deg']), data['model'] == 'button'])
+                    wake = [int(data['detection_sample']), int(data['source_id']),
+                            int(data['azimuth_deg']), data['model'] == 'button']
+                    score = data.get('score')
+                    if not wake[3] and isinstance(score, (float, int)) and 0 <= score <= 1:
+                        wake.append(score)
+                    self.wakes.append(wake)
         elif name == 'agent':
             while len(buf) >= AGENT:
                 magic, version, _, start, count = struct.unpack_from('<IHHQI', buf)
@@ -137,7 +147,8 @@ class Align:
                     self.agent.pop(next(iter(self.agent)))
         else:
             while len(buf) >= LISTENER:
-                frame = unpack_listener(bytes(buf[:LISTENER]))
+                block = bytes(buf[:LISTENER])
+                frame = unpack_listener(block)
                 if self.last is not None and frame[0] != self.last + HOP:
                     raise ValueError('Capture interrupted')
                 self.last = frame[0]
@@ -154,6 +165,10 @@ class Align:
             channels = [pcm[0], following[1], *pcm[2:]]
             meta = dict(sample=sample, sources=sources, bearing=angle, wakes=self.wakes)
             self.wakes = []
+            # Inference can finish after its audio has been sent. The browser
+            # places each row by its own sample index, never by USB arrival.
+            if self.traces:
+                meta['traces'] = [self.traces.popleft() for _ in range(min(8, len(self.traces)))]
             if sample in self.agent:
                 channels.append(self.agent.pop(sample))
                 meta['agent'] = True
@@ -181,8 +196,10 @@ class Align:
 def live(cancelled):
     path = device_path()
     with ExitStack() as stack:
+        sync = Align()
         sockets = {}
         for key, target, cmd in [('wake', WAKE, 'subscribe'), ('agent', WAKE, 'stream_audio'),
+                                 ('trace', WAKE, 'subscribe_trace'),
                                  ('raw', path, 'stream_sources'), ('ears', path, 'subscribe_listener')]:
             try:
                 sockets[open_stream(stack, target, cmd)] = key
@@ -190,8 +207,7 @@ def live(cancelled):
                 if key == 'ears':
                     raise
         buffers = {key: bytearray() for key in sockets.values()}
-        awaiting_ack = {'agent', 'wake'}
-        sync = Align()
+        awaiting_ack = {'agent', 'wake', 'trace'}
         deadline = time.monotonic()+2
         while not cancelled():
             ready, _, _ = select.select(list(sockets), [], [], .2)
@@ -211,6 +227,10 @@ def live(cancelled):
                         continue
                     line, _, rest = buf.partition(b'\n')
                     if not json.loads(line).get('ok'):
+                        if key == 'trace':  # Older listeners have no score feed.
+                            del sockets[sock]
+                            sock.close()
+                            continue
                         raise ValueError('Subscription rejected')
                     awaiting_ack.remove(key)
                     buf[:] = rest

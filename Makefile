@@ -164,7 +164,7 @@ TRACK_CXX = $(CROSS_COMPILE)$(CXX) $(CPPFLAGS) $(TRACKING_CPPFLAGS) $(TRACK_CXXF
     -std=c++20 -Wall -Wextra -Werror -Isrc
 TRACK_MIC = $(addprefix $(TRACK_SRC)/,tracking.cpp array.cpp beam.cpp ears.cpp spatial.cpp capture.cpp stream.cpp)
 TRACK_MIC_OBJECTS = $(patsubst %.c,$(TRACK_DIR)/micd/%.o,$(notdir $(MICD_SOURCES)))
-TRACK_WAKE = $(addprefix $(TRACK_SRC)/,wake/main.cpp wake/model.cpp wake/detect.cpp wake/hybrid.cpp wake/stock.cpp capture.cpp)
+TRACK_WAKE = $(addprefix $(TRACK_SRC)/,wake/main.cpp wake/model.cpp wake/detect.cpp wake/hybrid.cpp wake/priority.cpp wake/stock.cpp capture.cpp)
 TRACK_HEADERS = $(wildcard $(TRACK_SRC)/*.h)
 ORT_INCLUDE ?= tools/micd/build/ort/include
 .PHONY: tracking tracking-micd tracking-waked tracking-ringd

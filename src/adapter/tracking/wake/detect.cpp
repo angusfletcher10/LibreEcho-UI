@@ -1,4 +1,5 @@
 #include "detect.h"
+#include <algorithm>
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
@@ -6,8 +7,9 @@
 constexpr int HOP = LISTENER_HOP, MERGE = 2*BLOCK, RECENT = 5*BLOCK, COOLDOWN = 28000;
 static_assert(BLOCK % HOP == 0, "a model block holds whole hops");
 
-Detector::Detector(Model &model, Hold hold)
-    : model(model), hybrid(model), hold(std::move(hold))
+Detector::Detector(Model &model, Hold hold, bool use_priority)
+    : model(model), priority(use_priority ? std::make_unique<Priority>(model) : nullptr),
+      hybrid(use_priority ? nullptr : std::make_unique<Hybrid>(model)), hold(std::move(hold))
 {
     model.reset(history);
 }
@@ -16,7 +18,10 @@ void Detector::backlog(unsigned queued_hops)
 {
     /* One normal 80 ms inference can queue five packets. At eight
      * waiting hops (128 ms) reserve the next 400 ms for discovery. */
-    if (queued_hops >= 8) hybrid.pause();
+    if (priority) priority->budget(queued_hops);
+    if (queued_hops < 8) return;
+    if (priority) priority->pause();
+    else hybrid->pause();
 }
 
 /* Ten millisecond energy gate with 20 ms attack and 200 ms release.
@@ -93,16 +98,49 @@ Detection Detector::decide(const Listener &p, uint64_t now)
         rank = j+1;
         break;
     }
-    bool held = hit.id && hold && hold(hit.id, 5000);
     lockout = hit.sample+COOLDOWN;
     deadline = 0;
     isolated = discovered = Hit{};
-    return Detection{hit.sample, now, path, hit.id, hit.angle, rank, held, hit.score};
+    return Detection{hit.sample, now, path, hit.id, hit.angle, rank, false, hit.score};
 }
 
 std::optional<Detection> Detector::feed(const Listener &p)
 {
+    sample = p.sample;
+    if (p.call != CALL_IDLE) {
+        if (!conversation) {
+            // Finish any outstanding job without accepting its result.
+            if (hybrid) hybrid->reset();
+            if (priority) priority->reset();
+            pending = guarded = false;
+            deadline = 0;
+            isolated = discovered = Hit{};
+            discovery = source = Evidence{};
+            for (auto &e : tracks) e = Evidence{};
+            model.reset(history);
+            conversation = true;
+        }
+        return std::nullopt;
+    }
+    // Skip the partial block and the lookahead hop from the conversation.
+    // Start collecting fresh isolated PCM on the next aligned boundary.
+    if (conversation) {
+        if (p.sample%BLOCK) return std::nullopt;
+        conversation = false;
+        if (priority) priority->append(p);
+        else hybrid->push(p);
+        return std::nullopt;
+    }
     uint64_t now = p.sample+HOP;
+    int calls = 0;
+    if (priority) {
+        priority->retire(p);
+        if (p.sample && p.sample%BLOCK == 0) {
+            calls = priority->prepare(p);
+            guarded = calls < 0;
+            if (guarded) ++counts.guarded;
+        }
+    }
     /* Discovery has one extra hop of lookahead, so this packet carries
      * the hop before its sample clock. */
     if (p.sample) {
@@ -116,23 +154,47 @@ std::optional<Detection> Detector::feed(const Listener &p)
     /* The packet's complete ID list is authoritative, including removals.
      * Slot order can change while a track lives. */
     if (isolated.id && !contains(p, isolated.id)) isolated.id = 0;
-    if (!contains(p, source.id)) source.id = 0;
-    /* The selected source was scored concurrently. Collect it on the
-     * matching discovery block, then submit the block that just ended. */
-    if (pending) {
-        const Assist &a = hybrid.finish();
-        if (a.fresh || source.id != a.id) {
-            source = Evidence{};
-            source.id = a.id;
-            ++counts.starts;
+    if (priority) {
+        if (calls > 0) {
+            priority->finish();
+            counts.extra += calls;
+            for (int lane=0; lane<Priority::LANES; ++lane) {
+                const auto &job = priority->turn().jobs[lane];
+                if (!job.calls) continue;
+                Evidence &e = tracks[job.slot];
+                if (job.fresh) {
+                    e = Evidence{};
+                    e.id = job.id;
+                    ++counts.starts;
+                }
+                for (int i=0; i<job.calls; ++i) {
+                    const auto &b = priority->result(lane,i);
+                    uint64_t end = p.sample-(job.calls-i-1)*BLOCK;
+                    consider(e,b.pcm,end,b.angle,b.score,now,isolated);
+                }
+            }
         }
-        if (contains(p, a.id))
-            consider(source, a.pcm, p.sample, a.angle, a.score, now, isolated);
+        priority->append(p);
+    } else {
+        if (!contains(p, source.id)) source.id = 0;
+        /* The selected source was scored concurrently. Collect it on the
+         * matching discovery block, then submit the block that just ended. */
+        if (pending) {
+            const Assist &a = hybrid->finish();
+            if (a.fresh || source.id != a.id) {
+                source = Evidence{};
+                source.id = a.id;
+                ++counts.starts;
+            }
+            if (contains(p, a.id))
+                consider(source, a.pcm, p.sample, a.angle, a.score, now, isolated);
+        }
+        int submission = hybrid->push(p);
+        pending = submission > 0;
+        if ((p.sample+HOP)%BLOCK == 0) guarded = submission < 0;
+        counts.guarded += submission < 0;
+        counts.extra += pending;
     }
-    int submission = hybrid.push(p);
-    pending = submission > 0;
-    counts.guarded += submission < 0;
-    counts.extra += pending;
     /* Wait 160 ms after the first accepted hit so both streams can report. */
     if (!deadline && (isolated.score || discovered.score)) {
         memcpy(growth, p.growth, sizeof(growth));
@@ -140,6 +202,54 @@ std::optional<Detection> Detector::feed(const Listener &p)
     }
     if (!deadline || now < deadline) return std::nullopt;
     return decide(p, now);
+}
+
+/* A snapshot for the Mac monitor. The listener never serializes audio. */
+DetectorTrace Detector::trace() const
+{
+    auto window = [](const Evidence &e) {
+        ScoreWindow result = {};
+        result.id = e.id;
+        result.score = e.last[2].score;
+        for (const Hit &h : e.last) {
+            result.support += h.score >= .20f;
+            if (h.score > result.peak) {
+                result.peak = h.score;
+                result.speech = h.speech;
+            }
+        }
+        return result;
+    };
+    DetectorTrace t = {};
+    t.sample = sample;
+    t.conversation = conversation;
+    t.scored = sample && discovery.last[2].sample == sample;
+    t.discovery = window(discovery);
+    t.decide = deadline;
+    t.lockout = lockout;
+    t.priority = bool(priority);
+    t.guarded = guarded;
+    if (priority) {
+        const auto &turn = priority->turn();
+        for (int lane=0; lane<Priority::LANES; ++lane) {
+            const auto &job = turn.jobs[lane];
+            if (!job.calls) continue;
+            auto &out = lane ? t.second : t.source;
+            out = window(tracks[job.slot]);
+            out->calls = job.calls;
+            out->skipped = job.skipped;
+            out->hold = job.hold;
+            t.calls += job.calls;
+            t.skipped += job.skipped;
+            t.hold = std::max(t.hold,job.hold);
+        }
+        t.count = turn.count;
+        for (int i=0; i<t.count; ++i) t.candidates[i] = turn.candidates[i];
+    } else if (t.sample && source.last[2].sample == t.sample) {
+        t.source = window(source);
+        t.source->calls = t.calls = 1;
+    }
+    return t;
 }
 
 std::string detection_json(const Detection &wake)

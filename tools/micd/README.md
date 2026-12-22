@@ -11,8 +11,9 @@ measured tradeoffs. The browser plays saved reports offline.
 Run `make scorecard` for the 232-clip comparison with stock LibreEcho.
 See the [Dot timing results](eval/PAIRED.md). Run `make evaluate` to replay
 the listener on every clip with the local evaluation cache. `waked` is a
-hybrid listener. It keeps discovery active and adds one competing source
-when needed. The earlier full and discovery-only listeners were removed.
+hybrid listener. The replay scorecard measures the original single-extra-source
+policy. The optional Dot launcher enables Priority with two isolated
+workers. The earlier full and discovery-only listeners were removed.
 Their scores stay in the scorecard as frozen references.
 
 The [tracking profile](../../docs/architecture/micd.md) is experimental
@@ -88,7 +89,7 @@ flowchart LR
   A --> R["Rolling raw history · 3 s"]
   A --> S["Isolated mono streams · one per ID"]
   A --> D["Center and background-suppressed discovery audio"]
-  S --> W["waked · Alexa on discovery plus one source"]
+  S --> W["waked · Alexa on discovery plus up to two sources"]
   D --> W
   W -->|Wake event| G["Future agentd consumer"]
   R -->|History on request| G
@@ -106,12 +107,12 @@ over `subscribe_listener`. The center and source streams correspond to
 audio. Each stream has independent model history and speech gating.
 Only `micd` knows microphone geometry and beamforming weights.
 
-The Alexa model always hears the continuous discovery beam, including when
+Between conversations, the default policy hears Discovery even when
 there are no tracked sources. It also hears at most one isolated source
 while sources compete. The model never hears the center stream. The agent
 endpoint uses it for command audio.
 
-For a source to qualify, two sources at least 40° apart must have recent
+By default, two sources at least 40° apart must have recent
 audio above 32 RMS on the PCM16 scale. Every 80 ms, the listener compares each
 source's power with its moving background. It favors a rise of at least
 1.5× and weights directions ranked by `micd`. This estimates competing
@@ -121,8 +122,30 @@ The extra listener stays with one ID for a 1.28 s window unless the ID
 disappears. Its independent Alexa model state runs on a second thread.
 The shared weights are loaded once. The two streams meet on the same
 audio clock after discovery's extra hop. Discovery wins coincident hits.
-For a late ID, discovery covers the onset. The listener never replays
-history, which avoids bursts of inference.
+For a late ID, discovery covers the onset. The default policy does not
+replay history.
+
+The experimental Dot launcher passes `--priority` to waked. This policy
+scores up to two active IDs more than 20° from Discovery. A lone
+uncovered source qualifies. Both workers keep scoring their own ID
+while eligible unless another candidate wins a turn. Priority uses a
+−80 dBFS activity threshold, penalizes sustained directions and favors rising or waiting sources.
+When a third ID waits, a normal turn lasts at least 12 blocks (960 ms). A 4× rise over the smoothed
+background plus a noise floor can interrupt steady audio. A score of
+at least 0.20 protects the next two eligible blocks. The listener can
+score one previous block before the current one. With three or more
+packets waiting it drops that catch-up block. See [Reading Priority](monitor/README.md#reading-priority).
+
+On Linux with CPUs 1, 2 and 3 available, Priority pins Discovery to
+CPU 1 and the isolated workers to CPUs 2 and 3. Other threads keep
+their usual affinity. If the CPU set is restricted or pinning fails,
+the listener can still run with normal scheduling.
+
+A microphone service that marks an agent conversation in the listener
+packet pauses all three detectors while the stream is open. Capture and
+audio delivery continue. The first complete block after the conversation
+starts fresh histories. A legacy producer leaves the marker at zero.
+The monitor and ordinary audio subscriptions never start a conversation.
 
 When eight more 16 ms packets are waiting after a read, the listener
 reserves the next five model blocks for discovery. Continuing pressure
@@ -135,7 +158,7 @@ queued audio is discarded, including any trailing silence.
 
 The listener merges simultaneous detections for 160 ms and emits one JSON
 line. `path` names the winning stream. Discovery (`spatial`) gets first
-choice, then the extra stream (`source`). A discovery wake takes an ID
+choice, then the highest qualifying isolated peak (`source`). A discovery wake takes an ID
 only when exactly one tracked source lies within 20° of its bearing.
 Otherwise `source_id` is `null`. Every wake has a bearing.
 
@@ -242,8 +265,10 @@ speaker. Hardware mute, software mute or unreadable privacy state stops
 capture and discards history.
 
 With `--libreecho /run/libreecho/wakeword.sock`, the listener provides v1
-`status`, `listen`, `subscribe` and `stream_audio`. The existing agent
-reconnects to the event and audio sockets automatically. The stream is
+`status`, `listen`, `subscribe` and `stream_audio`. The private `subscribe_trace`
+command sends a JSON line per 80 ms block with the active policy, sample
+index, scores, selection and decision. It sends no audio. Mute closes the
+subscription. The existing agent reconnects to the event and audio sockets automatically. The stream is
 indexed 16 kHz mono PCM16 with a 24-byte LVS1 header. The agent buffers
 center-mic audio up to the decision. On a wake with a known source, the
 next five seconds use that source while it exists. If the ID disappears
@@ -313,7 +338,7 @@ sleep 10
 Remove only that service's `down` marker to resume hybrid operation.
 The local log is `/var/log/libreecho/local/hybrid-alexa.log`. The wake
 status reply includes `listener`, `processed_frames`, `capture_active`,
-`inference_active`, `event_clients`, `audio_clients` and `detected_count`.
+`inference_active`, `conversation`, `event_clients`, `audio_clients` and `detected_count`.
 In normal operation, processed frames advance about 62.5 times per second.
 
 ## Record and replay signal path

@@ -37,9 +37,10 @@ public:
     int service(const Listener *p);
     /* Count one scored packet and announce its wake, if any. */
     void processed(const Detection *wake);
+    void trace(const Detector &detector, const Detection *wake);
     void disconnect();
 private:
-    enum Mode { REQUEST, EVENTS, AUDIO };
+    enum Mode { REQUEST, EVENTS, AUDIO, TRACE };
     static constexpr int CLIENTS = 12;
     struct Client {
         int fd = -1;
@@ -61,6 +62,7 @@ private:
     uint64_t next = 0, frames = 0, detections = 0;
     Focus focus;
     int sources = 0;
+    bool conversation = false;
     int64_t capture = 0, inference = 0;
 };
 #endif

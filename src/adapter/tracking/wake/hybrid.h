@@ -3,9 +3,29 @@
 #include "../listener.h"
 #include "model.h"
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 #include <stdlib.h>
 #include <thread>
+
+/* Linux Dot priority layout. On hosts with a different allowed CPU set,
+ * leave placement to the scheduler. Only inference threads call this. */
+void pin_inference(int cpu);
+
+class InferenceWorker {
+public:
+    explicit InferenceWorker(std::function<void()> score, int cpu = 0);
+    ~InferenceWorker();
+    void submit();
+    void finish();
+private:
+    void run(int cpu);
+    std::function<void()> score;
+    std::mutex lock;
+    std::condition_variable changed;
+    bool busy = false, stop = false;
+    std::thread worker;
+};
 
 /* One block of the selected source, scored on the second thread. */
 struct Assist {
@@ -28,13 +48,13 @@ inline int bearing_gap(int a, int b)
 class Hybrid {
 public:
     explicit Hybrid(Model &model);
-    ~Hybrid();
     /* Reserve the next five blocks (400 ms) for discovery. */
     void pause() { paused = 5; }
     /* Submit at most one source block. Collect it after the next discovery
      * hop, before submitting any more work. Returns 1 for a submitted job,
      * -1 for a block under load protection, and 0 otherwise. */
     int push(const Listener &p);
+    void reset();
     const Assist &finish();
 private:
     struct Source {
@@ -43,16 +63,11 @@ private:
         float background, rise;
     };
     int choose(const Listener &p);
-    void score_source();
 
     Source source[SOURCES] = {};
     int selected = 0, remaining = 0, paused = 0;
-    Model &model;
     History history = {};
-    std::mutex lock;
-    std::condition_variable changed;
-    bool busy = false, stop = false;
     Assist job = {};
-    std::thread worker; /* last, so it starts with everything above ready */
+    InferenceWorker worker; /* join before releasing the input and history */
 };
 #endif

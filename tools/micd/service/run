@@ -129,7 +129,7 @@ mic=$(cat "$mic_pid")
 runtime/ld-musl-armhf.so.1 --library-path "$base/runtime" "$base/libreecho-waked" \
     --models "$models" --runtime "$base/runtime/libonnxruntime.so.1" \
     --socket "$work/ears.sock" --ring "$work/ring.sock" \
-    --libreecho "$socket" >/dev/null &
+    --priority --libreecho "$socket" >/dev/null &
 wake=$!
 while kill -0 "$wake" && kill -0 "$mic" && kill -0 "$ring" && kill -0 "$led"; do
     # An external restart of stock takes precedence.

@@ -65,6 +65,7 @@ static int read_packet(FILE *in, Listener *p, uint64_t expected)
     if (got != sizeof(*p) || p->version != LISTENER_V1 ||
         (expected && p->sample != expected) || p->sample%LISTENER_HOP ||
         p->count < 0 || p->count > SOURCES || p->bearing < 0 || p->bearing >= 360) return -1;
+    if (p->call > CALL_CENTER) return -1;
     for (int i = 0; i < 3; i++) if (p->growth[i] > 36) return -1;
     for (int i = 0; i < p->count; ++i) {
         if (p->id[i] <= 0 || p->angle[i] < 0 || p->angle[i] >= 360) return -1;
@@ -151,7 +152,8 @@ struct Live {
     Focus standalone; /* the highlighted source when no stock endpoint picks one */
     uint64_t next_sample = 0;
     int head = 0, count = 0;
-    bool closed = false;
+    bool closed = false, in_call = false;
+    uint64_t call_epoch = 0;
     std::mutex lock;
     std::condition_variable ready;
     bool stats;
@@ -161,6 +163,7 @@ struct Live {
 
 static void consume(Live &live)
 {
+    if (live.detector.uses_priority()) pin_inference(1);
     std::unique_lock guard(live.lock);
     while (!live.closed) {
         if (!live.count) {
@@ -171,6 +174,7 @@ static void consume(Live &live)
         int64_t arrival = live.arrival[live.head];
         live.head = (live.head+1)%CAPACITY;
         --live.count;
+        uint64_t epoch = live.call_epoch;
         live.detector.backlog(live.count);
         guard.unlock();
         std::optional<Detection> wake = live.detector.feed(p);
@@ -181,8 +185,23 @@ static void consume(Live &live)
             live.over_period += ms > 80;
             ++live.processed;
         }
-        if (live.closed) continue;
-        if (live.stock) live.stock->processed(wake ? &*wake : nullptr);
+        // The microphone can enter a call while this block is in flight.
+        if (wake && wake->source_id && !live.closed && epoch == live.call_epoch) {
+            // Never block capture on micd's reply. A call can also begin
+            // during this request, so recheck before publishing the wake.
+            guard.unlock();
+            live.detector.retain(*wake);
+            guard.lock();
+        }
+        if (live.closed || epoch != live.call_epoch) {
+            if (wake) live.detector.cancel_wake();
+            continue;
+        }
+        if (live.stock) {
+            const Detection *hit = wake ? &*wake : nullptr;
+            live.stock->processed(hit);
+            if (p.sample && p.sample%BLOCK == 0) live.stock->trace(live.detector,hit);
+        }
         if (wake) {
             if (!live.stock)
                 live.standalone = wake_focus(wake->source_id,live.next_sample);
@@ -208,6 +227,10 @@ static int listen_live(Detector &detector, FILE *in, bool stats, const char *rin
         rc = read_packet(in, &p, sample);
         std::lock_guard guard(live.lock);
         if (done) rc=0;
+        if (rc > 0 && p.call && !live.in_call) {
+            ++live.call_epoch;
+            live.count = 0; // Discard pre-call audio even when the queue was full.
+        }
         if (live.count == CAPACITY) {
             fputs("waked: inference queue overrun\n", stderr);
             rc = -1;
@@ -217,6 +240,7 @@ static int listen_live(Detector &detector, FILE *in, bool stats, const char *rin
             live.display.end();
             if (stock) stock->disconnect();
         } else {
+            live.in_call = p.call != CALL_IDLE;
             int slot = stock ? stock->service(&p) : focus_slot(live.standalone,&p);
             live.next_sample = p.sample + LISTENER_HOP;
             live.display.tracks(p,slot);
@@ -247,7 +271,7 @@ static int listen_live(Detector &detector, FILE *in, bool stats, const char *rin
 static int usage()
 {
     fputs("usage: waked --runtime LIB --models DIR --socket PATH [--ring PATH] "
-          "[--libreecho PATH] [--stats]\n", stderr);
+          "[--libreecho PATH] [--priority] [--stats]\n", stderr);
     return 2;
 }
 
@@ -255,8 +279,9 @@ int main(int argc, char **argv)
 {
     char *library = nullptr, *directory = nullptr, *path = nullptr;
     const char *ring = nullptr, *endpoint = nullptr;
-    bool stats = false;
+    bool stats = false, priority = false;
     for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--priority")) { priority = true; continue; }
         if (!strcmp(argv[i], "--stats")) { stats = true; continue; }
         if (i+1 == argc) return usage();
         if (!strcmp(argv[i], "--socket")) path = argv[i+1];
@@ -296,7 +321,7 @@ int main(int argc, char **argv)
         if (done) { rc=0; break; }
         std::optional<Detector> detector;
         try {
-            detector.emplace(*model, [path](int id, unsigned ms) { return hold(path,id,ms); });
+            detector.emplace(*model, [path](int id, unsigned ms) { return hold(path,id,ms); }, priority);
         } catch (const std::exception &) {
             rc=-1; /* no thread for the extra stream */
             break;

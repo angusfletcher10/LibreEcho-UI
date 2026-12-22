@@ -26,7 +26,7 @@ flowchart LR
   end
   subgraph WAK["waked"]
     direction TB
-    W1["Alexa model on discovery<br/>and one competing source"] --> W2["Pick one talker"]
+    W1["Alexa model on discovery<br/>and up to two isolated sources"] --> W2["Pick one talker"]
   end
   CAP -->|"raw frames on a pipe"| AUD
   AUD -->|"mic.sock"| API["Microphone controls, beam snapshot,<br/>raw or mono stream"]
@@ -39,13 +39,13 @@ flowchart LR
 ```
 
 These programs communicate through Unix sockets on the Dot. The optional
-USB monitor subscribes to audio separately. The source paths in the table
+USB monitor subscribes to audio and wake scores separately. The source paths in the table
 are relative to [src/adapter/tracking](../../src/adapter/tracking/).
 
 | Program | Source | Owns |
 |---|---|---|
 | `micd` | `tracking.cpp`, `array.cpp`, `capture.cpp`, `stream.cpp`, `beam.cpp`, `spatial.cpp`, `ears.cpp` | tinycap, direction finding, source IDs, every beam, the raw history |
-| `waked` | `wake/main.cpp`, `wake/detect.cpp`, `wake/hybrid.cpp`, `wake/model.cpp`, `wake/stock.cpp` | the Alexa model, the wake decision, the socket the agent connects to |
+| `waked` | `wake/main.cpp`, `wake/detect.cpp`, `wake/hybrid.cpp`, `wake/priority.cpp`, `wake/model.cpp`, `wake/stock.cpp` | the Alexa model, the wake decision, the socket the agent connects to |
 | `ringd` | `ring/main.cpp` | the LED display of directions and the wake |
 
 ## Capture and mute
@@ -236,20 +236,24 @@ one winner.
 
 ### Where the processor goes
 
-Each stream listened to costs one model run per 80 ms, and the Dot cannot
-afford to listen to everything. The listener is therefore a hybrid: it
-always hears the discovery beam and adds one tracked source only when it
-is likely to help.
+Each live stream costs one model run per 80 ms. The experimental Dot
+launcher selects [Priority](../../tools/micd/monitor/README.md#reading-priority).
+Two workers can score separate IDs outside Discovery, each with its own
+history. On the four-core Dot these workers use CPUs 2 and 3 while
+Discovery uses CPU 1. A marked assistant conversation pauses all three
+until the microphone reports that the stream has closed.
 
 ```mermaid
 flowchart LR
-  D["Discovery beam<br/>always"] --> M1["Model, main thread"]
-  S["One chosen source<br/>only when two sounds compete"] --> M2["Model, second thread"]
+  D["Discovery beam"] --> M1["Model on CPU 1"]
+  S["Uncovered sources"] --> M2["Model on CPU 2"]
+  S --> M3["Model on CPU 3"]
   M1 --> P["Pick one talker"]
   M2 --> P
+  M3 --> P
 ```
 
-The extra source is added only when two sources at least 40° apart are
+Without Priority a single extra source is added only when two sources at least 40° apart are
 both active and one of them is rising in level, preferring a source that
 lines up with a growth direction. Once chosen, the extra listener stays
 with that one ID for 1.28 seconds so the model hears an unbroken stretch.
@@ -278,7 +282,7 @@ sequenceDiagram
   A->>W: packet (discovery, sources, growth)
   Note over W: A stream passes the wake rule
   A->>W: packets for 160 ms more
-  Note over W: Choose the winner:<br/>discovery, else the extra source
+  Note over W: Choose the winner:<br/>discovery, else the best isolated source
   opt Source ID known
     W->>A: hold_source(id, 5 s)
     A-->>W: held
@@ -293,7 +297,7 @@ sequenceDiagram
   Note over W,G: Afterwards, or if the ID is lost:<br/>centre microphone again
 ```
 
-The listener first checks the discovery beam, then the extra source. A
+The listener first checks the discovery beam, then the qualifying isolated peaks. A
 discovery detection gets a source ID only when exactly one tracked source
 lies within 20° of its bearing. Otherwise the wake is reported with an
 angle and no ID.

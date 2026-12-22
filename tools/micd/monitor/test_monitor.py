@@ -28,15 +28,16 @@ def decode(block):
 
 class Monitor(unittest.TestCase):
     def test_tracking_profile_with_unassigned_wake(self):
-        # Exercise the four streams together. An unassigned wake must leave
-        # the agent on the calibrated centre even with an active track.
+        # Exercise a Dot without a trace feed. An unassigned wake must leave
+        # the legacy feed on the calibrated centre even with an active track.
         path = '/run/libreecho/hybrid.x12Abc/ears.sock'
         ack = b'{"ok":true}\n'
         wake = dict(event='wake_detected', data=dict(detection_sample=0, source_id=0,
-                                                   azimuth_deg=-1, model='alexa_v0.1'))
+                                                   azimuth_deg=-1, model='alexa_v0.1', score=.873))
         header = dict(type='audio', sample=0, raw_bytes=6912, samples=256,
                       sources=[dict(id=41, snr_db=6.2, held=False)])
         streams = {
+            (feed.WAKE, 'subscribe_trace'): b'{"ok":false}\n',
             (feed.WAKE, 'subscribe'): ack + json.dumps(wake).encode() + b'\n',
             (feed.WAKE, 'stream_audio'): ack + struct.pack('<IHHQII', 0x3153564c, 1, 0, 0, 256, 0)
                                         + bytes([1])*512,
@@ -58,7 +59,8 @@ class Monitor(unittest.TestCase):
                 patch.object(feed, 'open_stream', connect), closing(feed.live(lambda: False)) as packets:
             meta, audio = decode(next(packets))
         self.assertFalse(streams)
-        self.assertEqual(meta['wakes'], [[0, 0, -1, False]])
+        self.assertNotIn('traces', meta)
+        self.assertEqual(meta['wakes'], [[0, 0, -1, False, .873]])
         self.assertEqual(meta['sources'][0]['id'], 41)
         self.assertEqual(audio[3], audio[0])
         self.assertNotEqual(audio[3], audio[2])
@@ -110,6 +112,134 @@ class Monitor(unittest.TestCase):
         with self.assertRaises(ValueError):
             feed.unpack_listener(listener(0, (42, 42)))
 
+    def test_fragmented_late_device_scores_keep_their_own_clock(self):
+        sync = feed.Align()
+        sync.accept('ears', bytearray(b''.join(listener(i*256) for i in range(16))))
+        self.assertTrue(all('traces' not in decode(p)[0] for p in sync.render()))
+        rows = [dict(sample=i*1280, policy='priority', source=dict(id=41, score=.71, hold=2),
+                     second=dict(id=44, score=.34, hold=1), calls=2, hold=2)
+                for i in (1, 2)]
+        wire = b''.join(json.dumps(row).encode()+b'\n' for row in rows)
+        buf = bytearray(wire[:12])
+        sync.accept('trace', buf)
+        buf.extend(wire[12:])
+        sync.accept('trace', buf)
+        sync.accept('ears', bytearray(listener(16*256)+listener(17*256)))
+        a, b = map(decode, sync.render())
+        self.assertEqual(a[0]['traces'], rows)
+        self.assertNotIn('traces', b[0])
+
+    def test_trace_follows_replay_and_silent_gaps(self):
+        app = Path(__file__).with_name('monitor.js').read_text()
+        checks = """
+import assert from 'node:assert/strict';
+running=true;
+live=false;
+const discovery={score:.71,peak:.71,speech:1,support:1};
+function row(i) { return {sample:i*hop,policy:'priority',discovery}; }
+function receive(i,traces=[]) {
+  ingest({sample:i*hop,sources:[],traces,wakes:[]},new Int16Array(hop*2));
+}
+const traceAt=head=>at(displayBlock(head))?.trace;
+for (let i=2;i<23;i++) {
+  // Start midway through a block. Receive two earlier scores together
+  // and the third before its audio. One intervening score never arrives.
+  receive(i,i===18?[row(0),row(5),row(10),row(20)]:[]);
+  if (i===18) assert.equal(latestTrace,8);
+}
+assert.equal(traceAt(2),undefined);
+assert.equal(traceAt(3).sample,1280);
+assert.equal(traceAt(7.99).sample,1280);
+assert.equal(traceAt(8).sample,2560);
+assert.equal(traceAt(14),undefined);
+assert.equal(traceAt(end).sample,5120);
+assert.equal(blockTarget(3,1),8);
+assert.equal(blockTarget(8,1),null);
+assert.equal(blockTarget(10,-1),3);
+assert.match(traceState(traceAt(8)),/Listening/);
+assert.match(traceState({conversation:true,discovery:null}),/paused.*Conversation/);
+assert.match(traceState({...traceAt(3),decide:4096}),/160 ms/);
+assert.match(traceState({...traceAt(3),lockout:2000}),/Cooldown/);
+assert.match(wakeLabel({id:7,angle:10,score:.872}),/0.872/);
+assert.equal(wakes.length,0);
+for(let i=23;i<=35;i++) receive(i);
+live=true;
+assert.equal(traceAt(end).sample,5120);
+const decision={...row(25),source:{id:42},hit:{source_id:42}};
+receive(36,[decision]);
+assert.equal(traceAt(end).source.id,42);
+live=false;
+assert.equal(traceAt(end),undefined);
+assert.equal(traceAt(23).source.id,42);
+assert.equal(latestDecision,23);
+assert.equal(wakes.length,0);
+// A late score cannot land in a recycled slot or a different block.
+for(let i=37;i<capacity+26;i++) receive(i);
+receive(capacity+26,[decision,row(capacity+26),row(3*capacity)]);
+assert.equal(traceAt(end),undefined);
+assert.equal(pendingTraces.size,0);
+assert.equal(at(latestDecision),undefined);
+"""
+        subprocess.run(['node', '--input-type=module'], input=app+checks, text=True,
+                       check=True, timeout=10)
+
+    def test_isolated_scores_follow_ids_across_workers_and_pause(self):
+        app = Path(__file__).with_name('monitor.js').read_text()
+        checks = """
+import assert from 'node:assert/strict';
+running=true;
+const controls=new Map(), strokes=[];
+globalThis.document={getElementById(id){
+  if (!controls.has(id)) {
+    const parts={};
+    controls.set(id,{open:true,children:[],style:{},querySelector(key){return parts[key]??={};}});
+  }
+  return controls.get(id);
+}};
+graphics=()=>[{setLineDash(){}},124,112];
+line=(ctx,start,finish,color)=>strokes.push(color);
+const discovery={id:0,score:.09,peak:.2,speech:1,support:1};
+const source={...discovery,id:11,score:.34,peak:.34,calls:1,skipped:0,hold:2};
+const second={...discovery,id:12,score:.12,calls:2,skipped:1,hold:1};
+const row={sample:5*hop,policy:'priority',discovery,source,second,hold:2,calls:3,skipped:1};
+const previous={...row,sample:0,source:second,second:source};
+function receive(traces=[]) {
+  ingest({sample:end*hop,sources:[],traces,wakes:[]},new Int16Array(hop*2));
+}
+while (end<10) receive();
+receive([previous,row]);
+showTrace(end,0,end);
+assert.match($('traceMode').textContent,/Score age 96 ms/);
+assert.equal($('secondScore').hidden,false);
+assert.equal($('work').textContent,'3 isolated blocks · 1 expired');
+for (const [key,s] of [['source',source],['second',second]]) {
+  const button=$(key+'Score');
+  assert.equal(button.querySelector('b').textContent,'Source '+s.id);
+  assert.equal(button.querySelector('output').textContent,s.score.toFixed(3));
+  assert.equal(button.querySelector('.hold').textContent,'Hold '+s.hold*80+' ms');
+  // Each track keeps its connector between blocks when workers swap.
+  assert.equal(strokes.filter(color=>color===sourceColor(s.id)).length,3);
+}
+receive([{sample:10*hop,policy:'priority',conversation:true,discovery:null,source:null,second:null}]);
+while (end<16) receive();
+showTrace(end,0,end);
+assert.doesNotMatch($('traceMode').textContent,/Score age/);
+for (const key of ['discovery','source','second']) {
+  const button=$(key+'Score');
+  assert(button.disabled);
+  assert.equal(button.querySelector('small').textContent,'Paused');
+  assert.equal(button.querySelector('output').textContent,'—');
+  if (key!=='discovery') assert(button.querySelector('.hold').hidden);
+}
+// Earlier listeners sent just one hold at the top level.
+receive([{sample:15*hop,policy:'priority',discovery,source:{...discovery,id:11},hold:1}]);
+showTrace(end,0,end);
+assert($('secondScore').hidden);
+assert.equal($('sourceScore').querySelector('.hold').textContent,'Hold 80 ms');
+"""
+        subprocess.run(['node', '--input-type=module'], input=app+checks, text=True,
+                       check=True, timeout=10)
+
     def test_browser_beam_gain_and_replay(self):
         # Run the actual browser model without a DOM or a device.
         app = Path(__file__).with_name('monitor.js').read_text()
@@ -149,6 +279,7 @@ assert.equal(history.update(97,input,undefined),null);
         app = Path(__file__).with_name('monitor.js').read_text()
         checks = """
 import assert from 'node:assert/strict';
+assert.equal(title('agent'),'Legacy feed');
 const signals=new Map([['center', new Int16Array(256).fill(9)],
                        [33,new Int16Array(256).fill(7)],
                        [44,new Int16Array(256).fill(7)]]);

@@ -23,6 +23,7 @@ static int report(Detector &d, const Listener &p)
 {
     std::optional<Detection> wake = d.feed(p);
     if (!wake) return 0;
+    d.retain(*wake);
     return fputs(detection_json(*wake).c_str(),stdout) == EOF ? -1 : 0;
 }
 
