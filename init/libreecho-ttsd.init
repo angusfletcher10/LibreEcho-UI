@@ -111,6 +111,18 @@ terminate() {
     kill -KILL "$target" 2>/dev/null || true
 }
 
+# On Radar, three workers reduced the measured time to first PCM for
+# both local voices. Keep explicit overrides and other targets unchanged.
+tts_threads() {
+    if [ -n "${LE_TTS_THREADS:-}" ]; then
+        printf '%s\n' "$LE_TTS_THREADS"
+    elif [ "$1" = local ] && [ -r "$2" ] && grep -qx 'target_id=radar_puffin' "$2"; then
+        echo 3
+    else
+        echo 4
+    fi
+}
+
 start_service() {
     if is_running; then echo "libreecho-ttsd already running"; return 0; fi
     MODE=$(config_string voice_pipeline_mode local)
@@ -143,7 +155,8 @@ start_service() {
         }
         ARGS=${ARGS:---foreground --socket $SOCKET --model-dir $MODEL_DIR --voice $VOICE}
     fi
-    export LE_TTS_THREADS=${LE_TTS_THREADS:-4}
+    LE_TTS_THREADS=$(tts_threads "$MODE" /etc/libreecho/target)
+    export LE_TTS_THREADS
     export LE_TTS_STREAMING=${LE_TTS_STREAMING:-1}
     export LE_TTS_IN_PROCESS=${LE_TTS_IN_PROCESS:-1}
     export LE_TTS_CPU_BOOST=${LE_TTS_CPU_BOOST:-1}

@@ -63,13 +63,18 @@
 #define LE_TTS_CHUNK_FRAMES 1024
 #define LE_TTS_MAX_TEXT 4096
 #define LE_TTS_STREAM_MAX_PHRASES 8
+/* Local utterances are prepared before playback, never padded with seconds
+ * of silence. Cap retained stereo PCM at 120 s, independent of client input. */
+#define LE_TTS_LOCAL_MAX_FRAMES ((size_t)LE_TTS_BUS_RATE * 120)
 #define LE_TTS_STREAM_GAP_FRAMES 2048
 #define LE_TTS_STREAM_GAP_WAIT_MS 40
 /*
  * Issue #630: an idle bus between phrases is normal whenever the next
  * phrase still needs synthesis (on-device voices can take far longer
  * than 5 s), so the phrase-boundary budget is deliberately generous
- * and only bounds a genuinely stalled stream.  Overridable for tests.
+ * and only bounds a genuinely stalled stream. Local prebuffering checks
+ * this budget after each subsequent synthesis call returns, before playback.
+ * Overridable for tests; it is not an interruptible inference deadline.
  */
 #define LE_TTS_STREAM_MAX_GAP_MS 30000
 #define LE_TTS_STREAM_MAX_GAP_MS_DEFAULT LE_TTS_STREAM_MAX_GAP_MS
@@ -438,8 +443,9 @@ static int write_pcm_to_bus(const int16_t *pcm, size_t frames,
     return rc;
 }
 
-static int synthesize_bus_pcm(struct tts_engine *engine, const char *text,
-                              int16_t **samples_out, size_t *frames_out)
+static int synthesize_bus_pcm_limited(struct tts_engine *engine, const char *text,
+                                      int16_t **samples_out, size_t *frames_out,
+                                      size_t max_frames)
 {
     short *mono = NULL;
     size_t mono_frames = 0;
@@ -457,6 +463,20 @@ static int synthesize_bus_pcm(struct tts_engine *engine, const char *text,
         return -1;
     }
     src_rate = tts_engine_sample_rate(engine);
+#ifndef LE_TTSD_ENGINE_WYOMING
+    /* Cap our PCM copy before resampling/multiplication. Inference owns its
+     * native allocation; its internal working memory is outside this cap. */
+    if (src_rate <= 0 ||
+        (src_rate == LE_TTS_BUS_RATE ? (double)mono_frames :
+         (double)mono_frames * LE_TTS_BUS_RATE / src_rate + 1.0) >
+            (double)max_frames) {
+        tts_engine_free_samples(mono);
+        le_log_error("ttsd: local PCM exceeds 120 s buffer limit");
+        return -1;
+    }
+#else
+    (void)max_frames;
+#endif
     if (src_rate == LE_TTS_BUS_RATE) {
         /* No resampling needed — duplicate mono to stereo in place. */
         size_t i;
@@ -482,6 +502,13 @@ static int synthesize_bus_pcm(struct tts_engine *engine, const char *text,
     *samples_out = stereo;
     *frames_out = stereo_frames;
     return 0;
+}
+
+static int synthesize_bus_pcm(struct tts_engine *engine, const char *text,
+                              int16_t **samples_out, size_t *frames_out)
+{
+    return synthesize_bus_pcm_limited(engine, text, samples_out, frames_out,
+                                      LE_TTS_LOCAL_MAX_FRAMES);
 }
 
 static double monotonic_milliseconds(void)
@@ -742,18 +769,9 @@ static void stream_queue_destroy(struct pcm_stream_queue *queue)
     pthread_mutex_destroy(&queue->mutex);
 }
 
-static void *stream_writer(void *opaque)
+static long stream_gap_budget_ms(void)
 {
-    struct pcm_stream_queue *queue = (struct pcm_stream_queue *)opaque;
-    const char *bus_path = announcement_bus_path();
-    static const int16_t silence[
-        LE_TTS_STREAM_GAP_FRAMES * LE_TTS_BUS_CHANNELS] = {0};
-    struct pcm_stream_chunk *chunk;
-    unsigned int consecutive_gap_periods = 0;
-    unsigned int max_gap_periods = 0;
     long configured_gap_ms;
-    int fd = -1;
-    int started = 0;
 
     /* Test override for the phrase-boundary budget; production uses the
      * compiled default.  Invalid values fall back to the default. */
@@ -772,9 +790,23 @@ static void *stream_writer(void *opaque)
                 configured_gap_ms = parsed;
         }
     }
-    max_gap_periods =
+    return configured_gap_ms;
+}
+
+static void *stream_writer(void *opaque)
+{
+    struct pcm_stream_queue *queue = (struct pcm_stream_queue *)opaque;
+    const char *bus_path = announcement_bus_path();
+    static const int16_t silence[
+        LE_TTS_STREAM_GAP_FRAMES * LE_TTS_BUS_CHANNELS] = {0};
+    struct pcm_stream_chunk *chunk;
+    unsigned int consecutive_gap_periods = 0;
+    long configured_gap_ms = stream_gap_budget_ms();
+    unsigned int max_gap_periods =
         ((unsigned int)configured_gap_ms + LE_TTS_STREAM_GAP_WAIT_MS - 1) /
         LE_TTS_STREAM_GAP_WAIT_MS;
+    int fd = -1;
+    int started = 0;
 
     for (;;) {
         struct timespec deadline;
@@ -924,7 +956,7 @@ static size_t split_stream_phrases(const char *text, char **phrases,
         (text[prefix_len] == ' ' || text[prefix_len] == '\t')) {
         split = text + prefix_len;
     } else {
-        for (p = text + 8; *p; ++p) {
+        for (p = text + (text_len < 8 ? text_len : 8); *p; ++p) {
             if ((*p == ',' || *p == ';' || *p == ':') &&
                 p[1] != '\0') {
                 split = p + 1;
@@ -968,8 +1000,8 @@ static int synthesize_and_stream(struct tts_engine *engine, const char *text,
     size_t phrase_count;
     int result = -1;
 #ifndef LE_TTSD_ENGINE_WYOMING
-    int writer_started = 0;
     size_t i;
+    size_t buffered_frames = 0;
     double request_ms = monotonic_milliseconds();
 #endif
 
@@ -979,15 +1011,11 @@ static int synthesize_and_stream(struct tts_engine *engine, const char *text,
         return -1;
     if (stream_queue_init(&queue, request_id) < 0)
         goto out_phrases;
-    if (pthread_create(&writer, NULL, stream_writer, &queue) != 0)
-        goto out_queue;
-#ifndef LE_TTSD_ENGINE_WYOMING
-    writer_started = 1;
-#endif
-
 #ifdef LE_TTSD_ENGINE_WYOMING
     {
         struct wyoming_stream_context context = { &queue };
+        if (pthread_create(&writer, NULL, stream_writer, &queue) != 0)
+            goto out_queue;
         le_log_info("ttsd: remote streaming enabled (1 request)");
         if (tts_engine_synthesize_stream(engine, text,
                                           enqueue_wyoming_pcm, &context) == 0 &&
@@ -997,11 +1025,14 @@ static int synthesize_and_stream(struct tts_engine *engine, const char *text,
         pthread_join(writer, NULL);
         le_log_info("ttsd: remote streaming complete (gap periods=%u, result=%d)",
                     queue.inserted_gap_periods, result);
-        stream_queue_destroy(&queue);
-        return result;
+        goto out_queue;
     }
 #else
-    le_log_info("ttsd: phrase streaming enabled (%zu phrase%s)",
+    /* Slow local inference cannot reliably outrun playback. Prepare every
+     * phrase before opening the FIFO: no underrun, amplifier hold, or silence
+     * padding while the next phrase is synthesized. Remote stays incremental.
+     * This intentionally trades time-to-first-PCM for continuous playback. */
+    le_log_info("ttsd: local prebuffer enabled (%zu phrase%s, max 120 s PCM)",
                 phrase_count, phrase_count == 1 ? "" : "s");
     for (i = 0; i < phrase_count; ++i) {
         int16_t *samples = NULL;
@@ -1011,31 +1042,41 @@ static int synthesize_and_stream(struct tts_engine *engine, const char *text,
 
         if (stream_queue_failed(&queue))
             break;
-        if (synthesize_bus_pcm(engine, phrases[i], &samples, &frames) < 0)
+        if (synthesize_bus_pcm_limited(engine, phrases[i], &samples, &frames,
+                LE_TTS_LOCAL_MAX_FRAMES - buffered_frames) < 0)
             break;
         finished_ms = monotonic_milliseconds();
         le_log_info(
-            "ttsd: streaming phrase %zu/%zu synthesized in %.1f ms "
+            "ttsd: local phrase %zu/%zu synthesized in %.1f ms "
             "(%.2f s audio, request +%.1f ms)",
             i + 1, phrase_count, finished_ms - started_ms,
             (double)frames / LE_TTS_BUS_RATE, finished_ms - request_ms);
+        /* Preserve #630's finite synthesis-stall budget at phrase boundaries,
+         * but fail before any audio rather than truncating an announcement.
+         * Inference is synchronous: this check cannot interrupt a hung call;
+         * fork-mode stop_speech still kills it immediately. */
+        if ((i > 0 && finished_ms - started_ms > stream_gap_budget_ms()) ||
+            frames > LE_TTS_LOCAL_MAX_FRAMES - buffered_frames) {
+            free(samples);
+            le_log_error("ttsd: local prebuffer synthesis/buffer budget exceeded");
+            break;
+        }
+        buffered_frames += frames;
         if (stream_queue_push(&queue, samples, frames) < 0) {
             free(samples);
             break;
         }
     }
 
-    if (i == phrase_count && !stream_queue_failed(&queue))
-        result = 0;
+    if (i != phrase_count || stream_queue_failed(&queue))
+        goto out_queue;
     stream_queue_close(&queue);
-    if (writer_started)
-        pthread_join(writer, NULL);
-    if (stream_queue_failed(&queue))
-        result = -1;
-    le_log_info("ttsd: phrase streaming complete (gap periods=%u, result=%d)",
-                queue.inserted_gap_periods, result);
-
-    return result;
+    if (pthread_create(&writer, NULL, stream_writer, &queue) != 0)
+        goto out_queue;
+    pthread_join(writer, NULL);
+    result = stream_queue_failed(&queue) ? -1 : 0;
+    le_log_info("ttsd: local prebuffer playback complete (%zu frames, result=%d)",
+                buffered_frames, result);
 #endif
 
 out_queue:
