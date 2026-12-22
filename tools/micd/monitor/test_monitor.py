@@ -29,7 +29,7 @@ def decode(block):
 class Monitor(unittest.TestCase):
     def test_tracking_profile_with_unassigned_wake(self):
         # Exercise a Dot without a trace feed. An unassigned wake must leave
-        # the agent on the calibrated centre even with an active track.
+        # the legacy feed on the calibrated centre even with an active track.
         path = '/run/libreecho/hybrid.x12Abc/ears.sock'
         ack = b'{"ok":true}\n'
         wake = dict(event='wake_detected', data=dict(detection_sample=0, source_id=0,
@@ -116,7 +116,8 @@ class Monitor(unittest.TestCase):
         sync = feed.Align()
         sync.accept('ears', bytearray(b''.join(listener(i*256) for i in range(16))))
         self.assertTrue(all('traces' not in decode(p)[0] for p in sync.render()))
-        rows = [dict(sample=i*1280, policy='priority', source=dict(id=41, score=.71))
+        rows = [dict(sample=i*1280, policy='priority', source=dict(id=41, score=.71, hold=2),
+                     second=dict(id=44, score=.34, hold=1), calls=2, hold=2)
                 for i in (1, 2)]
         wire = b''.join(json.dumps(row).encode()+b'\n' for row in rows)
         buf = bytearray(wire[:12])
@@ -182,6 +183,63 @@ assert.equal(at(latestDecision),undefined);
         subprocess.run(['node', '--input-type=module'], input=app+checks, text=True,
                        check=True, timeout=10)
 
+    def test_isolated_scores_follow_ids_across_workers_and_pause(self):
+        app = Path(__file__).with_name('monitor.js').read_text()
+        checks = """
+import assert from 'node:assert/strict';
+running=true;
+const controls=new Map(), strokes=[];
+globalThis.document={getElementById(id){
+  if (!controls.has(id)) {
+    const parts={};
+    controls.set(id,{open:true,children:[],style:{},querySelector(key){return parts[key]??={};}});
+  }
+  return controls.get(id);
+}};
+graphics=()=>[{setLineDash(){}},124,112];
+line=(ctx,start,finish,color)=>strokes.push(color);
+const discovery={id:0,score:.09,peak:.2,speech:1,support:1};
+const source={...discovery,id:11,score:.34,peak:.34,calls:1,skipped:0,hold:2};
+const second={...discovery,id:12,score:.12,calls:2,skipped:1,hold:1};
+const row={sample:5*hop,policy:'priority',discovery,source,second,hold:2,calls:3,skipped:1};
+const previous={...row,sample:0,source:second,second:source};
+function receive(traces=[]) {
+  ingest({sample:end*hop,sources:[],traces,wakes:[]},new Int16Array(hop*2));
+}
+while (end<10) receive();
+receive([previous,row]);
+showTrace(end,0,end);
+assert.match($('traceMode').textContent,/Score age 96 ms/);
+assert.equal($('secondScore').hidden,false);
+assert.equal($('work').textContent,'3 isolated blocks · 1 expired');
+for (const [key,s] of [['source',source],['second',second]]) {
+  const button=$(key+'Score');
+  assert.equal(button.querySelector('b').textContent,'Source '+s.id);
+  assert.equal(button.querySelector('output').textContent,s.score.toFixed(3));
+  assert.equal(button.querySelector('.hold').textContent,'Hold '+s.hold*80+' ms');
+  // Each track keeps its connector between blocks when workers swap.
+  assert.equal(strokes.filter(color=>color===sourceColor(s.id)).length,3);
+}
+receive([{sample:10*hop,policy:'priority',conversation:true,discovery:null,source:null,second:null}]);
+while (end<16) receive();
+showTrace(end,0,end);
+assert.doesNotMatch($('traceMode').textContent,/Score age/);
+for (const key of ['discovery','source','second']) {
+  const button=$(key+'Score');
+  assert(button.disabled);
+  assert.equal(button.querySelector('small').textContent,'Paused');
+  assert.equal(button.querySelector('output').textContent,'—');
+  if (key!=='discovery') assert(button.querySelector('.hold').hidden);
+}
+// Earlier listeners sent just one hold at the top level.
+receive([{sample:15*hop,policy:'priority',discovery,source:{...discovery,id:11},hold:1}]);
+showTrace(end,0,end);
+assert($('secondScore').hidden);
+assert.equal($('sourceScore').querySelector('.hold').textContent,'Hold 80 ms');
+"""
+        subprocess.run(['node', '--input-type=module'], input=app+checks, text=True,
+                       check=True, timeout=10)
+
     def test_browser_beam_gain_and_replay(self):
         # Run the actual browser model without a DOM or a device.
         app = Path(__file__).with_name('monitor.js').read_text()
@@ -221,6 +279,7 @@ assert.equal(history.update(97,input,undefined),null);
         app = Path(__file__).with_name('monitor.js').read_text()
         checks = """
 import assert from 'node:assert/strict';
+assert.equal(title('agent'),'Legacy feed');
 const signals=new Map([['center', new Int16Array(256).fill(9)],
                        [33,new Int16Array(256).fill(7)],
                        [44,new Int16Array(256).fill(7)]]);

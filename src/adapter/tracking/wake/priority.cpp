@@ -1,21 +1,24 @@
 #include "priority.h"
-#include "hybrid.h"
 #include <algorithm>
 #include <string.h>
+
+Priority::Priority(Model &model)
+    : workers{InferenceWorker([this,&model] { score(model,0); },2),
+              InferenceWorker([this,&model] { score(model,1); },3)} {}
 
 void Priority::reset()
 {
     // Keep the long-running direction penalty, never audio across a call.
     for (auto &s : tracks) s = Track{};
     latest = {};
-    paused = remaining = 0;
+    paused = 0;
 }
 
 void Priority::retire(const Listener &p)
 {
     for (Track &s : tracks) {
         if (!s.id || std::find(p.id,p.id+p.count,s.id) != p.id+p.count) continue;
-        if (s.id == latest.id) latest.hold = 0;
+        for (auto &job : latest.jobs) if (s.id == job.id) job = {};
         s = Track{};
     }
 }
@@ -61,10 +64,10 @@ int Priority::prepare(const Listener &p)
     for (int i=0; i<360; ++i)
         age[i] = std::clamp(age[i]+(busy[i] ? 1 : -1),0,PERSIST);
 
-    int previous = latest.id, hold = latest.hold;
+    const Turn previous = latest;
     latest = {};
-    int best = -1, current = -1, rising = -1;
-    float highest = 0, onset = 0;
+    float rank[SOURCES] = {};
+    int chosen[LANES] = {-1,-1};
     for (int i=0; i<SOURCES; ++i) {
         Track &s = tracks[i];
         if (!s.id) continue;
@@ -83,61 +86,95 @@ int Priority::prepare(const Listener &p)
             continue;
         }
         if (!b.eligible) { s.waiting = 0; continue; }
-        if (s.id == previous) current = i;
         s.waiting = std::min(s.waiting+1,60);
-        float priority = s.waiting*weight*std::clamp(s.rise,1.f,2.f);
-        if (s.rise >= 4 && priority > onset) { onset = priority; rising = i; }
-        if (priority > highest) { highest = priority; best = i; }
+        rank[i] = s.waiting*weight*std::clamp(s.rise,1.f,2.f);
     }
     if (paused) { --paused; return -1; }
-    if (hold && current >= 0) {
-        best = current;
-        latest.hold = hold-1;
+
+    // Preserve both IDs across slot reordering. Fill a free lane before
+    // displacing either listener, and rotate at most one per block.
+    for (int j=0; j<LANES; ++j) {
+        const auto &old = previous.jobs[j];
+        if (old.id && rank[old.slot] && tracks[old.slot].id == old.id)
+            chosen[j] = old.slot;
+    }
+    auto waiting = [&](bool onset) {
+        int best = -1;
+        for (int i=0; i<SOURCES; ++i) {
+            if (!rank[i] || chosen[0]==i || chosen[1]==i) continue;
+            if (onset && tracks[i].rise < 4) continue;
+            if (best<0 || rank[i]>rank[best]) best = i;
+        }
+        return best;
+    };
+    if (chosen[0]<0 || chosen[1]<0) {
+        for (int &i : chosen) if (i<0) i = waiting(false);
     } else {
-        // Alternating cold histories never get through the five-block
-        // warm-up on the Dot. Give a source a word-length turn, allowing
-        // a new onset to interrupt a steady background.
-        if (current >= 0 && remaining) best = current;
-        if (rising >= 0 && (current < 0 || tracks[current].rise < 4)) best = rising;
+        int next = waiting(true);
+        bool onset = next>=0;
+        if (!onset) next = waiting(false);
+        if (next>=0) {
+            int replace = -1;
+            for (int j=0; j<LANES; ++j) {
+                const auto &old = previous.jobs[j];
+                if (old.hold) continue;
+                if (old.remaining && !(onset && tracks[old.slot].rise<4)) continue;
+                if (replace<0 || rank[chosen[j]]<rank[chosen[replace]]) replace = j;
+            }
+            if (replace>=0 && (onset || rank[next]>rank[chosen[replace]]))
+                chosen[replace] = next;
+        }
     }
-    if (best < 0) return 0;
-    if (best != current || (!remaining && !hold)) remaining = 12;
-    if (remaining) --remaining;
-    Track &s = tracks[best];
-    // Avoid a catch-up burst when inference is already behind.
-    // Keep the most recent contiguous suffix and restart after a gap.
-    if (s.queued > limit) {
-        s.overflow += s.queued-limit;
-        s.queued = limit;
+
+    int calls = 0;
+    for (int lane=0; lane<LANES; ++lane) {
+        int i = chosen[lane];
+        if (i<0) continue;
+        Track &s = tracks[i];
+        const auto &old = previous.jobs[lane];
+        Selection &job = latest.jobs[lane];
+        job.slot = i;
+        job.id = s.id;
+        job.remaining = old.id==s.id ? std::max(0,old.remaining-1) : 11;
+        if (old.id==s.id && old.hold) job.hold = old.hold-1;
+        for (int j=0; j<latest.count; ++j)
+            if (latest.candidates[j].id==s.id) latest.candidates[j].status = "selected";
+        job.calls = std::min(s.queued,limit);
+        job.skipped = s.overflow+s.queued-job.calls;
+        job.fresh = !s.started || job.skipped;
+        calls += job.calls;
+        s.waiting = s.queued = s.overflow = 0;
+        s.started = true;
     }
-    latest.slot = best;
-    latest.id = s.id;
-    for (int i=0; i<latest.count; ++i)
-        if (latest.candidates[i].id == s.id) latest.candidates[i].status = "selected";
-    latest.fresh = !s.started || s.overflow;
-    latest.skipped = s.overflow;
-    latest.calls = s.queued;
-    s.waiting = s.queued = s.overflow = 0;
-    s.started = true;
-    return latest.calls;
+    // Each worker owns a distinct track until both have finished.
+    for (int j=0; j<LANES; ++j)
+        if (latest.jobs[j].calls) workers[j].submit();
+    return calls;
 }
 
-void Priority::score(Model &model)
+void Priority::finish()
 {
-    Track &s = tracks[latest.slot];
-    if (latest.fresh) model.reset(s.history);
-    for (int i=0; i<latest.calls; ++i) {
-        Audio &b = s.queue[(tick-latest.calls+i)%QUEUE];
+    for (auto &worker : workers) worker.finish();
+}
+
+void Priority::score(Model &model, int lane)
+{
+    Selection &job = latest.jobs[lane];
+    Track &s = tracks[job.slot];
+    if (job.fresh) model.reset(s.history);
+    for (int i=0; i<job.calls; ++i) {
+        Audio &b = s.queue[(tick-job.calls+i)%QUEUE];
         b.score = model.score(s.history,b.pcm);
         /* Only eligible blocks vote. Account for subsequent blocks already
          * in this batch when reserving the next two turns. */
         if (!b.eligible) b.score = 0;
-        int remaining = latest.calls-i-1;
-        if (b.score >= .20f && remaining < 2) latest.hold = 2-remaining;
+        int remaining = job.calls-i-1;
+        if (b.score >= .20f && remaining < 2) job.hold = 2-remaining;
     }
 }
 
-const Priority::Audio &Priority::result(int index) const
+const Priority::Audio &Priority::result(int lane, int index) const
 {
-    return tracks[latest.slot].queue[(tick-latest.calls+index)%QUEUE];
+    const auto &job = latest.jobs[lane];
+    return tracks[job.slot].queue[(tick-job.calls+index)%QUEUE];
 }

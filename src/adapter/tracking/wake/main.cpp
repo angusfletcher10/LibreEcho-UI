@@ -163,6 +163,7 @@ struct Live {
 
 static void consume(Live &live)
 {
+    if (live.detector.uses_priority()) pin_inference(1);
     std::unique_lock guard(live.lock);
     while (!live.closed) {
         if (!live.count) {
@@ -185,7 +186,17 @@ static void consume(Live &live)
             ++live.processed;
         }
         // The microphone can enter a call while this block is in flight.
-        if (live.closed || epoch != live.call_epoch) continue;
+        if (wake && wake->source_id && !live.closed && epoch == live.call_epoch) {
+            // Never block capture on micd's reply. A call can also begin
+            // during this request, so recheck before publishing the wake.
+            guard.unlock();
+            live.detector.retain(*wake);
+            guard.lock();
+        }
+        if (live.closed || epoch != live.call_epoch) {
+            if (wake) live.detector.cancel_wake();
+            continue;
+        }
         if (live.stock) {
             const Detection *hit = wake ? &*wake : nullptr;
             live.stock->processed(hit);
@@ -216,6 +227,10 @@ static int listen_live(Detector &detector, FILE *in, bool stats, const char *rin
         rc = read_packet(in, &p, sample);
         std::lock_guard guard(live.lock);
         if (done) rc=0;
+        if (rc > 0 && p.call && !live.in_call) {
+            ++live.call_epoch;
+            live.count = 0; // Discard pre-call audio even when the queue was full.
+        }
         if (live.count == CAPACITY) {
             fputs("waked: inference queue overrun\n", stderr);
             rc = -1;
@@ -225,10 +240,6 @@ static int listen_live(Detector &detector, FILE *in, bool stats, const char *rin
             live.display.end();
             if (stock) stock->disconnect();
         } else {
-            if (p.call && !live.in_call) {
-                ++live.call_epoch;
-                live.count = 0; // Never drain pre-call audio during the conversation.
-            }
             live.in_call = p.call != CALL_IDLE;
             int slot = stock ? stock->service(&p) : focus_slot(live.standalone,&p);
             live.next_sample = p.sample + LISTENER_HOP;

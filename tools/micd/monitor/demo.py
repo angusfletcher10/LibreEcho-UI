@@ -29,10 +29,17 @@ def simulated_trace(sample, sources):
     candidates = [dict(id=s['id'], gap=abs((s['angle']-angle+180) % 360-180),
                        active=1, penalty=penalty, status=status)
                   for s, (status, penalty) in zip(sources, [('covered', .6), ('selected', .2),
-                                                            ('waiting', .8)])]
+                                                            ('selected', .8)])]
+    first = dict(id=2, score=.01, peak=.01, speech=0, support=0, hold=0, calls=1, skipped=0)
+    second = None
+    if len(sources) > 2:
+        second = dict(id=sources[2]['id'], score=.01, peak=.01, speech=0, support=0, hold=0, calls=1, skipped=0)
+        if k in (-14, -13, -12):
+            second.update(score=.31 if k == -14 else .01, peak=.31, speech=1,
+                          support=1, hold=-12-k)
     return dict(sample=sample, policy='priority', discovery=discovery, hit=hit,
-                source=dict(id=2, score=.01, peak=.01, speech=0, support=0),
-                candidates=candidates, calls=1, skipped=0, hold=0, guarded=False,
+                source=first, second=second, candidates=candidates, calls=len(candidates)-1,
+                skipped=0, hold=second['hold'] if second else 0, guarded=False,
                 decide=peak+2*block+HOP if k in (0, 1) else 0,
                 lockout=peak+28000 if k >= 2 else 0)
 

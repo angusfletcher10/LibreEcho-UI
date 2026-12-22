@@ -4,7 +4,7 @@ A Mac browser console for the [hybrid Dot listener](../README.md#run-as-the-dot-
 It attaches over USB to the existing audio session and leaves wake detection running.
 The monitor connects to the private `ears.sock` from tracking-enabled
 `libreecho-micd` for sources and raw audio, and to `wakeword.sock` for
-events, detector scores and the agent feed. It does not open another capture device or
+events, detector scores and the legacy feed. It does not open another capture device or
 change the mix on `mic.sock`.
 
 ## Start
@@ -36,17 +36,21 @@ It subscribes to `subscribe_trace` on `wakeword.sock`. The Mac runs no
 detectors and needs no ONNX runtime or model files. Older listeners still
 provide audio and wake events without scores. Demo mode uses scripted data.
 
-With a conversation-aware microphone service, the Dot pauses wake
-scoring while the assistant has a conversation stream open. Audio and
-direction updates continue. When the stream closes, the detector starts
-with fresh audio on the next 80 ms boundary. A monitor subscription
-alone never pauses scoring.
+Wake scoring pauses during an assistant conversation when `agentd`
+requests a conversation stream and `micd` marks its listener packets
+with the active `call` value. Older microphone services leave that byte
+zero and scoring continues. Audio and direction updates continue during
+a pause. Closing the conversation starts fresh detection on the next
+80 ms boundary. Opening the monitor alone never pauses scoring.
 
 Click the plot to pause, then step by **−80 ms** or **+80 ms**. Mint follows
-Discovery. The other line follows the isolated source that the Dot scored.
-Select either readout to hear its audio. Scores arrive asynchronously and
-are aligned to their original audio by sample index. A gap means there
-was no score for that stream. A fresh model reports zero for five blocks.
+Discovery. Up to two additional lines follow isolated sources in their
+track colors. Select any score readout to hear its audio. Scores arrive
+asynchronously and are aligned to their original audio by sample index.
+**Score age** shows how far the latest available result is from the live
+playhead, including time between updates and transport delays. A gap
+means there was no score for that stream. A fresh model reports zero for
+five blocks.
 
 A wake needs two scores at or above 0.20 in the same stream’s last three
 blocks, with a peak of at least 0.55 and speech at that peak. Scores are
@@ -56,6 +60,11 @@ wake. **Last wake** and amber diamonds show the reported peak time and
 source assignment. A button press has no Alexa score.
 
 ### Reading Priority
+
+With `waked --priority`, two workers can score isolated sources alongside
+Discovery. On Linux, when cores 1, 2 and 3 are available, the listener
+automatically pins Discovery and the two workers to those respective
+cores. The monitor only displays the results.
 
 The Dot reports each tracked ID’s angle from Discovery and direction
 penalty. A direction accrues 80 ms of activity for each block at or above
@@ -69,15 +78,17 @@ penalty. A direction accrues 80 ms of activity for each block at or above
   Discovery’s coverage qualifies.
 - **Waiting** earns priority with time. Rising energy boosts the weight
   up to 2×. A strong onset can interrupt a steady source.
-- **Selected** normally keeps a turn for 12 blocks (960 ms) so the model
-  can warm up. A score of 0.20 or more reserves the next two eligible
-  blocks. Only the selected ID gets an isolated score.
+- **Selected** means the Dot scored that ID. When more than two eligible
+  sources compete, a typical turn lasts 12 blocks (960 ms). A score of
+  0.20 or more reserves that source’s next two eligible blocks. Each
+  isolated readout shows its own remaining hold time.
 - **Paused** means the Dot reserved processing time for Discovery.
 
 Each ID keeps separate audio and model history. The Dot can catch up one
 previous block before scoring the current block. Under pressure it only
-scores the current block. The panel reports expired blocks when an ID
-resumes. Gaps restart its classifier. A missed block can cost a wake.
+scores the current block. The panel totals the isolated blocks scored and
+expired across both workers. Hover over an isolated score to see the
+worker’s counts. Gaps restart its classifier. A missed block can cost a wake.
 
 ## Listen and compare
 
@@ -86,7 +97,7 @@ resumes. Gaps restart its classifier. A missed block can cost a wake.
    adjusts the local monitor only.
 2. Click a point on the map or a row in **Streams**. Discovery is the
    background-suppressed beam. Center mic is the calibrated reference.
-   Agent feed is the indexed mono audio offered to LibreEcho. Numbered
+   Legacy feed is the indexed mono audio from the wake service. Numbered
    sources are isolated tracks, not identified people. RMS is the current
    level in dBFS. SNR is the Dot's estimate.
 3. Choose **Raw mics** for the six outer microphones and the center mic
@@ -147,13 +158,14 @@ refreshing or closing the tab clears it. Nothing is saved to disk.
    speed while live rewinds up to five seconds. **Go live** clears the
    loop and returns to 1×. Capture always runs at the original rate.
 
-## Which stream reached the assistant?
+## Legacy feed and assistant audio
 
-**Agent feed** is the mic audio the Dot offers to the assistant. It does
-not contain the assistant's generated replies. Changing the monitor selection
-affects only your headphones.
+**Legacy feed** comes from `stream_audio` on `wakeword.sock`. A
+conversation-aware `agentd` gets a separate beam through `subscribe_turn`
+on the microphone service. It may differ from the legacy feed. Changing
+the monitor selection affects only your headphones.
 
-- **→ Agent** follows the stream whose 256 samples match the agent feed
+- **→ Legacy** follows the stream whose 256 samples match the legacy feed
   exactly at the same time. Each 16 ms comparison checks the center and
   every current source. No badge appears for a missing, unmatched, silent
   or ambiguous feed. The normal input is the center mic.
@@ -162,7 +174,7 @@ affects only your headphones.
   its ID directly. Discovery assigns an ID only when exactly one track is
   within 20° of the detected bearing. The listener can still wake without
   an ID. A TV can trigger it too.
-- The agent can use that track for up to five seconds after the decision.
+- The legacy feed can follow the track for five seconds after the decision.
   A missing ID means the center mic takes over. A hold helps keep the ID
   alive through pauses but cannot prove which audio the agent receives.
 

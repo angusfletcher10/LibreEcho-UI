@@ -648,6 +648,65 @@ for i in range(0, len(data), step):
     def check_priority_live(self):
         self.check_stock_live(priority=True)
 
+    def check_priority_call(self):
+        """Drive two off-beam tracks and a conversation through the real listener."""
+        import os
+        self.device(paced=True)
+        self.latch.write_text('1\n')
+        endpoint, path = self.work/'wakeword.sock', self.work/'feed.sock'
+        invoke('make', '-C', SOURCE, 'waked', f'DIR={self.work}',
+               f'CXXFLAGS=-O2 -DPATH_ROOT=\\"{self.base}\\"')
+        with socket.socket(socket.AF_UNIX) as feed, ExitStack() as stack:
+            feed.settimeout(5)
+            feed.bind(str(path))
+            feed.listen()
+            proc = stack.enter_context(subprocess.Popen([
+                self.work/'waked', '--runtime', os.environ['ORT_LIB'], '--models', SOURCE/'build/oww',
+                '--priority', '--socket', path, '--libreecho', endpoint]))
+            try:
+                for _ in range(300):
+                    if endpoint.is_socket() or proc.poll() is not None:
+                        break
+                    time.sleep(.01)
+                trace = stack.enter_context(source_client._request(endpoint, 'subscribe_trace', {}, 3))
+                self.assertTrue(json.loads(trace.readline())['data']['subscribed'])
+                self.latch.write_text('0\n')
+                peer = stack.enter_context(feed.accept()[0])
+                peer.settimeout(3)
+                with peer.makefile('rb') as request:
+                    command = json.loads(request.readline())['cmd']
+                if command == 'subscribe_detector':
+                    peer.sendall(struct.pack('<Q', 1))  # session-aware micd capture ID
+                else:
+                    self.assertEqual(command, 'subscribe_listener')
+                pcm = bytes(1024) + struct.pack('<h', 100)*HOP + struct.pack('<h', 200)*HOP + bytes(1024)
+                for hop in range(26):
+                    call = 37 if 6 <= hop <= 15 else 0
+                    peer.sendall(struct.pack('<Q11i4B', hop*HOP, 1, 2, 41, 42, 0, 0,
+                                             90, 180, 0, 0, 0, 0, 0, 0, call) + pcm)
+                    if not hop or hop % 5:
+                        continue
+                    row = json.loads(trace.readline())
+                    self.assertEqual(row['sample'], hop*HOP)
+                    if hop in (5, 25):
+                        self.assertIsNotNone(row['discovery'])
+                        self.assertEqual({row[k]['id'] for k in ('source', 'second')}, {41, 42})
+                        self.assertEqual(row['calls'], 2)
+                    else:  # The first aligned packet after the call still contains call audio.
+                        self.assertEqual(row['conversation'], bool(call))
+                        self.assertEqual(row['calls'], 0)
+                        self.assertTrue(all(row[k] is None for k in ('discovery', 'source', 'second')))
+                if sys.platform.startswith('linux') and {1, 2, 3} <= os.sched_getaffinity(0):
+                    masks = [os.sched_getaffinity(int(t.name)) for t in Path(f'/proc/{proc.pid}/task').iterdir()]
+                    for cpu in (1, 2, 3):
+                        self.assertIn({cpu}, masks)
+                peer.close()
+                self.assertEqual(proc.wait(timeout=4), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2)
+
     def check_stock_live(self, priority=False):
         """Exercise the actual two-socket agent protocol and both sides of a mute."""
         import os

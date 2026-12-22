@@ -1,4 +1,5 @@
 #include "detect.h"
+#include <algorithm>
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
@@ -7,8 +8,8 @@ constexpr int HOP = LISTENER_HOP, MERGE = 2*BLOCK, RECENT = 5*BLOCK, COOLDOWN = 
 static_assert(BLOCK % HOP == 0, "a model block holds whole hops");
 
 Detector::Detector(Model &model, Hold hold, bool use_priority)
-    : model(model), priority(use_priority ? std::make_unique<Priority>() : nullptr),
-      hybrid(model), hold(std::move(hold))
+    : model(model), priority(use_priority ? std::make_unique<Priority>(model) : nullptr),
+      hybrid(use_priority ? nullptr : std::make_unique<Hybrid>(model)), hold(std::move(hold))
 {
     model.reset(history);
 }
@@ -20,7 +21,7 @@ void Detector::backlog(unsigned queued_hops)
     if (priority) priority->budget(queued_hops);
     if (queued_hops < 8) return;
     if (priority) priority->pause();
-    else hybrid.pause();
+    else hybrid->pause();
 }
 
 /* Ten millisecond energy gate with 20 ms attack and 200 ms release.
@@ -97,11 +98,10 @@ Detection Detector::decide(const Listener &p, uint64_t now)
         rank = j+1;
         break;
     }
-    bool held = hit.id && hold && hold(hit.id, 5000);
     lockout = hit.sample+COOLDOWN;
     deadline = 0;
     isolated = discovered = Hit{};
-    return Detection{hit.sample, now, path, hit.id, hit.angle, rank, held, hit.score};
+    return Detection{hit.sample, now, path, hit.id, hit.angle, rank, false, hit.score};
 }
 
 std::optional<Detection> Detector::feed(const Listener &p)
@@ -110,7 +110,7 @@ std::optional<Detection> Detector::feed(const Listener &p)
     if (p.call != CALL_IDLE) {
         if (!conversation) {
             // Finish any outstanding job without accepting its result.
-            hybrid.reset();
+            if (hybrid) hybrid->reset();
             if (priority) priority->reset();
             pending = guarded = false;
             deadline = 0;
@@ -128,7 +128,7 @@ std::optional<Detection> Detector::feed(const Listener &p)
         if (p.sample%BLOCK) return std::nullopt;
         conversation = false;
         if (priority) priority->append(p);
-        else hybrid.push(p);
+        else hybrid->push(p);
         return std::nullopt;
     }
     uint64_t now = p.sample+HOP;
@@ -137,7 +137,6 @@ std::optional<Detection> Detector::feed(const Listener &p)
         priority->retire(p);
         if (p.sample && p.sample%BLOCK == 0) {
             calls = priority->prepare(p);
-            if (calls > 0) hybrid.submit(priority.get());
             guarded = calls < 0;
             if (guarded) ++counts.guarded;
         }
@@ -157,19 +156,22 @@ std::optional<Detection> Detector::feed(const Listener &p)
     if (isolated.id && !contains(p, isolated.id)) isolated.id = 0;
     if (priority) {
         if (calls > 0) {
-            hybrid.finish();
-            const auto &turn = priority->turn();
-            Evidence &e = tracks[turn.slot];
-            if (turn.fresh) {
-                e = Evidence{};
-                e.id = turn.id;
-                ++counts.starts;
-            }
+            priority->finish();
             counts.extra += calls;
-            for (int i=0; i<calls; ++i) {
-                const auto &b = priority->result(i);
-                uint64_t end = p.sample-(calls-i-1)*BLOCK;
-                consider(e,b.pcm,end,b.angle,b.score,now,isolated);
+            for (int lane=0; lane<Priority::LANES; ++lane) {
+                const auto &job = priority->turn().jobs[lane];
+                if (!job.calls) continue;
+                Evidence &e = tracks[job.slot];
+                if (job.fresh) {
+                    e = Evidence{};
+                    e.id = job.id;
+                    ++counts.starts;
+                }
+                for (int i=0; i<job.calls; ++i) {
+                    const auto &b = priority->result(lane,i);
+                    uint64_t end = p.sample-(job.calls-i-1)*BLOCK;
+                    consider(e,b.pcm,end,b.angle,b.score,now,isolated);
+                }
             }
         }
         priority->append(p);
@@ -178,7 +180,7 @@ std::optional<Detection> Detector::feed(const Listener &p)
         /* The selected source was scored concurrently. Collect it on the
          * matching discovery block, then submit the block that just ended. */
         if (pending) {
-            const Assist &a = hybrid.finish();
+            const Assist &a = hybrid->finish();
             if (a.fresh || source.id != a.id) {
                 source = Evidence{};
                 source.id = a.id;
@@ -187,7 +189,7 @@ std::optional<Detection> Detector::feed(const Listener &p)
             if (contains(p, a.id))
                 consider(source, a.pcm, p.sample, a.angle, a.score, now, isolated);
         }
-        int submission = hybrid.push(p);
+        int submission = hybrid->push(p);
         pending = submission > 0;
         if ((p.sample+HOP)%BLOCK == 0) guarded = submission < 0;
         counts.guarded += submission < 0;
@@ -229,15 +231,23 @@ DetectorTrace Detector::trace() const
     t.guarded = guarded;
     if (priority) {
         const auto &turn = priority->turn();
-        t.calls = turn.calls;
-        t.skipped = turn.skipped;
-        t.hold = turn.hold;
+        for (int lane=0; lane<Priority::LANES; ++lane) {
+            const auto &job = turn.jobs[lane];
+            if (!job.calls) continue;
+            auto &out = lane ? t.second : t.source;
+            out = window(tracks[job.slot]);
+            out->calls = job.calls;
+            out->skipped = job.skipped;
+            out->hold = job.hold;
+            t.calls += job.calls;
+            t.skipped += job.skipped;
+            t.hold = std::max(t.hold,job.hold);
+        }
         t.count = turn.count;
         for (int i=0; i<t.count; ++i) t.candidates[i] = turn.candidates[i];
-        if (turn.calls) t.source = window(tracks[turn.slot]);
     } else if (t.sample && source.last[2].sample == t.sample) {
         t.source = window(source);
-        t.calls = 1;
+        t.source->calls = t.calls = 1;
     }
     return t;
 }

@@ -89,7 +89,7 @@ void Stock::trace(const Detector &detector, const Detection *wake)
     if (!subscribed) return;
 
     const auto t = detector.trace();
-    char line[1536];
+    char line[1792];
     size_t used = 0;
     auto append = [&](const char *fmt, auto... args) {
         if (used >= sizeof(line)) return;
@@ -97,8 +97,9 @@ void Stock::trace(const Detector &detector, const Detection *wake)
         used = n<0 ? sizeof(line) : used+n;
     };
     auto window = [&](const ScoreWindow &s) {
-        append("{\"id\":%d,\"score\":%.6f,\"peak\":%.6f,\"speech\":%d,\"support\":%d}",
-               s.id,s.score,s.peak,s.speech,s.support);
+        append("{\"id\":%d,\"score\":%.6f,\"peak\":%.6f,\"speech\":%d,\"support\":%d,"
+               "\"calls\":%d,\"skipped\":%d,\"hold\":%d}",
+               s.id,s.score,s.peak,s.speech,s.support,s.calls,s.skipped,s.hold);
     };
     append("{\"sample\":%" PRIu64 ",\"policy\":\"%s\",\"discovery\":",
            t.sample,t.priority ? "priority" : "hybrid");
@@ -106,6 +107,8 @@ void Stock::trace(const Detector &detector, const Detection *wake)
     else append("null,\"conversation\":%s",t.conversation ? "true" : "false");
     append(",\"source\":%s",t.source ? "" : "null");
     if (t.source) window(*t.source);
+    append(",\"second\":%s",t.second ? "" : "null");
+    if (t.second) window(*t.second);
     append(",\"decide\":%" PRIu64 ",\"lockout\":%" PRIu64 ",\"calls\":%d,"
            "\"skipped\":%d,\"hold\":%d,\"guarded\":%s,\"candidates\":[",
            t.decide,t.lockout,t.calls,t.skipped,t.hold,t.guarded ? "true" : "false");
@@ -135,11 +138,12 @@ void Stock::status(char out[768]) const
         "\"model_loaded\":true,\"model\":\"alexa_v0.1\",\"listener\":\"micd-hybrid\","
         "\"detected_count\":%" PRIu64 ",\"processed_frames\":%" PRIu64 ","
         "\"capture_active\":%s,\"capture_age_ms\":%" PRId64 ","
-        "\"inference_active\":%s,\"inference_age_ms\":%" PRId64 ","
+        "\"inference_active\":%s,\"inference_age_ms\":%" PRId64 ",\"conversation\":%s,"
         "\"aec_active\":false,\"clap_enabled\":false,\"smoke_alarm_enabled\":false,"
         "\"event_clients\":%d,\"audio_clients\":%d,\"sources\":%d}",
         detections,frames,capture_age>=0 && capture_age<1000 ? "true":"false",capture_age,
-        inference_age>=0 && inference_age<1000 ? "true":"false",inference_age,
+        !conversation && inference_age>=0 && inference_age<1000 ? "true":"false",inference_age,
+        conversation ? "true":"false",
         events,audio,sources);
 }
 
@@ -189,6 +193,7 @@ int Stock::service(const Listener *p)
 {
     int64_t now=ring_now();
     if (p) {
+        conversation=p->call != CALL_IDLE;
         capture=now;
         sources=p->count;
         next=p->sample+LISTENER_HOP;
@@ -238,6 +243,7 @@ void Stock::disconnect()
      * so no turn can bridge a privacy break. */
     capture=inference=0;
     sources=0;
+    conversation=false;
     focus=Focus{};
     for (Client &c : clients)
         if (c.fd>=0 && (c.mode==AUDIO || c.mode==TRACE)) drop(c.fd);
