@@ -18,7 +18,7 @@ def call(path, command, args=None):
 
 
 def run(directory, name, delay, in_process=False, cancel=False,
-        cancel_playback=False):
+        cancel_playback=False, single_phrase=False):
     fifo_path = str(Path(directory) / (name + '.pcm'))
     socket_path = str(Path(directory) / (name + '.sock'))
     marker = Path(directory) / (name + '.first')
@@ -34,6 +34,8 @@ def run(directory, name, delay, in_process=False, cancel=False,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     # 11-char first phrase: 0.66 s PCM; 35-char second: 2 s PCM.
     text = 'Now playing this second phrase takes much longer'
+    if single_phrase:
+        text = 'The answer is forty two.'
     try:
         wait_for_socket(socket_path)
         start = time.monotonic()
@@ -80,13 +82,19 @@ def run(directory, name, delay, in_process=False, cancel=False,
         else:
             raise AssertionError('utterance did not finish within test deadline')
         assert first is not None
-        print(f'tts continuity {name}: {len(output)} bytes, first={first-start:.3f}s, max read gap={max_gap:.3f}s')
+        print(f'tts continuity {name}: {len(output)} bytes, first={first-start:.3f}s, '
+              f'completion={time.monotonic()-start:.3f}s, max read gap={max_gap:.3f}s')
         assert max_gap < 0.25, f'playback starved for {max_gap:.3f} s'
         expected_bytes = (int(0.06 * 11 * 48000) + 96000) * 4
+        if single_phrase:
+            expected_bytes = int(min(2.0, max(0.3, 0.06 * len(text))) * 48000) * 4
         assert len(output) == expected_bytes, 'missing PCM or synthesis-induced silence padding'
         if delay:
-            expected_delay = (len(text) - 1) * delay / 1000
+            expected_delay = (len(text) - (0 if single_phrase else 1)) * delay / 1000
             assert first - start >= expected_delay - 0.1, 'PCM started before preparation completed'
+            # Catch a fixed prefill/startup sleep after synthesis; this is a
+            # mock scheduling budget, not a neural-inference speed claim.
+            assert first - start < expected_delay + 0.75, 'unnecessary post-synthesis startup delay'
         assert marker.read_text().split()[0] == name
         return bytes(output)
     finally:
@@ -99,6 +107,8 @@ with tempfile.TemporaryDirectory(prefix='tts-continuity-') as directory:
     assert len(reference) == (int(0.06 * 11 * 48000) + 96000) * 4
     assert run(directory, 'delayed', 60) == reference, 'lost/reordered phrase PCM'
     assert run(directory, 'inprocess', 60, in_process=True) == reference
+    short_reference = run(directory, 'single-instant', 0, single_phrase=True)
+    assert run(directory, 'single-delayed', 60, single_phrase=True) == short_reference
     run(directory, 'cancelled', 60, cancel=True)
     run(directory, 'cancel-playback', 0, cancel_playback=True)
 print('tts continuity: delayed fork/in-process byte-exact playback and fork stop in synthesis/playback: ok')
