@@ -18,6 +18,17 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef LE_MIC_TRACKING
+#include <sys/un.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+#include "tracking/capture.h"
+#include "tracking/stream.h"
+static const struct micd_config *tracking_config;
+static const char *tracking_socket;
+#endif
+
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
 #endif
@@ -295,7 +306,6 @@ static int format_beams(char *buffer, size_t size)
         return -1;
     return (int)(used + (size_t)n);
 }
-static volatile sig_atomic_t child_changed = 0;
 
 static void stop_handler(int signo)
 {
@@ -306,7 +316,7 @@ static void stop_handler(int signo)
 static void child_handler(int signo)
 {
     (void)signo;
-    child_changed = 1;
+    /* Interrupt poll so the main loop can reap each known child by PID. */
 }
 
 static int write_all(int fd, const void *buffer, size_t size)
@@ -926,6 +936,157 @@ static pid_t start_capture(const struct micd_config *config, int output_fd)
     }
 }
 
+/* In either mode a single process owns this DSP state. In tracking mode
+ * it lives in the capture child, so beam snapshots stay current even if the
+ * only subscriber is the hybrid listener. Raw streams remain untouched. */
+static struct le_beamformer beamformer;
+static struct le_voice_calibration calibration;
+static struct le_voice_highpass highpass;
+static unsigned int digital_gain;
+
+static void load_calibration(const struct micd_config *config)
+{
+    int miccal[LE_VOICE_LOGICAL_CHANNELS];
+
+    (void)read_miccal(config->idme_dir, config->dt_idme_dir, miccal);
+    le_voice_calibration_init(&calibration, miccal, NULL,
+                              LE_VOICE_CALIBRATION_DIRECT_Q14);
+}
+
+static int mono_init(void)
+{
+    digital_gain = digital_gain_from_environment();
+    le_voice_highpass_init(&highpass);
+    return le_beamformer_init(&beamformer, beam_mic_mask(),
+                              LE_BEAM_DEFAULT_BEAMS);
+}
+
+static void mono_process(const uint8_t *input, size_t frames, int16_t *output)
+{
+    size_t frame;
+
+    for (frame = 0; frame < frames; ++frame) {
+        int16_t logical[LE_VOICE_LOGICAL_CHANNELS];
+        unsigned int mode = current_mix_mode();
+        int16_t mixed;
+
+        le_voice_decode_calibrated(input + frame * LE_VOICE_RAW_FRAME_BYTES,
+                                   &calibration, logical);
+        /* Selection and the beam view stay warm in every mix mode. */
+        mixed = le_beamformer_sample(&beamformer, logical);
+        if (mode == LE_MIC_MIX_AVERAGE)
+            mixed = le_mic_mix_average(logical, beamformer.mic_mask);
+        else if (mode == LE_MIC_MIX_SINGLE)
+            mixed = le_mic_mix_single(logical, beamformer.mic_mask,
+                                      current_mix_lane());
+        output[frame] = le_voice_highpass_sample(&highpass, mixed);
+        if (beamformer.fill == 0)
+            beam_view_publish(&beamformer);
+    }
+    apply_digital_gain(output, frames, digital_gain);
+}
+
+#ifdef LE_MIC_TRACKING
+void mic_tracking_gains(float gains[LE_VOICE_LOGICAL_CHANNELS])
+{
+    size_t i;
+
+    for (i = 0; i < LE_VOICE_LOGICAL_CHANNELS; ++i)
+        gains[i] = calibration.q14[i] / (float)MICCAL_UNITY;
+}
+
+int mic_tracking_prepare(void)
+{
+    /* Reload saved PGA gain on each capture, never while streaming. */
+    if (configure_capture_path(tracking_config) < 0)
+        return -1;
+    return mono_init();
+}
+
+void mic_tracking_samples(const uint8_t *raw, size_t frames, int16_t *mono)
+{
+    mono_process(raw, frames, mono);
+}
+
+void mic_tracking_stop(void)
+{
+    beam_view_stop();
+    memset(&beamformer, 0, sizeof(beamformer));
+    memset(&highpass, 0, sizeof(highpass));
+}
+
+static pid_t start_tracking(const struct micd_config *config, int listen_fd)
+{
+    pid_t parent = getpid();
+    pid_t pid = fork();
+
+    if (pid == 0) {
+        close(listen_fd);
+        signal(SIGCHLD, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+#ifdef __linux__
+        if (prctl(PR_SET_PDEATHSIG, SIGTERM) < 0)
+            _exit(1);
+#endif
+        if (getppid() != parent)
+            _exit(1);
+        tracking_config = config;
+        load_calibration(config);
+        _exit(mic_tracking_main(tracking_socket, config->capture_bin));
+    }
+    return pid;
+}
+
+/* This worker forwards only already-captured audio. A muted or missing
+ * tracker must never trigger a fallback open of the hardware. */
+static void relay_tracking(int client_fd, unsigned long id, int mono,
+                           const char *header, size_t header_size)
+{
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    const char *cmd = mono ?
+        "{\"v\":1,\"id\":1,\"cmd\":\"subscribe_mono\",\"args\":{}}\n" :
+        "{\"v\":1,\"id\":1,\"cmd\":\"subscribe_raw\",\"args\":{}}\n";
+    char buffer[8192];
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int started = 0;
+
+    if (fd < 0)
+        goto done;
+    memcpy(addr.sun_path, tracking_socket, strlen(tracking_socket) + 1);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
+        write_all(fd, cmd, strlen(cmd)) < 0 ||
+        fcntl(client_fd, F_SETFL, O_NONBLOCK) < 0)
+        goto done;
+    for (;;) {
+        struct pollfd fds[] = {{fd, POLLIN, 0}, {client_fd, POLLIN, 0}};
+        ssize_t n;
+
+        if (poll(fds, 2, 3000) <= 0 || fds[1].revents || fds[0].revents != POLLIN)
+            break;
+        n = read(fd, buffer, sizeof(buffer));
+        if (n <= 0 || !capture_permitted())
+            break;
+        if (!started) {
+            started = 1;
+            if (write_all(client_fd, header, header_size) < 0)
+                break;
+        }
+        if (write_all(client_fd, buffer, (size_t)n) < 0)
+            break;
+    }
+done:
+    if (fd >= 0)
+        close(fd);
+    if (!started) {
+        int n = le_adapter_respond_err(buffer, sizeof(buffer), id,
+                                       "microphone capture unavailable");
+        if (n > 0)
+            (void)write_all(client_fd, buffer, (size_t)n);
+    }
+}
+#endif
+
 /*
  * Streams calibrated mono audio. The OK header is the only success signal a
  * client gets, so it is written once tinycap has delivered its first period.
@@ -936,20 +1097,12 @@ static int relay_capture_mono(int client_fd, unsigned long id,
                               const char *header, size_t header_size,
                               const struct micd_config *config)
 {
-    static const uint8_t identity_map[LE_VOICE_LOGICAL_CHANNELS] =
-        {0, 1, 2, 3, 4, 5, 6};
-    static struct le_beamformer beamformer;
-    struct le_voice_calibration calibration;
-    struct le_voice_highpass highpass;
     unsigned char input[LE_VOICE_RAW_FRAME_BYTES * 256];
     int16_t output[256];
-    int miccal[LE_VOICE_LOGICAL_CHANNELS];
     size_t pending = 0;
     int pipe_fds[2];
     pid_t capture;
     ssize_t count = 0;
-    unsigned int digital_gain = digital_gain_from_environment();
-    unsigned int mix_mask = LE_BEAM_DEFAULT_MIC_MASK;
     int result = -1;
 
     if (pipe(pipe_fds) < 0)
@@ -966,20 +1119,14 @@ static int relay_capture_mono(int client_fd, unsigned long id,
      * This pinned tinycap treats "--" as a raw-stdout transport, so the
      * first byte read here is microphone PCM rather than a WAV header.
      */
-    (void)read_miccal(config->idme_dir, config->dt_idme_dir, miccal);
-    le_voice_calibration_init(
-        &calibration, miccal, identity_map,
-        LE_VOICE_CALIBRATION_DIRECT_Q14);
-    if (le_beamformer_init(&beamformer, beam_mic_mask(),
-                           LE_BEAM_DEFAULT_BEAMS) < 0) {
+    load_calibration(config);
+    if (mono_init() < 0) {
         close(pipe_fds[0]);
         kill(capture, SIGTERM);
         while (waitpid(capture, NULL, 0) < 0 && errno == EINTR)
             ;
         return -1;
     }
-    le_voice_highpass_init(&highpass);
-    mix_mask = beam_mic_mask();
 
     count = read(pipe_fds[0], input, sizeof(input));
     if (count <= 0) {
@@ -997,30 +1144,7 @@ static int relay_capture_mono(int client_fd, unsigned long id,
             size_t consumed = frames * LE_VOICE_RAW_FRAME_BYTES;
 
             if (frames > 0) {
-                size_t frame;
-
-                for (frame = 0; frame < frames; ++frame) {
-                    int16_t logical[LE_VOICE_LOGICAL_CHANNELS];
-
-                    le_voice_decode_calibrated(
-                        input + frame * LE_VOICE_RAW_FRAME_BYTES,
-                        &calibration, logical);
-                    /* The beamformer runs in every mode, so its selection
-                       and beam view stay warm; the mode only picks the
-                       output. */
-                    unsigned int mode = current_mix_mode();
-                    int16_t mixed = le_beamformer_sample(&beamformer, logical);
-
-                    if (mode == LE_MIC_MIX_AVERAGE)
-                        mixed = le_mic_mix_average(logical, mix_mask);
-                    else if (mode == LE_MIC_MIX_SINGLE)
-                        mixed = le_mic_mix_single(logical, mix_mask,
-                                                  current_mix_lane());
-                    output[frame] = le_voice_highpass_sample(&highpass, mixed);
-                    if (beamformer.fill == 0)
-                        beam_view_publish(&beamformer);
-                }
-                apply_digital_gain(output, frames, digital_gain);
+                mono_process(input, frames, output);
                 if (write_all(client_fd, output,
                               frames * sizeof(output[0])) < 0)
                     break;
@@ -1077,6 +1201,11 @@ static void run_stream_worker(int client_fd, unsigned long id, int channel,
     else
         n = -1;
     if (n > 0) {
+#ifdef LE_MIC_TRACKING
+        if (tracking_socket)
+            relay_tracking(client_fd, id, calibrated_mono, response, (size_t)n);
+        else
+#endif
         if (calibrated_mono) {
             /* relay_capture_mono sends this header once capture has started. */
             (void)relay_capture_mono(client_fd, id, response, (size_t)n,
@@ -1110,6 +1239,8 @@ int main(int argc, char **argv)
         "/sbin/tinymix"
     };
     pid_t stream_worker = -1;
+    pid_t tracker = -1;
+    int result_code = 0;
     int capture_configured = 0;
     int listen_fd;
     int i;
@@ -1120,6 +1251,13 @@ int main(int argc, char **argv)
             continue;
         } else if (!strcmp(argv[i], "--socket") && i + 1 < argc) {
             config.socket_path = argv[++i];
+#ifdef LE_MIC_TRACKING
+        } else if (!strcmp(argv[i], "--tracking-socket") && i + 1 < argc) {
+            tracking_socket = argv[++i];
+            if (!*tracking_socket ||
+                strlen(tracking_socket) >= sizeof(((struct sockaddr_un *)0)->sun_path))
+                return 2;
+#endif
         } else if (!strcmp(argv[i], "--idme-dir") && i + 1 < argc) {
             config.idme_dir = argv[++i];
         } else if (!strcmp(argv[i], "--dt-idme-dir") && i + 1 < argc) {
@@ -1137,6 +1275,9 @@ int main(int argc, char **argv)
             continue;
         } else {
             fprintf(stderr, "Usage: %s [--foreground] [--socket PATH] "
+#ifdef LE_MIC_TRACKING
+                    "[--tracking-socket PATH] "
+#endif
                     "[--idme-dir DIR] [--pcm-path PATH] "
                     "[--dt-idme-dir DIR] "
                     "[--capture-bin PATH] [--mixer-bin PATH]\n", argv[0]);
@@ -1172,6 +1313,17 @@ int main(int argc, char **argv)
         le_log_perr("unable to listen on %s", config.socket_path);
         return 1;
     }
+#ifdef LE_MIC_TRACKING
+    if (tracking_socket) {
+        if (!beam_view || !capture_configured ||
+            (tracker = start_tracking(&config, listen_fd)) < 0) {
+            le_log_error("unable to start microphone tracking");
+            close(listen_fd);
+            unlink(config.socket_path);
+            return 1;
+        }
+    }
+#endif
     le_log_info("microphone daemon listening on %s (capture idle)",
                 config.socket_path);
 
@@ -1184,13 +1336,18 @@ int main(int argc, char **argv)
         char *args = NULL;
         unsigned long id = 0;
 
-        if (child_changed || stream_worker > 0) {
+        if (tracker > 0 && waitpid(tracker, NULL, WNOHANG) == tracker) {
+            tracker = -1;
+            le_log_error("microphone tracking stopped unexpectedly");
+            result_code = 1;
+            break;
+        }
+        if (stream_worker > 0) {
             int child_status;
             pid_t result = waitpid(stream_worker, &child_status, WNOHANG);
-            child_changed = 0;
             if (result == stream_worker) {
                 /* A worker that died mid-write must not leave stale beams. */
-                if (beam_view) {
+                if (tracker < 0 && beam_view) {
                     beam_view->running = 0;
                     beam_view->seq = (beam_view->seq + 1U) & ~1U;
                 }
@@ -1216,7 +1373,7 @@ int main(int argc, char **argv)
 
         if (!strcmp(command, "status")) {
             if (format_status(status, sizeof(status), &config,
-                              stream_worker > 0,
+                              tracker > 0 ? beam_view->running : stream_worker > 0,
                               capture_configured) < 0)
                 (void)respond(client_fd, id, 0, "status unavailable");
             else
@@ -1283,7 +1440,8 @@ int main(int argc, char **argv)
                 close(client_fd);
                 continue;
             }
-            capture_configured = configure_capture_path(&config) == 0;
+            if (tracker < 0)
+                capture_configured = configure_capture_path(&config) == 0;
             if (!capture_configured) {
                 (void)respond(client_fd, id, 0,
                               "microphone mixer configuration failed");
@@ -1299,6 +1457,8 @@ int main(int argc, char **argv)
             }
             if (worker == 0) {
                 close(listen_fd);
+                if (tracker > 0)
+                    signal(SIGTERM, SIG_DFL);
                 run_stream_worker(client_fd, id, channel, 0, &config);
                 _exit(0);
             }
@@ -1319,7 +1479,8 @@ int main(int argc, char **argv)
                 close(client_fd);
                 continue;
             }
-            capture_configured = configure_capture_path(&config) == 0;
+            if (tracker < 0)
+                capture_configured = configure_capture_path(&config) == 0;
             if (!capture_configured) {
                 (void)respond(client_fd, id, 0,
                               "microphone mixer configuration failed");
@@ -1335,6 +1496,8 @@ int main(int argc, char **argv)
             }
             if (worker == 0) {
                 close(listen_fd);
+                if (tracker > 0)
+                    signal(SIGTERM, SIG_DFL);
                 run_stream_worker(client_fd, id, 0, 1, &config);
                 _exit(0);
             }
@@ -1356,8 +1519,13 @@ int main(int argc, char **argv)
         while (waitpid(stream_worker, NULL, 0) < 0 && errno == EINTR)
             ;
     }
+    if (tracker > 0) {
+        kill(tracker, SIGTERM);
+        while (waitpid(tracker, NULL, 0) < 0 && errno == EINTR)
+            ;
+    }
     close(listen_fd);
     unlink(config.socket_path);
     le_log_info("microphone daemon stopped");
-    return 0;
+    return result_code;
 }

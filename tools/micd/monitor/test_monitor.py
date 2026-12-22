@@ -1,0 +1,385 @@
+"""Transport and loopback tests. No USB or microphone access."""
+from contextlib import closing
+import http.client
+import json
+from pathlib import Path
+import select
+import socket
+import struct
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+from . import feed
+
+
+def listener(sample, ids=(41,)):
+    head = struct.pack('<Q11i4x', sample, 1, len(ids), *ids, *([0]*(4-len(ids))),
+                       *([120]*4), sample//256)
+    return head+b''.join(bytes([k])*512 for k in range(1, 7))
+
+
+def decode(block):
+    n, size = struct.unpack_from('<II', block)
+    assert len(block) == 8+n+size
+    return json.loads(block[8:8+n]), [block[i:i+512] for i in range(8+n, len(block), 512)]
+
+
+class Monitor(unittest.TestCase):
+    def test_tracking_profile_with_unassigned_wake(self):
+        # Exercise the four streams together. An unassigned wake must leave
+        # the agent on the calibrated centre even with an active track.
+        path = '/run/libreecho/hybrid.x12Abc/ears.sock'
+        ack = b'{"ok":true}\n'
+        wake = dict(event='wake_detected', data=dict(detection_sample=0, source_id=0,
+                                                   azimuth_deg=-1, model='alexa_v0.1'))
+        header = dict(type='audio', sample=0, raw_bytes=6912, samples=256,
+                      sources=[dict(id=41, snr_db=6.2, held=False)])
+        streams = {
+            (feed.WAKE, 'subscribe'): ack + json.dumps(wake).encode() + b'\n',
+            (feed.WAKE, 'stream_audio'): ack + struct.pack('<IHHQII', 0x3153564c, 1, 0, 0, 256, 0)
+                                        + bytes([1])*512,
+            (path, 'stream_sources'): json.dumps(header).encode() + b'\n'
+                                      + bytes([8])*6912 + bytes([3])*512,
+            (path, 'subscribe_listener'): b''.join(listener(i*256) for i in range(4)),
+        }
+
+        def connect(stack, target, command):
+            incoming, outgoing = socket.socketpair()
+            stack.enter_context(incoming)
+            stack.enter_context(outgoing)
+            outgoing.settimeout(1)
+            outgoing.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32768)
+            outgoing.sendall(streams.pop((target, command)))
+            return incoming
+
+        with patch.object(subprocess, 'check_output', return_value=path+'\n'), \
+                patch.object(feed, 'open_stream', connect), closing(feed.live(lambda: False)) as packets:
+            meta, audio = decode(next(packets))
+        self.assertFalse(streams)
+        self.assertEqual(meta['wakes'], [[0, 0, -1, False]])
+        self.assertEqual(meta['sources'][0]['id'], 41)
+        self.assertEqual(audio[3], audio[0])
+        self.assertNotEqual(audio[3], audio[2])
+        self.assertEqual(audio[4:], [bytes([8])*512]*7)
+
+    def test_fragmented_streams_with_different_start_samples(self):
+        sync = feed.Align()
+        mic = b''.join(bytes([10, k, k+1]) for k in range(9))
+        header = dict(type='audio', sample=256, raw_bytes=6912, samples=256,
+                      sources=[dict(id=41, snr_db=6.2, held=True)])
+        wire = (b'{"type":"source_added","sample":256,"id":41}\n'
+                + json.dumps(header).encode()+b'\n'+mic*256+bytes([3])*512)
+        buf = bytearray()
+        for i in range(0, len(wire), 67):
+            buf.extend(wire[i:i+67])
+            sync.accept('raw', buf)
+        agent = struct.pack('<IHHQII', 0x3153564c, 1, 0, 25600, 256, 0)+bytes([29])*512
+        sync.accept('agent', bytearray(agent))
+        wake = dict(event='wake_detected', data=dict(detection_sample=25600, source_id=41,
+                                                    azimuth_deg=120, model='alexa_v0.1'))
+        sync.accept('wake', bytearray(json.dumps(wake).encode()+b'\n'))
+        sync.accept('ears', bytearray(b''.join(listener(25600+i*256) for i in range(4))))
+        meta, audio = decode(next(sync.render()))
+        self.assertEqual(meta['sample'], 25600)
+        self.assertEqual(meta['bearing'], 101)  # discovery arrives one hop later
+        self.assertEqual(meta['sources'][0], dict(id=41, angle=120, held=True, snr=6.2))
+        self.assertEqual(meta['wakes'], [[25600, 41, 120, False]])
+        self.assertEqual(audio[:4], [bytes([k])*512 for k in (1, 2, 3, 29)])
+        self.assertEqual(audio[4:], [bytes([k, k+1])*256 for k in range(7)])
+
+    def test_discovery_alignment_and_reused_slot(self):
+        sync = feed.Align()
+        frames = []
+        for i in range(5):
+            frame = bytearray(listener(i*256, (7 if i == 0 else 10,)))
+            frame[568:1080] = bytes([i])*512
+            frames.append(frame)
+        sync.accept('ears', bytearray(b''.join(frames)))
+        (first, a), (second, b) = map(decode, sync.render())
+        self.assertEqual((first['sources'][0]['id'], second['sources'][0]['id']), (7, 10))
+        self.assertEqual(a[1], bytes([1])*512)
+        self.assertEqual(b[1], bytes([2])*512)
+        self.assertNotIn('raw', first)
+        self.assertNotIn('agent', first)
+
+    def test_gap_or_duplicate_speaker_stops_session(self):
+        with self.assertRaises(ValueError):
+            feed.Align().accept('ears', bytearray(listener(0)+listener(512)))
+        with self.assertRaises(ValueError):
+            feed.unpack_listener(listener(0, (42, 42)))
+
+    def test_browser_beam_gain_and_replay(self):
+        # Run the actual browser model without a DOM or a device.
+        app = Path(__file__).with_name('monitor.js').read_text()
+        checks = """
+import assert from 'node:assert/strict';
+for (const hz of [500,1000,2000,3000,4000]) {
+  const weights=sourceWeights(hz,355,[{angle:130},{angle:250}]);
+  assert(Math.abs(response(weights,hz,355))<1e-6);
+  assert(Math.abs(response(weights,hz,-5))<1e-6);
+  assert(response(weights,hz,130)<-8);
+  assert.deepEqual(sourceWeights(hz,355,[{angle:10}]),sourceWeights(hz,355,[]));
+}
+// A coherent 2 kHz interferer at 260 degrees, followed by silence.
+const pcm=new Map();
+for(const [m,a] of [150,210,270,330,30,90,null].entries()) {
+  const delay=a===null?0:.036/343*Math.cos((260-a)*Math.PI/180);
+  pcm.set('mic'+m,Int16Array.from({length:256},(_,i)=>
+    Math.round(9000*Math.cos(2*Math.PI*2000*(i/16000+delay)))));
+}
+const input={raw:true,pcm},history=new Background();
+assert.equal(history.update(60,undefined,input),null);
+let past;
+for(let t=61;t<=80;t++) past=history.update(t,input,input);
+const copy=past[2].slice();
+const focus=discoveryWeights(2000,40,past[2]);
+assert(Math.abs(response(focus,2000,40))<1e-6);
+assert(response(focus,2000,260)<-45);
+for(const channel of pcm.values()) channel.fill(0);
+for(let t=81;t<=96;t++) history.update(t,input,input);
+assert.deepEqual(past[2],copy);
+assert.equal(history.update(97,input,undefined),null);
+"""
+        subprocess.run(['node', '--input-type=module'], input=app+checks, text=True,
+                       check=True, timeout=10)
+
+    def test_agent_feed_matches_audio_independently_of_wake(self):
+        app = Path(__file__).with_name('monitor.js').read_text()
+        checks = """
+import assert from 'node:assert/strict';
+const signals=new Map([['center', new Int16Array(256).fill(9)],
+                       [33,new Int16Array(256).fill(7)],
+                       [44,new Int16Array(256).fill(7)]]);
+const tracks=[{id:33,held:true},{id:44,held:false}];
+signals.get(44)[255]=12;
+assert.equal(agentRoute(signals,tracks).key,null);
+signals.set('agent',signals.get('center').slice());
+assert.equal(agentRoute(signals,tracks).key,'center');
+signals.set('agent',signals.get(44).slice());
+assert.equal(agentRoute(signals,tracks).key,44);
+assert.equal(agentRoute(signals,[tracks[0]]).key,null);
+signals.get(33)[255]=12;
+assert.equal(agentRoute(signals,tracks).key,null);
+signals.set('agent',new Int16Array(256));
+signals.get('center').fill(0);
+assert.equal(agentRoute(signals,tracks).key,null);
+assert.deepEqual(wakeLabel({button:false,id:0,angle:12}),'Unassigned · 012°');
+assert.equal(wakeLabel({button:true,id:0,angle:-1}),'Button · no speaker assigned');
+wakes=[{n:40,id:33,angle:120},{n:500,id:0,angle:130}];
+assert.equal(wakeSource(39),null);
+assert.equal(wakeSource(50),33);
+assert.equal(wakeSource(360),null);
+assert.equal(lastWake(450).id,33);
+assert.equal(wakeSource(500),null);
+"""
+        subprocess.run(['node', '--input-type=module'], input=app+checks, text=True,
+                       check=True, timeout=10)
+
+    def test_hold_step_replay_and_end_of_capture(self):
+        app = Path(__file__).with_name('monitor.js').read_text()
+        checks = """
+import assert from 'node:assert/strict';
+// Drive the real receiver and player with a synthetic clock, without
+// a canvas, USB connection or speaker.
+const controls=new Map();
+globalThis.document={getElementById(id){
+  if (!controls.has(id)) controls.set(id,{classList:{add(){},remove(){}},lastElementChild:{}});
+  return controls.get(id);
+}};
+draw=()=>{};
+const packet=new Int16Array(hop*2);
+function push(i) {
+  packet[hop]=i;
+  ingest({sample:i*hop,wakes:i===100?[[100*hop,42,45,false]]:[],sources:[]},packet.slice());
+}
+for(let i=0;i<capacity;i++) push(i);
+pauseAt(playhead());
+const pinned=playhead();
+push(capacity);
+assert.equal(playhead(),pinned);
+assert.equal(at(Math.floor(playhead())).pcm.get('discovery')[0],capacity-1);
+assert.equal(oldest(),1);
+assert.equal(timecode(end),'01:00.016');
+const request=connection=new AbortController();
+stopCapture();
+assert(request.signal.aborted);
+assert.equal(connection,null);
+assert.equal(playhead(),pinned);
+assert.equal(lastWake(playhead()).id,42);
+assert.equal(windowSize(),capacity);
+
+seek(oldest());
+stepBy(-1);
+assert.equal(playhead(),oldest());
+for(let i=1;i<=100;i++) {
+  stepBy(1);
+  assert.equal((playhead()-oldest())*hop,i*1600);
+}
+for(let i=0;i<100;i++) stepBy(-1);
+assert.equal(playhead(),oldest());
+skip(5);
+assert.equal((playhead()-oldest())*hop,80000);
+seek(end);
+stepBy(1);
+assert.equal(playhead(),end);
+assert.equal(live,false);
+
+// Starting 100 ms before the end must skip the first 192 samples of
+// the first hop. No old samples can spill into a new live session.
+const chunks=[];
+ctx={currentTime:0,async resume(){},
+  createBuffer(_,count){return {getChannelData:()=>new Float32Array(count)}},
+  createBufferSource(){return {playbackRate:{},connect(){},disconnect(){},stop(){},
+    start(when,offset){chunks.push({when,offset})}}}
+};
+stepBy(-1);
+await togglePlay();
+assert.equal(chunks[0].offset*rate,192);
+assert(Math.abs(chunks[0].when-.025)<1e-8);
+ctx.currentTime=.075;
+assert.equal((end-playhead())*hop,800);
+pumpAudio();
+assert.equal(listening,true);
+ctx.currentTime=.126;
+pumpAudio();
+assert.equal(listening,false);
+assert.equal(playhead(),end);
+assert.equal(live,false);
+assert.equal(nodes.length,0);
+await togglePlay();
+assert.equal(playhead(),oldest());
+ctx.currentTime+=.525;
+stepBy(-1);
+assert.equal((playhead()-oldest())*hop,6400);
+assert.equal(listening,false);
+assert.equal(nodes.length,0);
+"""
+        subprocess.run(['node', '--input-type=module'], input=app+checks, text=True,
+                       check=True, timeout=10)
+
+    def test_zoom_sample_boundaries_loop_clock_and_source_switch(self):
+        app = Path(__file__).with_name('monitor.js').read_text()
+        checks = """
+import assert from 'node:assert/strict';
+globalThis.document={getElementById:()=>({})};
+draw=()=>{};
+const played=[];
+ctx={currentTime:0,async resume(){},
+  createBuffer(_,samples,hz){
+    assert.equal(hz,16000);
+    const data=new Float32Array(samples);
+    return {getChannelData:()=>data};
+  },
+  createBufferSource(){
+    return {playbackRate:{},connect(){},disconnect(){},stop(){this.done=true},
+            start(when,offset){this.when=when;this.offset=offset;played.push(this)}};
+  }
+};
+running=true;
+for(let i=0;i<80;i++) {
+  const data=Int16Array.from({length:hop*3},(_,j)=>i*hop+j%hop+1);
+  data.fill(-4321,hop*2);
+  ingest({sample:i*hop,wakes:[],sources:[{id:i===6?41:42}]},data);
+}
+pauseAt(12);
+zoomBy(.5);
+assert.deepEqual(timelineWindow(),{left:0,size:40});
+zoomTo(1,12);
+assert.equal(timelineWindow().size*step,.1);
+seek(end-1);
+const view=timelineWindow();
+assert.equal(view.left+view.size,end);
+zoomTo(0,0);
+assert.equal(zoomSpan,0);
+assert.equal(detailLevel('center',290,291)*32768,291);
+assert.equal(detailLevel(42,6*hop,7*hop),null);
+assert.equal(selection(-3,-1),null);
+assert.equal(selection(4,4).b-selection(4,4).a,minLoop);
+
+// Neither edge is hop-aligned. Reverse drag, play across multiple
+// wraps and switch to a source whose track ID vanishes for one hop.
+loop=selection(2147/hop,307/hop);
+assert.deepEqual(loop,{a:307/hop,b:2147/hop});
+seek(loop.a);
+setSpeed(.5);
+await togglePlay();
+const original=played.at(-1);
+assert(original.loop);
+assert.equal(original.playbackRate.value,.5);
+const data=original.buffer.getChannelData(0);
+assert.equal(data.length,1840);
+assert.equal(data[0]*32768,308);
+assert.equal(data.at(-1)*32768,2147);
+ctx.currentTime=(1840*5+623)/(16000*.5);
+pumpAudio();
+assert.equal(played.length,1);
+assert.equal((playhead()-loop.a)*hop,623);
+choose(42);
+assert(original.done);
+const source=played.at(-1);
+assert.equal(source.offset*rate,623);
+const track=source.buffer.getChannelData(0);
+assert.equal(track[0]*32768,-4321);
+assert.equal(track[6*hop-307],0);
+assert.equal(track[7*hop-307]*32768,-4321);
+assert.equal(track.length,data.length);
+setSpeed(.25);
+assert.equal(played.at(-1).offset*rate,623);
+ctx.currentTime+=.1;
+assert.equal((playhead()-loop.a)*hop,1023);
+clearLoop();
+assert.equal(playhead()*hop,307+1023);
+assert.equal(played.at(-1).loop,false);
+assert.equal(played.at(-1).playbackRate.value,.25);
+ctx.currentTime+=.125;
+assert.equal(playhead()*hop,307+1423);
+// At quarter speed the unplayed prefix of a partial hop can exceed
+// the scheduling lead. The first actual sample must still start on time.
+seek(10.75);
+assert.equal(played.at(-1).offset*rate,192);
+assert(Math.abs(played.at(-1).when-ctx.currentTime-.025)<1e-8);
+assert(listening);
+goLive();
+assert(live && speed===1);
+pauseAt(0);
+loop=selection(0,50);
+await togglePlay();
+// Simulate filling the entire ring, then overwrite the first selected hop.
+end=capacity;
+ingest({sample:end*hop,wakes:[],sources:[]},new Int16Array(hop*2));
+assert(!loop && !listening && expired);
+assert.equal(nodes.length,0);
+"""
+        subprocess.run(['node', '--input-type=module'], input=app+checks, text=True,
+                       check=True, timeout=10)
+
+    def test_browser_origin_and_demo_feed(self):
+        with subprocess.Popen([sys.executable, '-B', str(Path(__file__).parent), '--port', '0',
+                               '--demo', '--minutes', '1'], stdout=subprocess.PIPE) as server:
+            try:
+                self.assertTrue(select.select([server.stdout], [], [], 5)[0])
+                host = server.stdout.readline().decode().split('http://')[1].split('/')[0]
+                for method, path, headers, expected in (
+                        ('GET', '/', {}, 200), ('GET', '/feed', {}, 404),
+                        ('GET', '/feed.py', {}, 404), ('GET', '/', {'Host': 'elsewhere'}, 403),
+                        ('POST', '/feed', {}, 403),
+                        ('POST', '/feed', {'X-Dot-Monitor': '1', 'Origin': 'https://elsewhere'}, 403),
+                        ('POST', '/feed', {'X-Dot-Monitor': '1', 'Origin': 'http://'+host}, 200)):
+                    conn = http.client.HTTPConnection(host, timeout=3)
+                    try:
+                        conn.request(method, path, headers=headers)
+                        with conn.getresponse() as response:
+                            self.assertEqual(response.status, expected)
+                            if expected == 200 and method == 'POST':
+                                self.assertEqual(response.getheader('Cache-Control'), 'no-store')
+                                self.assertEqual(response.getheader('X-Input'), 'demo')
+                                head = response.read(8)
+                                meta, audio = decode(head+response.read(sum(struct.unpack('<II', head))))
+                                self.assertEqual(len(audio), len(meta['sources'])+10)
+                    finally:
+                        conn.close()
+            finally:
+                server.terminate()
+                server.wait(timeout=5)

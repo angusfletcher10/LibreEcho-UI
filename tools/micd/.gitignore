@@ -1,0 +1,5 @@
+/build/
+/sessions/
+__pycache__/
+*.wav
+*.raw

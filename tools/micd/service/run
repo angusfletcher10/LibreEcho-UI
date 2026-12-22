@@ -1,0 +1,140 @@
+#!/bin/sh
+# Foreground service for LibreEcho's local supervisor on a Gen 2 Dot.
+set -eu
+umask 077
+unset ARGS DAEMON PIDFILE LOGFILE SOCKET
+base=$PWD
+stock=/etc/init.d/libreecho-waked.init
+socket=/run/libreecho/wakeword.sock
+models=/run/libreecho/features/wakeword/root/usr/local/share/libreecho/openwakeword
+pcm=/proc/asound/card0/pcm24c/sub0/status
+mic_init=/etc/init.d/libreecho-micd.init
+mic_stock=/usr/local/sbin/libreecho-micd
+mic_local=$base/libreecho-micd
+mic_pid=/var/run/libreecho-micd.pid
+mic_sock=/run/libreecho/mic.sock
+led_init=/etc/init.d/libreecho-ledd.init
+led_stock=/usr/local/sbin/libreecho-ledd
+led_local=$base/libreecho-ledd
+led_pid=/var/run/libreecho-ledd.pid
+led_sock=/run/libreecho/led.sock
+owner() {
+    p=$(cat "$1" 2>/dev/null) || return 1
+    case "$p" in ''|*[!0-9]*) return 1;; esac
+    test "$(readlink "/proc/$p/exe")" = "$2"
+}
+grep -qx 'target_id=biscuit' /etc/libreecho/target
+grep -qx 'source_commit=4f4026689c78df305fc32c9a67ac84bd551c3f40' /usr/local/share/libreecho/ui-manifest.txt
+test -x /sbin/tinycap
+test -S /run/libreecho/audio.sock
+test -r "$pcm"
+for name in libreecho-micd libreecho-ringd libreecho-waked libreecho-ledd runtime/ld-musl-armhf.so.1; do test -x "$name"; done
+sha256sum -c files.sha256 >/dev/null
+
+# An interrupted handoff can leave a local micd with a stale tracking
+# socket. Return it to stock before attaching the installed wake service.
+if owner "$mic_pid" "$mic_local"; then
+    timeout 25 sh "$base/restore-stock" 0 0 1
+elif ! test -S "$mic_sock" || ! timeout 5 "$mic_init" status >/dev/null; then
+    timeout 8 "$mic_init" start
+fi
+if ! test -S "$led_sock" || ! timeout 5 "$led_init" status >/dev/null; then
+    timeout 8 "$led_init" start
+fi
+if ! test -S "$socket" || ! timeout 5 "$stock" status >/dev/null; then
+    timeout 10 "$stock" start
+fi
+for i in $(seq 1 40); do
+    if test -S "$socket" && test -S "$led_sock" && test -S "$mic_sock"; then break; fi
+    sleep .1
+done
+test -S "$led_sock"
+test -S "$mic_sock"
+owner "$mic_pid" "$mic_stock"
+test -S "$socket"
+timeout 5 "$stock" status >/dev/null
+(cd "$models" && sha256sum -c "$base/models.sha256" >/dev/null)
+
+led_restore=0
+mic_restore=0
+work=$(mktemp -d /run/libreecho/hybrid.XXXXXX)
+restore=0
+ring=
+wake=
+cleanup() {
+    trap - EXIT
+    trap - INT TERM HUP
+    for pid in $wake $ring; do kill "$pid" 2>/dev/null || true; done
+    for pid in $wake $ring; do wait "$pid" 2>/dev/null || true; done
+    # Finish returning the hardware to stock even if the supervisor
+    # has already reaped the service wrapper and ends its process group.
+    setsid timeout -k 2 58 sh "$base/restore-stock" "$led_restore" "$restore" "$mic_restore" ||
+        echo "Stock handoff failed"
+    rmdir "$work" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 0' INT TERM HUP
+./libreecho-ringd --socket "$work/ring.sock" &
+ring=$!
+for i in $(seq 1 20); do
+    if test -S "$work/ring.sock"; then break; fi
+    sleep .05
+done
+test -S "$work/ring.sock"
+
+if owner "$led_pid" "$led_stock"; then
+    led_restore=1
+    timeout 9 "$led_init" stop
+    test ! -e "$led_sock"
+    test ! -s "$led_pid"
+    DAEMON="$led_local" timeout 8 "$led_init" start
+    for i in $(seq 1 40); do
+        if test -S "$led_sock" && owner "$led_pid" "$led_local"; then break; fi
+        sleep .05
+    done
+fi
+owner "$led_pid" "$led_local"
+led_restore=1
+led=$(cat "$led_pid")
+test -S "$led_sock"
+
+# Keep the verified model mount in use across waked.init's best-effort
+# unmount. Release the stock wake consumer before its capture provider.
+restore=1
+(cd "$models" && timeout 10 "$stock" stop)
+test ! -e "$socket"
+mic_restore=1
+owner "$mic_pid" "$mic_stock"
+timeout 10 "$mic_init" stop
+test ! -s "$mic_pid"
+test ! -e "$mic_sock"
+for i in $(seq 1 20); do
+    if grep -q '^closed' "$pcm"; then break; fi
+    sleep .05
+done
+grep -q '^closed' "$pcm"
+
+# Use the installed init script so gain, capture mux and PID supervision
+# stay intact. One micd serves standard commands and the private stream.
+DAEMON="$mic_local" ARGS="--foreground --socket $mic_sock --tracking-socket $work/ears.sock" \
+    timeout 8 "$mic_init" start
+for i in $(seq 1 40); do
+    if test -S "$mic_sock" && test -S "$work/ears.sock" && owner "$mic_pid" "$mic_local"; then break; fi
+    sleep .05
+done
+test -S "$mic_sock"
+test -S "$work/ears.sock"
+owner "$mic_pid" "$mic_local"
+mic=$(cat "$mic_pid")
+runtime/ld-musl-armhf.so.1 --library-path "$base/runtime" "$base/libreecho-waked" \
+    --models "$models" --runtime "$base/runtime/libonnxruntime.so.1" \
+    --mode hybrid --socket "$work/ears.sock" --ring "$work/ring.sock" \
+    --libreecho "$socket" >/dev/null &
+wake=$!
+while kill -0 "$wake" && kill -0 "$mic" && kill -0 "$ring" && kill -0 "$led"; do
+    # An external restart of stock takes precedence.
+    if test -s /var/run/libreecho-waked.pid; then exit 1; fi
+    sleep 1 &
+    wait "$!"
+done
+exit 1

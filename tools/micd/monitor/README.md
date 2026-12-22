@@ -1,0 +1,165 @@
+# Dot Monitor
+
+A Mac browser console for the [hybrid Dot listener](../README.md#run-as-the-dot-listener).
+It attaches over USB to the existing audio session and leaves wake detection running.
+The monitor connects to the private `ears.sock` from tracking-enabled
+`libreecho-micd` for sources and raw audio, and to `wakeword.sock` for
+events and the agent feed. It does not open another capture device or
+change the mix on `mic.sock`.
+
+## Start
+
+Connect a single second-generation Dot with its USB data cable. The hybrid
+listener must be running, the microphone unmuted and USB debugging available.
+The Mac needs Python 3.10 or newer, Android platform tools (`adb`) and a recent
+Chrome or Safari. No package downloads are needed.
+
+Double-click **Start Dot Monitor.command** or, from `tools/micd`, run
+
+```sh
+python3 -B monitor --open
+```
+
+The default address is [127.0.0.1:8765](http://127.0.0.1:8765/). The launcher
+uses a free port. The server exits after two hours. Use `--minutes 30` to change
+that limit or Ctrl+C in Terminal to stop it early. For synthetic tones and
+moving test sources without a device, run
+
+```sh
+python3 -B monitor --demo --port 0 --open
+```
+
+## Listen and compare
+
+1. Choose headphones under **Control Center → Sound** on the Mac. Begin at
+   low volume. No audio plays until you select **Listen**. The gain slider
+   adjusts the local monitor only.
+2. Click a point on the map or a row in **Streams**. Discovery is the
+   background-suppressed beam. Center mic is the calibrated reference.
+   Agent feed is the indexed mono audio offered to LibreEcho. Numbered
+   sources are isolated tracks, not identified people. RMS is the current
+   level in dBFS. SNR is the Dot's estimate.
+3. Choose **Raw mics** for the six outer microphones and the center mic
+   before calibration. UI mic 1 corresponds to lane 0. Bearings increase
+   clockwise from the configured array zero. Radius doesn't measure distance.
+4. Drag or click the timeline, then switch sources at that instant. The
+   waveform shows the selected stream over a gray center reference. Thin
+   colored bars mark when each source was tracked. Click a bar to revisit
+   a source that has disappeared. Amber diamonds mark wake or button events.
+   Click one to start about a second before the event.
+5. Press Space to play or pause, M to mute and L to return to live.
+   An absent track stays silent even if the array has reassigned its slot.
+
+## Inspect a moment
+
+**Pause view** holds the map, meters and playhead and pauses headphone
+audio. Capture continues. The last minute rolls forward, so an older
+moment will eventually leave the buffer. **Go live** returns to the feed.
+
+**Stop capture** closes this tab’s subscription and holds up to 60 seconds
+of synchronized audio, directions and wake events in memory. It also pauses
+playback wherever you were looking. Other tabs and the Dot keep running.
+Switch streams, turn on beam patterns or click a wake marker to inspect
+the same recording. **Replay** plays from the beginning when at the end.
+
+| Control | Effect |
+| --- | --- |
+| ← or → | Pause and step back or forward 100 ms |
+| Shift + ← or → | Skip five seconds |
+| Home / End | Jump to the oldest or newest sample |
+| Space | Play or pause headphone audio |
+
+The clock shows elapsed time since the capture began. Each step moves
+1,600 samples at 16 kHz, clamped to the available audio. Map and level
+readings come from the 16 ms frame containing the playhead.
+
+**New capture** asks before replacing the held recording. The power button,
+refreshing or closing the tab clears it. Nothing is saved to disk.
+
+## Compare a loop across streams
+
+1. Press **Stop capture** to keep a passage for as long as this tab stays
+   open. During live capture the footer counts down to the oldest selected
+   sample rolling out of the buffer. At that point the loop clears and
+   playback pauses.
+2. Use **+** and **−** to zoom around the playhead, down to a 100 ms view.
+   Drag the narrow overview strip below the waveform to navigate. **Fit**
+   or the 0 key restores the full timeline. At high zoom the waveform shows
+   levels calculated from samples inside each bar.
+3. Click **Select loop** and drag in either direction across the waveform.
+   Shift-drag is a shortcut. Drag either mint edge to refine the range and
+   choose **Zoom to loop** to see it up close. The minimum loop is 50 ms.
+4. Press **Play**, then choose other streams or raw microphones. The same
+   interval repeats and the playhead keeps its position when you switch.
+   Use Home to hear the beginning again. **Clear loop** or Esc releases it.
+5. Set **Speed** to 0.75×, 0.5× or 0.25× to slow the audio, directions and
+   meters together. Pitch drops with playback speed. Selecting a slower
+   speed while live rewinds up to five seconds. **Go live** clears the
+   loop and returns to 1×. Capture always runs at the original rate.
+
+## Which stream reached the assistant?
+
+**Agent feed** is the mic audio the Dot offers to the assistant. It does
+not contain the assistant's generated replies. Changing the monitor selection
+affects only your headphones.
+
+- **→ Agent** follows the stream whose 256 samples match the agent feed
+  exactly at the same time. Each 16 ms comparison checks the center and
+  every current source. No badge appears for a missing, unmatched, silent
+  or ambiguous feed. The normal input is the center mic.
+- **Wake** and an amber diamond identify the track reported with “Alexa”
+  for five seconds after detection. A hit on an isolated stream can provide
+  its ID directly. Discovery assigns an ID only when exactly one track is
+  within 20° of the detected bearing. The listener can still wake without
+  an ID. A TV can trigger it too.
+- The agent can use that track for up to five seconds after the decision.
+  A missing ID means the center mic takes over. A hold helps keep the ID
+  alive through pauses but cannot prove which audio the agent receives.
+
+The labels follow the timeline through replay. Hover an amber timeline marker
+for the wake assignment. Track IDs are local to a capture session and don't
+identify people.
+
+## Beam patterns
+
+The mint arrow and **Discovery** readout always follow the bearing reported
+for the displayed audio, including during replay and while monitoring other
+channels. Click the readout to listen to Discovery. The wedges are direction
+cues. Enable **Beam patterns** for frequency-dependent gain contours instead.
+
+Choose 500 Hz, 1, 2, 3 or 4 kHz. Discovery is dashed mint and numbered beams
+use their track colors. Point anywhere on the plot for each beam's estimated
+response at that bearing. D means Discovery. Zero dB is the gain toward a
+beam's assigned direction. The radial scale spans −24 to +6 dB. The numeric
+readout continues down to −60 dB. Individual physical mics have no steered
+pattern.
+
+These are models of the linear stage. The Dot doesn't send its actual weights.
+Source curves use the published directions and suppress other visible sources
+at least 30° away. The device can also exclude stale rivals. Discovery uses
+the reported smoothed bearing and reconstructs the delayed background from
+the raw, uncalibrated mics. Its actual steering can move faster. The browser
+stores the five background estimates with their original audio times. During
+the first second or when raw audio is missing, **D ref** shows the nominal
+delay-and-sum response. Neither the post-filter nor room reflections are
+directly measured by these curves.
+
+## Data and timing
+
+The Mac binds only to 127.0.0.1. The server opens the audio subscriptions on
+demand and uses the standard local ADB server on port 5037. No TCP forward,
+device uploads, cloud calls or recording files are used. Other users or
+programs on the Mac with access to the local server are trusted. Close all
+tabs, disconnect using the power icon, or stop the server when finished.
+Disconnecting clears that tab's history. A gap, hardware mute or USB loss
+ends the current stream. The page retries briefly with playback off.
+
+The 16 kHz PCM16 streams share a 256-sample clock. The monitor accounts for
+one extra hop of lookahead in discovery and aligns the raw subscription
+using matching PCM. A missing feed stays unavailable. Raw taps may take
+a moment to align on a quiet device. USB and browser buffering add roughly
+a quarter second of monitoring delay, plus output-device latency.
+
+Run `make test` in `tools/micd` to check framing, alignment, channel isolation,
+playback timing, beam estimates and local access restrictions with synthetic
+input. The browser tests use Node.js in addition to the native test dependencies.

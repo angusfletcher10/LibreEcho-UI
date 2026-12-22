@@ -1,0 +1,446 @@
+# How microphone tracking works
+
+The experimental tracking mode in [libreecho-micd](../../src/adapter/micd.c)
+finds up to three sound sources and produces a separate audio stream for
+each one. The hybrid `libreecho-waked` listens for “Alexa” and associates
+a detection with a source when possible. `libreecho-ringd` displays the
+directions through `libreecho-ledd`. Playback remains with
+`libreecho-audiod`.
+
+The [microphone lab](../../tools/micd/README.md) contains the build and
+run instructions. [Dot Monitor](../../tools/micd/monitor/README.md) lets
+you listen to the streams over USB. The [evaluation report](../../tools/micd/eval/PAIRED.md)
+records the earlier prototype measurements.
+
+## The three programs
+
+```mermaid
+flowchart LR
+  MIC["7 microphones<br/>9 lanes, 16 kHz"] --> CAP["tinycap"]
+  subgraph AUD["micd"]
+    direction TB
+    A1["Find directions"] --> A2["Track up to 3 sources"]
+    A2 --> A3["One beam per source"]
+    A4["Discovery beam<br/>toward newly rising sound"]
+    A5["3 s raw history"]
+  end
+  subgraph WAK["waked"]
+    direction TB
+    W1["Alexa model<br/>on each stream"] --> W2["Pick one talker"]
+  end
+  CAP -->|"raw frames on a pipe"| AUD
+  AUD -->|"mic.sock"| API["Microphone controls, beam snapshot,<br/>raw or mono stream"]
+  AUD -->|"listener packets, every 16 ms<br/>processed audio only"| WAK
+  WAK -->|"get_history, hold_source"| AUD
+  WAK -->|"direction snapshots<br/>no audio"| RNG["ringd"]
+  RNG -->|"visualizer frames"| LED["ledd and the 12-pixel ring"]
+  WAK -->|"wake event and<br/>command audio"| AGT["LibreEcho agent"]
+  PRIV["Mute switch and<br/>software mute"] -.->|"checked on every read"| AUD
+```
+
+These programs communicate through Unix sockets on the Dot. The optional
+USB monitor subscribes to audio separately. The source paths in the table
+are relative to [src/adapter/tracking](../../src/adapter/tracking/).
+
+| Program | Source | Owns |
+|---|---|---|
+| `micd` | `tracking.c`, `capture.c`, `stream.c`, `beam.c`, `spatial.c`, `ears.c` | tinycap, direction finding, source IDs, every beam, the raw history |
+| `waked` | `wake/main.c`, `wake/detect.c`, `wake/hybrid.c`, `wake/model.c`, `wake/stock.c` | the Alexa model, the wake decision, the socket the agent connects to |
+| `ringd` | `ring/main.c` | the LED display of directions and the wake |
+
+## Capture and mute
+
+With `--tracking-socket PATH`, `libreecho-micd` keeps the regular
+`/run/libreecho/mic.sock` API. Existing clients can request `status`
+and `beams`, select a mix or microphone with `set_mix` and `set_lane`,
+and use `stream_mono` or `stream_raw`. Mix and lane controls affect the
+compatibility mono stream. The hybrid detector subscribes separately to
+the discovery beam and tracked sources.
+
+A child process serves the private tracking socket. It starts one tinycap
+when a client subscribes to live audio and stops it when the last one
+leaves. Both APIs share that capture. The private socket directory must
+belong to the same user and be closed to everyone else. The standalone
+lab command `micd serve` provides just this private socket.
+
+tinycap delivers nine lanes of packed 24-bit samples at 16 kHz. Six microphones
+sit 60° apart on a 36 mm ring. The seventh sits in the centre.
+The integrated service reads factory microphone gains from IDME or the
+device tree and applies them to each microphone before mixing. Raw
+diagnostic streams retain the original samples. The lane-to-position
+map is still marked provisional in the code, so absolute angles should be
+checked against the real device before they are trusted.
+
+Capture starts only when the hardware privacy latch reads `0` and
+LibreEcho's audio service reports
+`"muted":false`. Either check failing, timing out or returning something
+unexpected counts as muted. The check runs before capture starts and after
+every read. On mute, on a capture gap longer than 1.2 seconds, or when the
+last subscriber leaves, the service drops pending audio, disconnects
+stream clients and rebuilds the tracker from scratch. Source IDs
+and history never carry across that boundary.
+
+## What micd does every 16 ms
+
+Audio is processed in hops of 256 samples (16 ms). Each hop goes through two
+independent paths that share only the raw input.
+
+```mermaid
+flowchart TB
+  RAW["One hop of raw audio<br/>256 samples, 7 microphones"] --> FFT["32 ms window, FFT"]
+  RAW --> HIST["Raw history ring<br/>last 3 s"]
+  RAW --> CEN["Centre microphone<br/>passed through"]
+
+  subgraph TRACKED["Tracked sources (beam.c)"]
+    direction TB
+    FFT --> VOTE["Each frequency votes for<br/>its best-fitting direction<br/>72 sectors of 5°"]
+    VOTE --> PEAK["Smooth and pick<br/>up to 3 peaks"]
+    PEAK --> TRK["Match peaks to tracks<br/>keep or assign IDs"]
+    TRK --> BEAM["Per source: steer at it,<br/>cancel up to 2 rivals"]
+    BEAM --> MASK["Soft mask: turn down<br/>frequencies a rival fits better"]
+    MASK --> SRC["Source audio and<br/>an SNR estimate"]
+  end
+
+  subgraph DISC["Discovery beam (spatial.c)"]
+    direction TB
+    FFT2["32 ms window, FFT"] --> NOISE["Noise model learned from<br/>audio 960 ms ago"]
+    NOISE --> LOOK["Score 36 directions of 10°<br/>against that noise"]
+    LOOK --> BEST["Beam at the strongest<br/>new direction"]
+    LOOK --> GROW["Up to 3 directions where<br/>sound is rising"]
+  end
+  RAW --> FFT2
+
+  SRC --> PKT["Listener packet"]
+  CEN --> PKT
+  BEST --> PKT
+  GROW --> PKT
+```
+
+### Finding directions
+
+For each frequency between 500 Hz and 4 kHz, `beam.c` compares the phases at
+the seven microphones with what a flat wavefront from each of 72 directions
+would produce. A frequency casts a vote for its best direction only if the
+fit is good (above 0.65 on a 0 to 1 scale) and it carries enough energy.
+Votes are spread over neighbouring sectors and smoothed over time, so a
+direction has to persist for a few hops before it stands out.
+
+### Tracking sources and keeping IDs
+
+The tracker picks up to three peaks from the vote map, at least 40° apart.
+A peak within 32.5° of an existing track updates that track. Otherwise
+it opens a new track with a new ID in a free slot. IDs only count upward
+within a capture session and are never reused.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Tentative: new peak, new ID
+  Tentative --> Confirmed: seen in 3 hops
+  Confirmed --> Confirmed: peak within 32.5°
+  Confirmed --> Coasting: no matching peak
+  Coasting --> Confirmed: peak returns
+  Coasting --> [*]: missing for about 3 s or replaced under load
+  Confirmed --> Held: hold_source
+  Held --> Held: kept through silence
+  Held --> Confirmed: hold runs out
+```
+
+A confirmed track keeps its ID and angle through about three seconds of
+silence. If all three slots are occupied, a new direction seen for three
+consecutive hops can replace the longest-quiet track after half a second
+of inactivity. Returning sources are matched first. Holds protect IDs
+from replacement and expiry for up to 30 seconds per request. The listener
+uses a five-second hold to bridge the pause between “Alexa” and a command.
+
+Sources closer than about 40° are hard
+to separate, and two sources that cross can swap IDs.
+
+### One beam per source
+
+For each confirmed source, `micd` builds a set of microphone weights per
+frequency that passes sound from that source's direction unchanged while
+placing nulls on up to two other active sources that are at least 30° away.
+The weights are limited so they cannot amplify microphone noise, and fall
+back toward plain delay-and-sum when they would.
+
+A soft mask then compares, frequency by frequency, how well the measured
+wavefront fits this source against how well it fits a rival, and turns the
+frequency down when the rival fits better. The mask never goes below about
+5.5% and is smoothed across frequency and time to limit artefacts.
+
+Each source has an estimated signal-to-noise ratio (SNR). It compares
+the speech level with residual noise over roughly 300 ms.
+
+### The discovery beam
+
+Tracked sources take time to appear, and the wake word is short. So
+`spatial.c` runs a second, independent beam whose only job is to catch a
+voice that has just started.
+
+It keeps a model of the room's noise built from audio that is 960 ms old.
+A talker who has just begun is therefore not yet part of the noise, while a
+television that has been on for a while is. Each of 36 directions is scored
+against that noise model, and the beam points at the direction that
+currently stands out most. Its output is one mono stream that suppresses
+the long-running sounds and passes the newcomer.
+
+The same scores identify up to three **growth directions** at least 40°
+apart. Sound has risen in these directions over the last 350 ms compared
+with the delayed background. These travel with every packet and help
+`waked` decide which stream to believe.
+
+### The raw history
+
+The last three seconds of raw microphone audio are kept in memory, never on
+disk. A client can ask for any part of it, either raw or as a single
+channel steered at a chosen angle. This is what lets the listener go back
+and check audio from a source that was noticed late.
+
+## What comes out of micd
+
+Every request is one line of JSON on the private socket. Up to twelve
+clients can be connected and they all share one tinycap. A client that
+reads too slowly loses its own connection and cannot hold up anyone else.
+
+| Request | Returns |
+|---|---|
+| `subscribe_listener` | One fixed-size packet per hop for `waked` with the centre microphone, discovery beam, each confirmed source, IDs, angles and growth directions. |
+| `subscribe_source(id)` | The audio of one source. Ends if that ID goes away, and never switches to another source. |
+| `subscribe_direction(azimuth, follow)` | A beam at a fixed angle, or one that follows nearby speech. |
+| `subscribe_raw` | The raw nine-lane frames. |
+| `subscribe_mono` | The calibrated mono stream used by the integrated microphone adapter. |
+| `get_history(samples, azimuth, end)` | Up to 3 s from the history, raw or steered. |
+| `hold_source(id, ms)` | Keeps an ID alive for up to 30 s. |
+| `stream_sources` | A combined stream with `source_added` and `source_removed` events, raw audio and each source, with angle, SNR and held state. |
+
+The listener packet is 3128 bytes and carries processed audio only. Raw
+microphone data crosses the socket only on `subscribe_raw`, `stream_sources`
+and an unsteered `get_history`.
+
+## How waked decides someone said "Alexa"
+
+`waked` uses the stock openWakeWord Alexa model through ONNX Runtime. The hybrid
+listener feeds the model discovery and source audio. The model produces one score for every 80 ms of audio, and each
+stream keeps its own model memory so streams cannot contaminate each other.
+
+A stream must pass all four checks to report a wake.
+
+1. One of its last three scores is at least 0.55.
+2. At least two of those three are 0.20 or higher.
+3. The block with the best score contained speech-like energy.
+4. It is not within 1.75 seconds of the previous wake.
+
+Once any stream reports, `waked` waits 160 ms for the others, then names
+one winner.
+
+### Three ways to spend the processor
+
+Each stream listened to costs one model run per 80 ms. The Dot cannot afford
+to listen to everything, so there are three modes.
+
+```mermaid
+flowchart LR
+  subgraph SP["spatial"]
+    S1["Discovery beam"] --> SM["Model"]
+  end
+  subgraph HY["hybrid: used on the Dot"]
+    H1["Discovery beam"] --> HM1["Model, main thread"]
+    H2["One chosen source<br/>only when two sounds compete"] --> HM2["Model, second thread"]
+  end
+  subgraph CO["combined"]
+    C1["Discovery beam"] --> CM["Model on every stream"]
+    C2["Centre microphone"] --> CM
+    C3["Every tracked source"] --> CM
+    C4["History replays for late<br/>sources and a 12-way scan"] --> CM
+  end
+```
+
+| Mode | Listens to | Model runs per second of audio | On the Dot |
+|---|---|---:|---|
+| `spatial` | The discovery beam | 12.4 | Keeps up |
+| `hybrid` | Discovery, plus one source when needed | 22.8 | Keeps up |
+| `combined` | Everything, plus history replays | 66.2 | Queue overflows after about 1.8 s |
+
+Model-run and Dot figures are from `eval/PAIRED.md`.
+
+**Hybrid** always listens to the discovery beam. It adds one tracked source
+only when two sources at least 40° apart are both active and one of them is
+rising in level, preferring a source that lines up with a growth direction.
+Once chosen, the extra listener stays with that one ID for 1.28 seconds so
+the model hears an unbroken stretch. If packets start to queue (eight
+waiting), the extra listener pauses for 400 ms and discovery keeps going.
+If the queue of 64 packets ever fills, `waked` stops rather than fall
+behind silently.
+
+**Combined** also warms up a detector for every newly appeared source by
+replaying up to 2.4 seconds of history steered at it, and if only the
+centre microphone heard the word it replays the history in twelve
+directions to find where it came from.
+
+### Naming the talker
+
+```mermaid
+sequenceDiagram
+  participant A as micd
+  participant W as waked
+  participant G as LibreEcho agent
+  participant R as ringd
+  A->>W: packet (discovery, sources, growth)
+  Note over W: A stream passes the wake rule
+  A->>W: packets for 160 ms more
+  Note over W: Choose the winner:<br/>discovery, else a source, else centre
+  opt Source ID known
+    W->>A: hold_source(id, 5 s)
+    A-->>W: held
+  end
+  W->>G: wake_detected (source, angle, score)
+  W->>R: flash the whole ring
+  loop next 5 seconds
+    A->>W: packet
+    W->>G: selected source if available, else centre
+    W->>R: directions and selected slot
+  end
+  Note over W,G: Afterwards, or if the ID is lost:<br/>centre microphone again
+```
+
+The listener first checks the discovery beam, then the best tracked
+source, then the centre microphone. A discovery detection gets a source
+ID only when exactly one tracked source lies within 20° of its bearing.
+Otherwise the wake is reported with an angle and no ID.
+
+Growth directions are a tie-breaker and nothing more. The event records
+which growth rank the winner matches. In combined mode a source that lines
+up with a higher-ranked growth direction can take over, but only if it
+detected Alexa itself with a score within 0.10 of the winner's. Rising
+sound without a model detection can never cause a wake.
+
+Here is an example of a wake event on standard output.
+
+```json
+{"type":"wake","sample":62720,"emitted_sample":64000,"path":"spatial",
+ "source_id":2,"azimuth_deg":310,"confidence":0.991496,"growth_rank":1,"held":true}
+```
+
+`path` says which stream won (`spatial`, `source`, `center` or `scan`).
+Unknown values are `null` on standard output. On the agent socket,
+`wake_detected` uses `0` for an unknown source and `-1` for an unknown
+angle.
+
+## Standing in for the stock listener
+
+In hybrid mode `waked` can also serve LibreEcho's existing
+`/run/libreecho/wakeword.sock`, so the installed agent connects to it
+without changes. It answers `status`, `subscribe`, `listen` and
+`stream_audio`, and sends `wake_detected` events carrying the source ID and
+angle.
+
+The audio stream it gives the agent is the centre microphone until a wake
+with a known source, then that source's cleaned-up stream for five seconds,
+then the centre again. It never switches to a different speaker who happens
+to take over the same slot. On mute the audio clients are disconnected so
+no turn can span a privacy break, and on unmute the detector and sample
+clock start fresh.
+
+The [hybrid listener limitations](../../tools/micd/README.md#stock-features-missing-from-the-hybrid-listener)
+include acoustic echo cancellation, nearest-device arbitration, clap and
+smoke alarm detection, and wake-word selection and sensitivity. Playback
+through the device speaker can trigger a false wake.
+
+## The LED ring
+
+`waked` sends `ringd` the tracked bearings and the slot selected for
+command audio about every 48 ms, plus updates on focus changes, changes in
+track count and wake events. These messages contain no audio.
+
+- Empty directions are pale blue at 70%. Tracked sources are red at 100%.
+- An Alexa detection flashes the whole ring green at 100% for 200 ms,
+  including detections without an assigned source.
+- A mapped source stays green while selected for command audio, for up to
+  five seconds. A missing or unassigned source leaves just blue and red.
+
+`ringd` submits RGB frames to `ledd` through `/run/libreecho/led.sock`.
+Brightness is relative to the lower of the global and listening limits.
+The display yields to system patterns, the volume meter, sleep lights and
+music. Updates expire after 250 ms.
+
+## Running on the Dot
+
+The optional [service launcher](../../tools/micd/service/run) runs under
+LibreEcho's local supervisor on a second-generation Dot. It checks the
+target, software revision, services, binaries and model checksums before
+switching to the experimental profile. The supervisor runs the microphone
+service with a private tracking socket, the hybrid wake listener and the
+directional display alongside the RGB-capable LED service.
+
+The [rollback instructions](../../tools/micd/README.md#installation-layout-and-rollback)
+explain how to stop the profile and restore the installed services.
+The launcher leaves the installed binaries in place.
+
+## Record and replay
+
+The same DSP runs offline so a change can be judged on identical input.
+The lab command `micd record` captures up to 30 seconds. `micd replay`
+reprocesses a saved capture. Both write a new folder with the raw capture, the array map,
+an analysis file, WAVs of the microphone mix, delay-and-sum, each source
+and the selected target, and a self-contained `index.html` viewer with gain
+patterns at 500 Hz to 4 kHz.
+
+Offline, a wake can be marked by time (`--wake seconds[:degrees]`) or found
+with a simple template matcher (`--keyword word.wav`). Both exist only in
+record and replay. Live serving ignores them and leaves detection to
+`waked`.
+
+## Numbers worth remembering
+
+| Quantity | Value |
+|---|---|
+| Sample rate, hop, window | 16 kHz, 16 ms, 32 ms |
+| Microphones | 6 on a 36 mm ring plus 1 centre |
+| Direction grid, tracked sources | 5° steps, 500 Hz to 4 kHz |
+| Direction grid, discovery beam | 10° steps, 125 Hz to 6 kHz |
+| Tracked sources at once | 3 |
+| Track confirmed after | 3 hops (48 ms) |
+| Confirmed track lifetime after silence | about 3 s, unless held or replaced |
+| Longest hold per request | 30 s |
+| Discovery noise model lag | 960 ms |
+| Raw history | 3 s, in memory only |
+| Model block | 80 ms |
+| Wake rule | peak ≥ 0.55, two of three ≥ 0.20, speech present |
+| Wait before deciding | 160 ms |
+| Gap between wakes | 1.75 s |
+| Hold and command audio after a wake | 5 s |
+
+## What has been measured
+
+The prototype results from [`eval/PAIRED.md`](../../tools/micd/eval/PAIRED.md)
+cover 232 simulated recordings (128 with the wake word, 104 without)
+replayed on a Mac. The integrated services have separate validation
+requirements.
+
+| Listener | Heard of 128 | Aimed right | Command routed | Controls triggered of 104 |
+|---|---:|---:|---:|---:|
+| Stock LibreEcho 0.14.7 | 12 | n/a | n/a | 1 |
+| `spatial` | 51 | 51 | 45 | 2 |
+| `hybrid` | 64 | 58 | 52 | 2 |
+| `combined` | 61 | 55 | 49 | 5 |
+
+- **Simulated rooms on a Mac.** The table above. Voices are synthetic and
+  several scenes reuse voices and phrases. Half the wake attempts still go
+  unheard in hybrid mode. These are development results and do not estimate
+  accuracy in a home.
+- **Timing on a real Dot.** `eval/PAIRED.md` reports hybrid and spatial
+  keeping up with paced input and combined overflowing its queue. Those
+  runs replayed test audio without triggering the agent or playback.
+- **Not yet shown.** Live speech in a real room, behaviour during playback,
+  and the microphone lane map on the Dot.
+
+## Limits
+
+- No echo cancellation. The device's own speaker can trigger a wake.
+- Nothing decides whether a voice is a person or a television. A TV that
+  says the word can win.
+- Sources closer than about 40° blur together, and crossing sources can
+  swap IDs. A hold keeps an ID alive, including a wrong one.
+- Array geometry for the Dot is provisional.
+- Array processing changes the audio reaching the wake model. That model
+  still misses many wake attempts in the simulated rooms.

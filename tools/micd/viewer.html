@@ -1,0 +1,458 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src blob:">
+<title>micd · Array lab</title>
+<style>
+:root{color-scheme:dark;--ink:#f0f4f6;--dim:#9ba7b3;--line:#2c343e;--green:#6be3bf;--panel:#171d25;--mono:ui-monospace,SFMono-Regular,Consolas,monospace}
+*{box-sizing:border-box}body{margin:0;background:#0d1117;color:var(--ink);font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+main{width:min(1220px,95%);margin:auto;padding:20px 0 28px}
+header,.row,.transport,.section,.legend,.badge,.source,.logo{display:flex;align-items:center;gap:12px}
+header,.section,.spread{justify-content:space-between}
+header{margin:0 2px 20px}.logo{font-size:23px;font-weight:660;letter-spacing:-.8px}.logo svg{color:var(--green);width:34px}
+.logo small{font-size:14px;color:var(--dim);letter-spacing:0;font-weight:450;padding-left:14px;border-left:1px solid #46505d}
+.mono,time{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.header-meta{color:var(--dim);font-size:12px}.badge{background:#21342f;border:1px solid #34534a;border-radius:6px;color:var(--green);font-size:12px;padding:5px 10px;gap:7px}
+.dot{width:8px;height:8px;border-radius:50%;background:currentColor;display:inline-block;flex-shrink:0}
+button,select,input{font:inherit;cursor:pointer;accent-color:var(--green)}
+button,select{color:var(--ink);border:1px solid #38434f;background:#202833;border-radius:7px;min-height:34px;padding:6px 11px;font-size:13px}
+button:hover,select:hover{border-color:#6e7f8d}button:focus-visible,select:focus-visible,canvas:focus-visible{outline:2px solid var(--green);outline-offset:2px}
+button:disabled{cursor:default;opacity:.5}button svg{vertical-align:middle}
+button svg,.transport svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;min-width:0;overflow:hidden}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.13fr);gap:16px;margin-bottom:16px}
+h2{font-size:16px;font-weight:590;letter-spacing:-.28px;margin:0}p{margin:0}.dim{color:var(--dim)}.small{font-size:12px}
+.section{padding:16px 19px 10px}.section .row{gap:8px}
+canvas{display:block;width:100%}.polar-panel{display:flex;flex-direction:column}
+#polar{min-height:300px;height:100%;max-height:380px;flex:1;cursor:crosshair}
+.legend{font-size:12px;color:var(--dim);justify-content:center;gap:18px;padding:6px 10px 14px;flex-wrap:wrap}
+.legend span{display:inline-flex;align-items:center;gap:7px}.swatch{width:17px;border-top:2px solid var(--green)}
+.swatch.base{border-color:#a4afbd;border-top-style:dashed}.swatch.field{border-color:#839be5;border-top-width:6px;opacity:.78}
+#probe{font:12px var(--mono);min-height:20px;text-align:center;color:#c0ccd4;margin:0 3px 7px}
+.sources{padding:4px 12px 10px;display:grid;gap:4px}
+.source{position:relative;padding:6px 11px;gap:11px;width:100%;height:43px;background:transparent;text-align:left;border:1px solid transparent;border-radius:8px}
+.source[aria-pressed=true]{border-color:color-mix(in srgb,var(--track) 62%,transparent);background:color-mix(in srgb,var(--track) 10%,transparent)}
+.source:hover{background-color:#252f39}.source .dot{color:var(--track)}.source canvas{height:28px;flex:1;min-width:30px}
+.name{min-width:112px;font-size:13px;font-weight:550}.source .meta{font:11px var(--mono);color:var(--dim);min-width:60px;text-align:right}
+.source .deg{min-width:40px;text-align:right;color:var(--track);font:13px var(--mono)}
+.source .snr{display:block;font:10px var(--mono);color:var(--track);line-height:13px}
+.source b{position:absolute;pointer-events:none;bottom:0;left:0}.group{display:flex;align-items:center;gap:10px;color:#9ba7b3;font-size:11px;letter-spacing:1.5px;text-transform:uppercase;padding:6px 11px 2px}
+.group:after{height:1px;flex:1;content:"";background:var(--line)}
+#mic{font-size:12px;margin-left:auto;max-width:120px}
+.micbar{display:flex;justify-content:space-between;gap:8px;padding:0 16px 10px;align-items:center}
+#lock{font-size:12px;font-weight:500;color:var(--green)}
+.transport{padding:14px 18px;gap:10px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.transport button{height:36px;min-width:36px;padding:6px 9px}
+.transport button[aria-pressed=true]{color:var(--green);background:#263e39}
+#play{display:flex;justify-content:center;align-items:center;border-radius:50%;width:42px;height:42px;background:var(--green);border:0;color:#112622}
+#time{font:13px var(--mono);white-space:nowrap;margin:0 4px}
+#time span{color:#98a6b4}.spacer{flex:1}.transport .volume{gap:6px;color:var(--dim)}
+#vol{width:87px}#export{color:#dbe9ec;display:flex;gap:8px;align-items:center}
+#timeline{height:166px;touch-action:none;cursor:crosshair}
+#map{position:relative;margin:2px 17px 0}
+.foot{color:#98a8b8;font-size:12px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:9px;margin:10px 19px 14px}
+#range{font:11px var(--mono);color:var(--green)}
+details{font-size:13px;color:var(--dim);margin:14px 3px;line-height:1.65}
+summary{cursor:pointer;color:#b0c0cc}details p{max-width:900px;margin:9px 0}#error{color:#ffc58a}
+@media(max-width:900px){.layout{grid-template-columns:1fr 1fr;gap:10px}.source{padding:5px;gap:6px}.name{min-width:92px}.source .meta{min-width:49px;font-size:10px}.section{padding:13px}.legend{gap:10px}.header-meta,.volume{display:none}}
+@media(max-width:740px){.layout{grid-template-columns:1fr}.logo small{display:none}main{padding-top:12px}.section{flex-wrap:wrap}header{margin-bottom:12px}#polar{height:312px;flex:auto}.transport{padding:12px;gap:6px}.transport .spacer{display:none}#time{margin:0;font-size:12px}.foot{margin:7px 12px 12px}.source{height:42px}#map{margin:2px 6px}.micbar{flex-wrap:wrap}.legend{font-size:11px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+ <div class="logo"><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="16" cy="16" r="14"/><path d="M7 15v2m4-6v10m5-15v20m5-15v10m4-6v2"/></svg>micd <small>Array lab</small></div>
+ <div class="row"><div class="mono header-meta" id="info"></div><span class="badge"><i class="dot"></i><span id="mode">Replay</span></span></div>
+</header>
+<div class="layout">
+ <section class="panel polar-panel">
+  <div class="section"><div><h2>Beam response</h2><p class="dim small" id="beamName"></p></div>
+    <select id="freq" aria-label="Frequency"></select></div>
+  <canvas id="polar" aria-label="Polar gain in decibels by azimuth, with current source directions"></canvas>
+  <p id="probe"></p>
+  <div class="legend"><span><i id="key" class="swatch"></i>Adaptive</span><span><i class="swatch base"></i>Delay &amp; sum</span><span><i class="swatch field"></i>Direction votes</span></div>
+ </section>
+ <section class="panel">
+  <div class="section"><h2>Listen</h2><span id="lock"></span></div>
+  <div class="sources" id="tracks"></div>
+  <div class="micbar"><span class="small dim" id="micInfo"></span><select id="mic" aria-label="Raw microphone"></select></div>
+ </section>
+</div>
+<section class="panel">
+ <div class="transport">
+  <button id="play" title="Play or pause (Space)" aria-label="Play"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M6 4L20 12 6 20Z"/></svg></button>
+  <button id="home" title="Start of clip (Home)" aria-label="Start of clip"><svg viewBox="0 0 24 24"><path d="M5 5v14M19 5L8 12l11 7Z"/></svg></button>
+  <button id="loop" title="Loop selection or clip" aria-label="Loop" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 11V8q0-3 3-3h14m-3-3 3 3-3 3m4 5v3q0 3-3 3H4m3 3-3-3 3-3"/></svg></button>
+  <div id="time"><time id="now"></time> <span id="duration"></span></div>
+  <button id="wake" title="Jump to the next wake event">Next wake</button>
+  <div class="spacer"></div>
+  <label class="row volume"><svg viewBox="0 0 24 24"><path d="M4 9h4l5-5v16l-5-5H4ZM16 8q4 4 0 8m3-11q7 7 0 14"/></svg><input type="range" min="0" max="1" step=".01" value=".72" id="vol" aria-label="Playback volume"></label>
+  <button id="export"><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg><span id="download">Save WAV</span></button>
+ </div>
+ <div id="map"><canvas tabindex="0" id="timeline" aria-label="Listening timeline. Click to seek, drag to select a clip. Arrow keys move by a tenth of a second."></canvas></div>
+ <div class="foot"><span>Azimuth over time · Click to seek, drag to select, double-click to clear</span><span id="range"></span></div>
+</section>
+<div id="error" role="alert"></div>
+<details><summary>Reading the plots and exporting a wake word</summary>
+<p>Each tracked source shows estimated speech-band SNR under its name. Higher values suggest less competing sound. Reflections or another voice at the same angle can fool the estimate. The meter on the right shows playback level in dB relative to full scale.</p>
+<p>The solid contour is the modelled gain of the linear beam, before the signal-dependent post-filter. Compare Beam only against Wake target to hear that filter. Each source track includes the filter. The dashed contour shows a simple delay-and-sum beam at the same angle. Both use the configured array geometry. The blue spokes and timeline show relative directional evidence from the recording. Angles run clockwise from array front.</p>
+<p>Switch streams during playback to hear the same moment. Sources follow directions. People can share a direction and slots can be reused after a track expires. Click a source to inspect its beam. The target, beam-only and delay-and-sum streams are silent before lock and after expiry. The raw and mix views retain the current beam for comparison.</p>
+<p>To enrol a word, choose a raw microphone or source, drag over one clean utterance (0.2–2 seconds), then save the selection as a WAV. Use it as the keyword for a different recording. This file contains all selected microphones and processed audio. Keep it private.</p>
+<p class="mono" id="array"></p>
+</details>
+</main>
+<script>
+function start(s, encoded) {
+'use strict';
+const $ = id => document.getElementById(id);
+const {rate, samples, frames, hop, bands} = s;
+const length = samples/rate, step = hop/rate;
+const clamp = (x,lo,hi) => Math.max(lo,Math.min(hi,x));
+const stamp = t => String(Math.floor(t/60)).padStart(2,'0')+':'+(t%60).toFixed(2).padStart(5,'0');
+const markers = frames.flatMap((f,i) => f.wake ? [i] : []);
+const lead = frames.find(f=>f.lock>=0)?.lock ?? 0;
+const hues = ['#f5ae74','#b79afa']; hues.splice(lead,0,'#6be3bf');
+const colors = ['#b7c9d6','#6be3bf','#8eb6fa',...hues,'#4dc7d3','#b5c5d0'];
+const labels = ['Array mix','Wake target','Delay & sum','Source 1','Source 2','Source 3','Beam only','Raw mic'];
+const toBytes = base64 => Uint8Array.from(atob(base64),c=>c.charCodeAt(0));
+const audio = encoded.map(str=>new Int16Array(toBytes(str).buffer));
+const fullScale = Math.max(1,...audio.map(p=>p.reduce((m,x)=>Math.max(m,Math.abs(x)),0)));
+const tracks = [], waves = [], meter = [], angle = [];
+let selected=0, mic=7, inspected=lead, pos=0, playing=false, loop=false, region=null;
+let context, master, output, started, probe=null, raf;
+const decoded = [];
+const current = () => selected===7 ? mic : selected;
+const index = t=>clamp(Math.floor(t/step),0,frames.length-1);
+const title = () => selected===7 ? 'Mic '+s.array[mic-7][0] : labels[selected];
+const mid = frames.findIndex((f,i)=>f.lock>=0 && i*step>length*.35 &&
+    f.tracks.every(t=>t.deg>=0 && t.power>.14));
+pos = mid>0 ? mid*step : Math.min(length*.45,(markers[0]||0)*step+.25);
+$('info').textContent = s.array.length+' microphones  ·  '+rate/1000+' kHz  ·  '+length.toFixed(2)+' s';
+$('mode').textContent = s.live ? 'Tinycap recording' : 'Offline replay';
+$('duration').textContent = '/ '+stamp(length);
+$('array').textContent = s.array.map(([lane,x,y])=>'Mic '+lane+' ('+x.toFixed(1)+', '+y.toFixed(1)+' mm)').join(' · ');
+bands.forEach((v,i)=>$('freq').add(new Option(v+' Hz',i)));
+$('freq').value=2;
+s.array.forEach(([lane],i)=>$('mic').add(new Option('Mic '+lane,i+7)));
+for (const i of [0,1,6,2,3,4,5,7]) {
+    if (i===0 || i===3 || i===7) {
+        const g=document.createElement('div');g.className='group';
+        g.textContent = i===0?'Compare':i===3?'Tracked directions':'Unprocessed input';
+        $('tracks').append(g);
+    }
+    const row = document.createElement('button');
+    row.className='source'; row.style.setProperty('--track',colors[i]);
+    row.innerHTML='<i class="dot"></i><span class="name"></span><canvas></canvas><span class="deg"></span><span class="meta"></span>';
+    row.querySelector('.name').textContent=labels[i];
+    if(i>=3 && i<6){
+        const snr=document.createElement('span');
+        snr.className='snr';
+        row.querySelector('.name').append(snr);
+    }
+    row.onclick=()=>choose(i);
+    tracks[i]=row; waves[i]=row.querySelector('canvas'); angle[i]=row.querySelector('.deg'); meter[i]=row.querySelector('.meta');
+    $('tracks').append(row);
+}
+
+function canvas(node) {
+    const w=node.clientWidth,h=node.clientHeight,d=Math.min(2,window.devicePixelRatio||1);
+    if(node.width!==Math.round(w*d)||node.height!==Math.round(h*d)){
+        node.width=Math.round(w*d);node.height=Math.round(h*d);
+    }
+    const c=node.getContext('2d'); c.setTransform(d,0,0,d,0,0); c.clearRect(0,0,w,h);
+    return [c,w,h];
+}
+const tau=2*Math.PI;
+const polar=(a,r)=>[Math.sin(a*tau/360)*r,-Math.cos(a*tau/360)*r];
+function stroke(c,pts,color,width=1) {
+    c.beginPath(); for(const p of pts)c.lineTo(...p);
+    c.strokeStyle=color; c.lineWidth=width; c.stroke();
+}
+function circle(c,x,y,r,fill,line) {
+    c.beginPath();c.arc(x,y,r,0,tau);
+    if(fill){c.fillStyle=fill;c.fill();}
+    if(line){c.strokeStyle=line;c.lineWidth=1;c.stroke();}
+}
+function label(c,txt,x,y,color,align='center',size=11) {
+    c.textAlign=align;c.textBaseline='middle';c.font=size+'px ui-monospace,monospace';c.fillStyle=color;c.fillText(txt,x,y);
+}
+function delaySum(f,a,b) {
+    const [x,y]=polar(a,1), [u,v]=polar(b,1);
+    let re=0,im=0;
+    for(const [,mx,my] of s.array) {
+        const z=tau*f*((x-u)*mx-(y-v)*my)/343000;
+        re+=Math.cos(z);im+=Math.sin(z);
+    }
+    return 20*Math.log10(Math.max(1e-6,Math.hypot(re,im)/s.array.length));
+}
+function gainLabel(g){return g<=-32?'≤−32':g.toFixed(1);}
+function drawPolar(i) {
+    const f=frames[i], [c,w,h]=canvas($('polar'));
+    const r=Math.min(w,h)/2-34,band=Number($('freq').value);
+    if(r<=0)return;
+    c.translate(w/2,h/2);
+    let slot=selected>=3 && selected<6 ? selected-3 : f.lock>=0?f.lock:inspected;
+    if(f.lock<0 && [1,2,6].includes(selected))slot=-1;
+    if((selected===0||selected===7)&&f.tracks[slot].deg<0)slot=f.tracks.findIndex(t=>t.deg>=0);
+    const aim=slot>=0?f.tracks[slot].deg:-1, color=hues[slot]||colors[1];
+    $('key').style.borderColor=color;
+    $('beamName').textContent=aim<0?'Waiting for direction':'Source '+(slot+1)+' · '+aim+'° · modelled gain';
+    const rho=db=>r*clamp((db+32)/38,0,1);
+    const histogram=toBytes(f.votes), gain=toBytes(f.gain);
+    const response=j=>gain[(slot*bands.length+band)*72+j]/2-32;
+    circle(c,0,0,r,'#111820','#34404d');
+    for(let a=0;a<360;a+=30) {
+        stroke(c,[[0,0],polar(a,r)],'#2b3641');
+        const [x,y]=polar(a,r+19);label(c,a+'°',x,y,'#a3b3c1');
+    }
+    for(let a=0;a<360;a+=5) stroke(c,[polar(a,r-3),polar(a,r)],'#5a6978');
+    for(const db of [-24,-16,-8,0])circle(c,0,0,rho(db),null,db===0?'#53616e':'#32414d');
+    for(let j=0;j<72;j++) {
+        const amp=histogram[j]/255;
+        if(amp>.015)stroke(c,[[0,0],polar(j*5,r*amp)],'#789aff80',3);
+    }
+    if(aim>=0) {
+        const adaptive=[],baseline=[];
+        for(let j=0;j<=72;j++) {
+            adaptive.push(polar(j*5,rho(response(j%72))));
+            baseline.push(polar(j*5,rho(delaySum(bands[band],aim,j*5))));
+        }
+        c.setLineDash([4,4]);stroke(c,baseline,'#c1cbd3aa',1.4);c.setLineDash([]);
+        stroke(c,adaptive,color,2.3);c.fillStyle=color+'29';c.fill();
+        stroke(c,[[0,0],polar(aim,r)],color+'a0',1.5);
+    }
+    for(const db of [-24,-16,-8,0])label(c,db===0?'0 dB':db,-rho(db),-8,'#b6c3cd','center',10);
+    f.tracks.forEach((t,j)=>{
+        if(t.deg<0)return;
+        for(let k=1;k<34 && i>=k;k++) {
+            const prev=frames[i-k].tracks[j];
+            if(prev.id===t.id&&prev.deg>=0)circle(c,...polar(prev.deg,r-4-k*.35),2,hues[j]+'48');
+        }
+        let [x,y]=polar(t.deg,r-4);
+        circle(c,x,y,9,hues[j],'#0e1822'); label(c,j+1,x,y,'#0d1922');
+    });
+    circle(c,0,0,4,'#cdd7de');
+    if(probe!==null&&aim>=0) {
+        stroke(c,[[0,0],polar(probe*5,r)],'#eef4fc85');
+        circle(c,...polar(probe*5,rho(response(probe))),4,'white');
+        $('probe').textContent=probe*5+'°  /  '+gainLabel(response(probe))+' dB  ·  Sum '+delaySum(bands[band],aim,probe*5).toFixed(1)+' dB';
+    }else{
+        const checks=f.tracks.flatMap((t,j)=>j!==slot && t.deg>=0 && aim>=0 ? ['S'+(j+1)+'  '+gainLabel(response(t.deg/5))+' dB']:[]);
+        $('probe').textContent=checks.length ? checks.join('    ·    ') : 'Point at the plot to inspect gain';
+    }
+}
+
+function waveform(c,pcm,x,y,w,h,color) {
+    const span=pcm.length/w;
+    c.fillStyle=color;
+    for(let u=0;u<w;u++){
+        let hi=0,lo=0;
+        for(let i=Math.floor(u*span);i<Math.floor((u+1)*span);i++){
+            hi=Math.max(hi,pcm[i]);lo=Math.min(lo,pcm[i]);
+        }
+        const k=h*.88/fullScale;
+        c.fillRect(x+u,y+h/2-k*hi,1,Math.max(.8,(hi-lo)*k));
+    }
+}
+function bitmap(node,draw) {
+    const surface=document.createElement('canvas'),w=node.clientWidth,h=node.clientHeight;
+    surface.width=w*2;surface.height=h*2;
+    const c=surface.getContext('2d');c.scale(2,2);draw(c,w,h);
+    return surface;
+}
+let previews, mapImage;
+const left=36,right=8;
+function prepare(){
+    previews=waves.map((node,j)=>bitmap(node,(c,w,h)=>waveform(c,audio[j===7?mic:j],0,0,w,h,colors[j])));
+    mapImage=bitmap($('timeline'),(c,width,h)=>{
+        const w=width-left-right, h0=57, y0=80;
+        c.fillStyle='#10161e';c.fillRect(left,y0,w,h0);
+        waveform(c,audio[current()],left,17,w,57,colors[selected]);
+        for(let a=0;a<=360;a+=180) label(c,a+'°',left-5,y0+h0*(a/360),'#93a4b5','right',10);
+        const ticks=Math.max(2,Math.ceil(length/Math.max(2,Math.floor(w/88))));
+        for(let t=0;t<length;t+=ticks){
+            const x=left+w*t/length;
+            stroke(c,[[x,16],[x,139]],'#394652');
+            label(c,t+'s',x,153,'#9baeba');
+        }
+        label(c,length.toFixed(1)+'s',left+w,153,'#9baeba','right');
+        let last=[];
+        frames.forEach((f,i)=>{
+            const x=left+i*step*w/length, dx=w*step/length;
+            const votes=toBytes(f.votes);
+            for(let j=0;j<72;j++){
+                if(votes[j]<10)continue;
+                c.fillStyle='rgba(118,150,245,'+votes[j]/390+')';
+                c.fillRect(x,y0+h0*j/72,dx+.35,1.4);
+            }
+            f.tracks.forEach((t,j)=>{
+                if(t.deg<0){last[j]=null;return;}
+                const y=y0+h0*t.deg/360;
+                if(last[j]&&Math.abs(y-last[j][1])<h0/2)
+                    stroke(c,[last[j],[x,y]],hues[j]+(t.power<.02?'60':'ee'),1.6);
+                last[j]=[x,y];
+            });
+        });
+        for(const at of markers){
+            const x=left+at*step*w/length;
+            stroke(c,[[x,16],[x,139]],'#f6ca69',1.5);
+            label(c,frames[at].wake===2?'◆ WAKE':'◆ MARK',x,9,'#f6ca69',x+26>width?'right':'center',10);
+        }
+    });
+}
+function paint(){
+    const i=index(pos),f=frames[i], t=pos/length;
+    drawPolar(i);
+    $('now').textContent=stamp(pos);
+    $('lock').textContent=f.lock<0?'No target lock':'Locked · Source '+(f.lock+1);
+    $('range').textContent=region ? stamp(region[0])+' – '+stamp(region[1]) : title()+' · '+(s.keyword?'Template matching':markers.length?'Wake markers':'Direction tracking');
+    $('download').textContent=region?'Save selection':'Save WAV';
+    tracks.forEach((row,j)=>{
+        const [c,w,h]=canvas(waves[j]);
+        c.drawImage(previews[j],0,0,w,h);
+        stroke(c,[[w*t,0],[w*t,h]],'#ffffffcc');
+        const a=audio[j===7?mic:j],lo=i*hop,hi=Math.min(lo+hop,a.length);
+        let energy=0;for(let z=lo;z<hi;z++)energy+=(a[z]/32768)**2;
+        const db=10*Math.log10(energy/(hi-lo));
+        const slot=j===1||j===2||j===6 ? f.lock : j>=3&&j<6 ? j-3 : -1;
+        meter[j].textContent=db < -90?'– dB':db.toFixed(0)+' dB';
+        if(j>=3 && j<6){
+            const source=f.tracks[slot];
+            row.querySelector('.snr').textContent=source.deg<0?'': 'SNR ≈ '+Math.round(source.snr_db)+' dB';
+        }
+        angle[j].textContent=slot<0||f.tracks[slot].deg<0?'':f.tracks[slot].deg+'°';
+        row.setAttribute('aria-pressed',String(selected===j));
+    });
+    const [c,w,h]=canvas($('timeline')),inner=w-left-right;
+    c.drawImage(mapImage,0,0,w,h);
+    if(region) {
+        c.fillStyle='#83e7c736';c.fillRect(left+region[0]/length*inner,15,(region[1]-region[0])/length*inner,125);
+    }
+    const x=left+inner*t;
+    stroke(c,[[x,17],[x,140]],'#fff',1.6);circle(c,x,17,3,'#fff');
+}
+function refresh(){
+    const [lane,x,y,gain]=s.array[mic-7];
+    tracks[7].querySelector('.name').textContent='Raw mic '+lane;
+    $('micInfo').textContent='Mic '+lane+' · ('+Math.round(x)+', '+Math.round(y)+') mm · calibration ×'+gain.toFixed(2);
+    prepare();paint();
+}
+function stopAudio(){
+    cancelAnimationFrame(raf);
+    if(output){output.onended=null;output.stop();output.disconnect();output=null;}
+}
+function position(){
+    if(playing)pos=clamp(context.currentTime-started,0,length);
+}
+function state(){
+    $('play').setAttribute('aria-label',playing?'Pause':'Play');
+    $('play').querySelector('path').setAttribute('d',playing?'M6 5h4v14H6ZM14 5h4v14h-4Z':'M6 4L20 12 6 20Z');
+}
+function tick(){
+    position();paint();
+    if(playing)raf=requestAnimationFrame(tick);
+}
+function run(){
+    stopAudio();
+    const [a,b]=region||[0,length];
+    if(pos<a || pos>=b-.001)pos=a;
+    const j=current();
+    if(!decoded[j]){
+        const buf=context.createBuffer(1,samples,rate);
+        const data=buf.getChannelData(0);
+        for(let i=0;i<data.length;i++)data[i]=audio[j][i]/32768;
+        decoded[j]=buf;
+    }
+    output=context.createBufferSource();output.buffer=decoded[j];output.connect(master);
+    output.onended=()=>{
+        output=null;cancelAnimationFrame(raf);
+        if(loop){pos=a;run();}else{pos=b;playing=false;state();paint();}
+    };
+    started=context.currentTime-pos;playing=true;
+    output.start(0,pos,b-pos);state();tick();
+}
+function pause(){
+    position();playing=false;stopAudio();state();paint();
+}
+async function toggle(){
+    if(playing){pause();return;}
+    try {
+        if(!context){
+            context=new AudioContext();master=context.createGain();master.connect(context.destination);
+            master.gain.value=Number($('vol').value);
+        }
+        await context.resume();
+        run();
+    }catch(err){$('error').textContent='Audio unavailable. '+err.message;pause();}
+}
+function choose(j){
+    position();selected=j;
+    if(j>=3&&j<=5)inspected=j-3;
+    if(playing)run();
+    refresh();
+}
+function seek(t){
+    region=null;pos=clamp(t,0,length);
+    if(playing)run();else paint();
+}
+$('freq').onchange=()=>drawPolar(index(pos));
+$('mic').onchange=()=>{mic=Number($('mic').value);choose(7);};
+$('play').onclick=toggle;
+$('home').onclick=()=>seek(0);
+$('vol').oninput=e=>{if(master)master.gain.value=Number(e.target.value);};
+$('loop').onclick=()=>{loop=!loop;$('loop').setAttribute('aria-pressed',String(loop));};
+$('wake').disabled=!markers.length;
+$('wake').onclick=()=>seek((markers.find(j=>j*step>pos+.05)??markers[0])*step);
+const map=$('timeline');
+let drag=null;
+function at(e){
+    const rect=map.getBoundingClientRect();
+    return clamp((e.clientX-rect.x-left)/(rect.width-left-right),0,1)*length;
+}
+map.onpointerdown=e=>{
+    map.setPointerCapture(e.pointerId);
+    drag={anchor:at(e),resume:playing};pause();seek(drag.anchor);
+};
+map.onpointermove=e=>{
+    if(!drag)return;
+    const a=drag.anchor,b=at(e);
+    region=Math.abs(a-b)>.04 ? [Math.min(a,b),Math.max(a,b)] : null;
+    pos=region ? region[0] : b;paint();
+};
+map.onpointercancel=()=>{drag=null;};
+map.onpointerup=()=>{if(drag?.resume)run();drag=null;};
+map.ondblclick=()=>seek(pos);
+$('polar').onpointermove=e=>{
+    const r=e.currentTarget.getBoundingClientRect();
+    probe=(Math.round(Math.atan2(e.clientX-r.x-r.width/2,r.y+r.height/2-e.clientY)*72/tau)+72)%72;
+    drawPolar(index(pos));
+};
+$('polar').onpointerleave=()=>{probe=null;drawPolar(index(pos));};
+window.addEventListener('keydown',e=>{
+    if(e.target.matches('input,select,button')||e.metaKey||e.ctrlKey||e.altKey)return;
+    if(e.code==='Space'){e.preventDefault();toggle();}
+    if(e.key==='Home')seek(0);
+    if(e.key==='ArrowLeft')seek(pos-.1);
+    if(e.key==='ArrowRight')seek(pos+.1);
+    if(e.key==='Escape')seek(pos);
+});
+$('export').onclick=()=>{
+    const [a,b]=region||[0,length];
+    const slice=audio[current()].subarray(Math.round(a*rate),Math.round(b*rate));
+    const head=new DataView(new ArrayBuffer(44));
+    const text=(p,str)=>[...str].forEach((ch,j)=>head.setUint8(p+j,ch.charCodeAt(0)));
+    const uint=(p,v)=>head.setUint32(p,v,true);
+    text(0,'RIFF');uint(4,36+slice.byteLength);text(8,'WAVEfmt ');uint(16,16);
+    uint(20,65537);uint(24,rate);uint(28,rate*2);uint(32,(16<<16)+2);
+    text(36,'data');uint(40,slice.byteLength);
+    const link=document.createElement('a');
+    link.href=URL.createObjectURL(new Blob([head,slice],{type:'audio/wav'}));
+    link.download='micd-'+title().replaceAll(' ','-')+(region?'-clip':'')+'.wav';
+    link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+};
+new ResizeObserver(refresh).observe(document.querySelector('main'));
+refresh();
+}
+</script>

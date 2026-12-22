@@ -226,7 +226,13 @@ Each daemon owns one hardware domain and exposes it via the adapter protocol.
 3. Probe accessible `/dev/i2c-*` buses conservatively
 4. Fall back to the in-memory stub
 
-The visualizer maps its 12 levels to the 12 physical RGB pixels and expires
+The local socket advertises `visualizer_rgb_supported` in `status`. A passive
+`visualizer` overlay can send `{action:"rgb", pixels:"72 hex chars", brightness:0-100, owner}`.
+Each pixel is RRGGBB in ring order. Check `accepted` on the reply. These
+frames keep the music timeout, output limits and owner-scoped stop. They
+yield to music and system displays and leave the idle timer alone.
+
+The music visualizer maps its 12 levels to the 12 physical RGB pixels and expires
 after 420 ms without a frame. The LED daemon derives a hysteretic acoustic
 mood (`calm`, `balanced`, `energetic`, or `intense`) from energy, spectral
 balance, and positive spectral flux. Mood selects the colour family and motion

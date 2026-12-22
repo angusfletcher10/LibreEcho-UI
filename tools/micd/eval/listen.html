@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Array lab · Paired listening test</title>
+<style>
+:root{color-scheme:dark;--ink:#eef3f6;--dim:#a8b5c4;--line:#30404b;--mint:#74e5bc;--gold:#f8b47c}
+*{box-sizing:border-box}
+body{background:#0d1219;color:var(--ink);font:15px/1.45 system-ui;margin:auto;max-width:1080px;padding:24px 3% 50px}
+header,.group,.row,button{display:flex;align-items:center;gap:12px}
+header,.row{justify-content:space-between;flex-wrap:wrap}
+header{font:13px ui-monospace,monospace;letter-spacing:.06em;color:var(--mint);padding-bottom:10px}
+h1{font-size:clamp(24px,4vw,32px);letter-spacing:-.04em;margin:10px 0}
+h2{margin:0;font-size:17px}p{color:var(--dim);margin:6px 0 16px}
+section{background:#151e28;border:1px solid var(--line);border-radius:16px;padding:20px;margin-top:16px}
+button,select{cursor:pointer;background:#202c37;border:1px solid #394958;color:inherit;border-radius:8px;font:inherit;padding:9px 11px}
+button{justify-content:space-between;text-align:left}
+button:hover,select:hover,button[aria-pressed=true]{background:#2a3947;border-color:#94adbb}
+button[aria-pressed=true]{outline:1px solid #bccedc}
+button b,td,th{font-variant-numeric:tabular-nums}
+button b{font:14px ui-monospace,monospace}
+[data-team=c]{color:var(--mint)}[data-team=a]{color:var(--gold)}
+#taps{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin:14px 0 18px}
+audio{width:100%;height:42px}
+small,header span,.sub{font-size:13px;color:var(--dim)}
+.sub{margin-top:9px} .table{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:14px;text-align:right}
+th:first-child,td:first-child{text-align:left}
+td,th{border-bottom:1px solid var(--line);padding:9px 7px;white-space:nowrap}
+th{color:var(--dim);font-weight:500}td button{padding:0;border:none;background:transparent;font:inherit}
+tr.on{background:#223242}
+tfoot{font-weight:700}tfoot td{border-bottom:none}
+@media(max-width:670px){.group{flex-wrap:wrap;gap:5px}section{padding:13px}#taps{grid-template-columns:1fr}button,select{font-size:14px}}
+</style>
+<header>ARRAY LAB <span>32 simulated scenes · 16 kHz</span></header>
+<h1>Which voice comes through?</h1>
+<p>Play a four-second loop and switch outputs on the same words. The reference contains the wanted voice with room reflections. All tracks retain their original gain.</p>
+<section>
+<div class="row"><div class="group"><select id="scene" aria-label="Scene"></select><select id="voice" aria-label="Voice"></select></div>
+<div class="group"><select id="mode" aria-label="Test"><option>Wake-directed audio</option><option>Individual source streams</option></select>
+<select id="metric" aria-label="Metric"><option>SNR gain</option><option>SI-SDR gain</option></select></div></div>
+<div id="taps"></div>
+<div class="row"><h2 id="now"></h2><small id="case"></small></div>
+<audio controls loop preload="auto" id="audio"></audio>
+<div class="sub" id="how"></div>
+</section>
+<section>
+<div class="row"><h2 id="heading"></h2><small>Mean gain across four voices · dB</small></div>
+<p id="help"></p>
+<div class="table"><table><thead id="cols"></thead><tbody id="body"></tbody><tfoot id="total"></tfoot></table></div>
+<div class="sub">Choose a room in the table to hear it. Positive values beat the centre microphone. Both engines pass through the centre mic when there is no eligible track.</div>
+</section>
+<script>
+const rows=__ROWS__;
+const clips=__CLIPS__;
+const $=id=>document.getElementById(id);
+const groups=[...new Set(rows.map(r=>r.scene))], voices=[...new Set(rows.map(r=>r.voice))];
+groups.forEach(name=>$('scene').add(new Option(name)));
+voices.forEach(name=>$('voice').add(new Option(name)));
+const names={raw:'Centre mic',reference:'Voice alone',filtered:'Codex · Filtered',linear:'Codex · Linear',
+  null:'Claude · Null',mvdr:'Claude · MVDR','micd-source':'Codex · Source','arrayd-source':'Claude · Source'};
+const fmt=n=>(n>0?'+':'')+n.toFixed(2);
+const team=key=>key==='raw'||key==='reference'?'':names[key].startsWith('Codex')?'c':'a';
+const source=()=>$('mode').selectedIndex===1;
+const field=()=>$('metric').selectedIndex?'sdr_gain':'snr_gain';
+const metric=(row,k)=>source()?row[k.split('-')[0]]['source_'+field()]:row[k][field()];
+const taps=()=>source()?['micd-source','arrayd-source']:['filtered','linear','null','mvdr'];
+const player=$('audio');
+let active='raw';
+function change(key,reset=false){
+    const index=rows.findIndex(r=>r.scene===$('scene').value && r.voice===$('voice').value);
+    const r=rows[index], play=!player.paused, pos=reset?0:player.currentTime;
+    active=key;
+    player.src='data:audio/wav;base64,'+clips[index][key];
+    player.currentTime=pos;
+    if(play)player.play().catch(()=>{});
+    $('now').textContent=names[key];
+    $('case').textContent=r.scene+' · '+r.voice+' · '+(index+1)+' / '+rows.length;
+    $('taps').replaceChildren();
+    for(const k of ['raw','reference',...taps()]){
+        const b=document.createElement('button');
+        b.dataset.team=team(k);
+        b.setAttribute('aria-pressed',String(k===key));
+        b.append(names[k]);
+        const value=document.createElement('b');
+        value.textContent=k==='raw'?'0 dB':k==='reference'?'Reference':fmt(metric(r,k))+' dB';
+        b.append(value); b.onclick=()=>{if(active!==k)change(k);}; $('taps').append(b);
+    }
+    const pct=source()?'source_pct':'correct_pct';
+    $('how').textContent=(source()?'Wanted direction available':'Selected direction within 20°')+
+        '   ·   Codex '+Math.round(r.micd[pct])+'%   ·   Claude '+Math.round(r.arrayd[pct])+'%';
+    $('heading').textContent=field()==='sdr_gain'?'Signal quality (SI-SDR gain)':'Voice over noise (SNR gain)';
+    $('help').textContent=(source()?'No wake cue. A scorer uses known angles to pick the matching source. ':'Both engines get the same wake time. ')+
+        (field()==='sdr_gain'?'This score penalises changes to the reference waveform, including distortion.':
+        'The score compares wanted voice power with residual noise power. Listen for missing words and changes in tone too.');
+    $('cols').innerHTML='<tr><th>Room</th>'+taps().map(k=>'<th data-team="'+team(k)+'">'+names[k]+'</th>').join('')+'</tr>';
+    const cells=items=>taps().map(k=>'<td>'+fmt(items.reduce((sum,r)=>sum+metric(r,k),0)/items.length)+'</td>').join('');
+    $('body').replaceChildren();
+    for(const g of groups){
+        const tr=$('body').insertRow();
+        if(g===r.scene)tr.className='on';
+        tr.innerHTML='<td><button>'+g+'</button></td>'+cells(rows.filter(v=>v.scene===g));
+        tr.querySelector('button').onclick=()=>{$('scene').value=g;change(active,true);};
+    }
+    $('total').innerHTML='<tr><td>All 32</td>'+cells(rows)+'</tr>';
+}
+$('scene').value='Living room';
+$('scene').onchange=$('voice').onchange=()=>change(active,true);
+$('mode').onchange=()=>change('raw');
+$('metric').onchange=()=>change(active);
+change(active);
+</script>
+</html>

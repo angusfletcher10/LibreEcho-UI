@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0b0e12">
+<title>Dot Monitor</title>
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="monitor.js"></script>
+</head>
+<body>
+<svg width="0" height="0" class="defs" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<symbol id="headphones" viewBox="0 0 24 24"><path d="M3 16v-4a9 9 0 0 1 18 0v4M3 14q0-2 2-2h2v8H5q-2 0-2-2zm18 0q0-2-2-2h-2v8h2q2 0 2-2z"/></symbol>
+<symbol id="help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4.1 1.92C12.4 12 12 12.4 12 13.5M12 16.6v.1"/></symbol>
+<symbol id="close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+<symbol id="power" viewBox="0 0 24 24"><path d="M12 3v9M6 6a9 9 0 1 0 12 0"/></symbol>
+<symbol id="volume" viewBox="0 0 24 24"><path d="M3 9v6h4l5 4V5L7 9zM16 9a5 5 0 0 1 0 6m3-9a9 9 0 0 1 0 12"/></symbol>
+<symbol id="muted" viewBox="0 0 24 24"><path d="M3 9v6h4l5 4V5L7 9zM16 9l6 6m0-6-6 6"/></symbol>
+<symbol id="back" viewBox="0 0 24 24"><path d="M4 10a8.5 8.5 0 1 1 .4 6M4 4v6h6"/><text x="9.3" y="16.6" fill="currentColor" font-family="system-ui" font-size="10" font-weight="700" stroke="none">5</text></symbol>
+<symbol id="next" viewBox="0 0 24 24"><path d="M20 10a8.5 8.5 0 1 0-.4 6M20 4v6h-6"/><text x="9.3" y="16.6" fill="currentColor" font-family="system-ui" font-size="10" font-weight="700" stroke="none">5</text></symbol>
+<symbol id="pause" viewBox="0 0 24 24"><path d="M7 5h3v14H7zm7 0h3v14h-3z" fill="currentColor"/></symbol>
+<symbol id="stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor"/></symbol>
+<symbol id="play" viewBox="0 0 24 24"><path d="M6 4v16l13-8z" fill="currentColor"/></symbol>
+<symbol id="antenna" viewBox="0 0 24 24"><path d="M5 6a9 9 0 0 0 0 12M19 6a9 9 0 0 1 0 12M8 9a5 5 0 0 0 0 6M16 9a5 5 0 0 1 0 6"/><circle cx="12" cy="12" r="1" fill="currentColor"/></symbol>
+<symbol id="focus" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><path d="M12 2v4m0 12v4M2 12h4m12 0h4"/></symbol>
+<symbol id="mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0m-7 7v3m-3 0h6"/></symbol>
+<symbol id="agent" viewBox="0 0 24 24"><path d="M3 10v4m4-8v12m5-15v18m5-14v10m4-7v4"/></symbol>
+<symbol id="target" viewBox="0 0 24 24"><path d="M4 15a9 9 0 0 1 13-11M7 14a6 6 0 0 1 8.5-7M5 18a9 9 0 0 0 15-9"/><circle cx="12" cy="12" r="2.5" fill="currentColor"/></symbol>
+<symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+<symbol id="repeat" viewBox="0 0 24 24"><path d="M16 3l4 4-4 4M4 11v-1q0-3 3-3h13M8 21l-4-4 4-4m12 0v1q0 3-3 3H4"/></symbol>
+<symbol id="plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+<symbol id="minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+</svg>
+<header><div class="wrap bar">
+  <div class="brand"><img src="icon.svg" width="34" height="34" alt=""><h1>Dot Monitor</h1></div>
+  <span id="device">Echo Dot <span> / </span> 2nd gen</span>
+  <div class="actions">
+    <span id="status" role="status"><i></i><span>Connecting</span></span>
+    <button id="capture" hidden title="Stop receiving audio in this tab and keep its history"><svg><use href="#stop"/></svg><span>Stop capture</span></button>
+    <button class="icon" id="about" title="About the monitor" aria-label="About the monitor"><svg><use href="#help"/></svg></button>
+    <button class="icon" id="powerButton" title="Disconnect and clear history" aria-label="Disconnect and clear history"><svg><use href="#power"/></svg></button>
+  </div>
+</div></header>
+<main class="wrap">
+  <section class="field">
+    <div class="heading">
+      <h2>Sound field</h2><span id="count" class="badge">0 sources</span>
+      <button id="patterns" class="switch" role="switch" aria-checked="false" aria-label="Beam patterns"><span>Beam patterns</span><i></i></button>
+      <button id="trails" class="switch" role="switch" aria-checked="true">Trails<i></i></button>
+    </div>
+    <div id="patternBar" hidden>
+      <label for="frequency">Est. gain</label>
+      <select id="frequency" aria-label="Beam pattern frequency">
+        <option value="500">500 Hz</option><option value="1000">1 kHz</option>
+        <option value="2000" selected>2 kHz</option><option value="3000">3 kHz</option>
+        <option value="4000">4 kHz</option>
+      </select>
+      <output id="probe"></output>
+    </div>
+    <div class="map">
+      <canvas id="radar" aria-label="Directions around the Echo Dot, clockwise from zero degrees"></canvas>
+      <div id="points"></div>
+      <div class="notice" id="notice"><div class="spinner"></div><strong id="noticeTitle">Connecting to the Dot</strong><span id="detail"></span><button id="retry" hidden>Reconnect</button></div>
+    </div>
+    <div class="caption">
+      <button id="discoveryKey" title="Select Discovery"><i></i>Discovery <output id="discoveryAngle">—</output></button>
+      <span id="selectedKey" hidden><i id="beamDot"></i><b id="beamName"></b><output id="direction"></output></span>
+      <span class="spacer"></span><span id="fieldTime">LIVE</span>
+    </div>
+  </section>
+  <section class="streams">
+    <div class="heading">
+      <h2>Audio streams</h2>
+      <div class="tabs"><button id="mixes" aria-pressed="true">Streams</button><button id="mics" aria-pressed="false">Raw mics</button></div>
+    </div>
+    <div id="list"></div>
+    <div class="caption" id="legend"><span id="hint">Select a stream to monitor</span><span class="spacer"></span>RMS · dBFS</div>
+  </section>
+  <section class="timeline">
+    <div class="heading">
+      <h2>Timeline</h2><span class="badge" id="duration">60s</span>
+      <button id="wake" hidden>Last wake</button>
+      <span class="spacer"></span><span id="offset"></span><output id="time">00:00.000</output>
+      <button id="live" class="now" disabled><svg><use href="#pause"/></svg><span>Pause view</span></button>
+    </div>
+    <div class="editBar">
+      <div class="zoomControls" role="group" aria-label="Timeline zoom">
+        <button id="zoomOut" title="Zoom out (−)" aria-label="Zoom out"><svg><use href="#minus"/></svg></button>
+        <button id="fit" title="Show all audio (0)">Fit</button>
+        <button id="zoomIn" title="Zoom in (+)" aria-label="Zoom in"><svg><use href="#plus"/></svg></button>
+      </div>
+      <button id="loop" aria-pressed="false" title="Drag to select a loop, or Shift-drag directly"><svg><use href="#repeat"/></svg><span>Select loop</span></button>
+      <div class="loopInfo">
+        <output id="loopRange">Shift-drag on the waveform to loop</output>
+        <button id="fitLoop" hidden>Zoom to loop</button>
+      </div>
+      <label class="speed">Speed
+        <select id="speed" aria-label="Playback speed" title="Slower playback lowers pitch">
+          <option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="0.75">0.75×</option>
+          <option value="1" selected>1×</option>
+        </select>
+      </label>
+    </div>
+    <div id="scrub" role="slider" aria-label="Audio history" tabindex="0" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0">
+      <canvas id="wave"></canvas><div id="tip" hidden></div>
+    </div>
+    <div id="overview" hidden title="Drag to move through the capture" role="slider" aria-label="Timeline overview" tabindex="0" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0"><i></i><b></b></div>
+    <div class="controls">
+      <div class="selected"><svg><use href="#headphones"/></svg><div><strong id="choice">Discovery</strong><span id="output">System output</span></div></div>
+      <div class="transport">
+        <button class="icon" id="back5" title="Back five seconds (Shift + ←)" aria-label="Back five seconds"><svg><use href="#back"/></svg></button>
+        <button class="step" id="back100" title="Pause and step back 100 ms (←)" aria-label="Step back 100 milliseconds">−100 ms</button>
+        <button id="playAudio" disabled><svg><use href="#play"/></svg><span>Listen</span></button>
+        <button class="step" id="next100" title="Pause and step forward 100 ms (→)" aria-label="Step forward 100 milliseconds">+100 ms</button>
+        <button class="icon" id="next5" title="Forward five seconds (Shift + →)" aria-label="Forward five seconds"><svg><use href="#next"/></svg></button>
+      </div>
+      <div class="volume">
+        <button class="icon" id="mute" title="Mute playback (M)" aria-label="Mute playback"><svg><use href="#volume"/></svg></button>
+        <input type="range" min="-42" max="24" step="1" value="0" id="gain" aria-label="Playback gain in decibels"><output id="db">0 dB</output>
+      </div>
+    </div>
+  </section>
+  <footer><span id="foot">16 kHz · Mono PCM</span><span id="historyState">60 seconds in memory · No files saved</span></footer>
+</main>
+<dialog id="replace">
+  <h2>Start a new capture?</h2>
+  <p>This clears the audio and events held in this tab and starts listening to the Dot again.</p>
+  <form method="dialog"><button value="cancel" autofocus>Keep history</button><button value="start">Clear and start</button></form>
+</dialog>
+<dialog id="info">
+  <form method="dialog"><button class="icon" aria-label="Close"><svg><use href="#close"/></svg></button></form>
+  <h2>Listening to your Dot</h2>
+  <p>Select your headphones in <b>Mac Control Center → Sound</b>, then press Listen. Keep the volume low to start. The monitor uses your system output and never requests your Mac microphone.</p>
+  <p><b>Direction</b> is measured clockwise in the Dot’s coordinate system. Distance from the center is for display only. Dots are estimated directions, not speaker identities. Trails cover the preceding two seconds.</p>
+  <p><b>Agent feed</b> is microphone audio available to the assistant. The Dot’s spoken replies are separate. The <span class="agentBadge">→ Agent</span> tag marks the input whose samples match the feed exactly at the playhead. Selecting a row changes only your headphones.</p>
+  <p><span class="wakeBadge">Wake</span> marks the source the Dot associated with “Alexa” for five seconds. The Dot can detect the word in an isolated stream. When Discovery detects it, the Dot assigns an ID only if exactly one tracked source is within 20° of that direction. Even a TV can trigger a wake.</p>
+  <p>The agent normally gets the center microphone. After a wake, it gets the assigned source for up to five seconds while that ID is available. If the source disappears, the center mic takes over. Silence, identical streams or a missing feed can leave the routing unclear.</p>
+  <p><b>Discovery</b> suppresses background noise. <b>Center mic</b> is the calibrated center channel. SNR is an estimate. Held means a track is being kept through pauses.</p>
+  <p>The mint arrow always shows the reported <b>Discovery</b> bearing. The wedge is a direction cue. Turn on <b>Beam patterns</b> to estimate each beam’s sensitivity by frequency. Larger radii mean higher gain. Point at the map for dB relative to each beam’s intended direction.</p>
+  <p>The browser models the seven-mic geometry and uses recent raw audio to estimate Discovery’s background suppression. The Dot does not send its exact weights. While the estimate warms up, Discovery shows a delay-and-sum reference. Individual mics have no beam pattern.</p>
+  <p><b>Raw mics</b> lets you hear each physical microphone before beamforming. The outer mic angles use the configured Dot layout.</p>
+  <p>Drag the timeline to replay a moment, switch streams to compare, or click an amber marker to hear a wake. Click a colored bar under the waveform to revisit that source. Gray audio is the center mic for reference. A missing source is silent. The power button disconnects this browser and clears its history.</p>
+  <p><b>Pause view</b> holds the playhead without starting sound. New audio still replaces history after 60 seconds. <b>Stop capture</b> disconnects this tab from the feed and keeps all its buffered streams available for review. The Dot keeps running. Reloading or closing the page clears the buffer.</p>
+  <p>The clock counts from capture start. Step by 100 ms to compare the map, levels and wake assignment. The Dot updates the readings every 16 ms. <b>New capture</b> asks before clearing your history.</p>
+  <p>Use <b>+</b> and <b>−</b> to zoom around the playhead. Drag the strip below the waveform to move through the recording. <b>Fit</b> shows the whole timeline.</p>
+  <p>Choose <b>Select loop</b> and drag across the waveform, or hold Shift and drag. Move either edge to adjust the loop. Press Play and switch streams to compare the same passage. <b>Stop capture</b> keeps your loop from rolling out of the live buffer. <b>Speed</b> slows both sound and visuals and lowers pitch. Go live restores normal speed and clears the loop.</p>
+  <div class="shortcuts"><kbd>←</kbd><kbd>→</kbd> Step 100 ms <kbd>Shift</kbd> + arrows Skip 5 s <kbd>Space</kbd> Listen / pause <kbd>L</kbd> Live <kbd>M</kbd> Mute</div>
+</dialog>
+</body>
+</html>
