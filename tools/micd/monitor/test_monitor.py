@@ -135,12 +135,29 @@ class Monitor(unittest.TestCase):
                 ids = [s[0] for s in sources]+[0]*(4-len(sources))
                 angles = [s[1] for s in sources]+[0]*(4-len(sources))
                 head = struct.pack('<Q11i4x', i*256, 1, len(sources), *ids, *angles, bearing)
-                pcm = b''.join(struct.pack('<h', amp)*256 for _, _, amp in sources)
+                pcm = b''.join(amp if isinstance(amp, bytes) else struct.pack('<h', amp)*256
+                               for _, _, amp in sources)
                 result = trace.push(head+bytes(1024)+pcm.ljust(2048, b'\0'), i*256)
                 if result:
                     rows.append(result['trial'])
             self.assertEqual(len(rows), len(blocks))
             return rows
+
+    def test_priority_minus_80_dbfs_and_quiet_release(self):
+        # Mix amplitudes 3 and 4 around 3.2768 RMS without rounding to
+        # an integer PCM sample. Repeat the same 16 ms hop five times.
+        def block(fours):
+            pcm = struct.pack('<256h', *([4]*fours + [3]*(256-fours)))
+            return (0, [(1, 90, pcm)])
+
+        below, above = block(63), block(64)
+        rows = self.trial([below, above]+[below]*5)
+        self.assertEqual([r['candidates'][0]['active'] for r in rows], [0, 1, 1, 1, 1, 1, 0])
+        self.assertIsNone(rows[0]['source'])
+        self.assertEqual(rows[1]['source']['id'], 1)
+        self.assertGreater(rows[1]['candidates'][0]['penalty'], 0)
+        self.assertEqual(rows[2]['candidates'][0]['penalty'], 0)
+        self.assertIsNone(rows[-1]['source'])
 
     def test_priority_single_track_wrap_and_hold(self):
         lone = [(1, 350, 1400)]

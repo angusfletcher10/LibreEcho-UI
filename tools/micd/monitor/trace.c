@@ -46,6 +46,8 @@ typedef struct {
  * around its direction, but never transfer PCM or classifier state. */
 static Candidate *select_track(Priority *q, Detector *d, const Listener *p)
 {
+    /* −80 dBFS in PCM16 mean-square units. Keep the rise boost independent. */
+    const double activity_power = 32768.0 * 32768.0 * 1e-8;
     int busy[360] = {0};
     uint64_t tick = p->sample/BLOCK;
     for (int i=0; i<SOURCES; ++i) {
@@ -55,7 +57,7 @@ static Candidate *select_track(Priority *q, Detector *d, const Listener *p)
         double power = 0;
         for (int j=0; j<BLOCK; ++j) power += (double)b->pcm[j]*b->pcm[j];
         power /= BLOCK;
-        if (power >= 32*32) {
+        if (power >= activity_power) {
             for (int j=-10; j<=10; ++j) busy[(b->angle+j+360)%360] = 1;
             s->active = 5;
         } else if (s->active) --s->active;

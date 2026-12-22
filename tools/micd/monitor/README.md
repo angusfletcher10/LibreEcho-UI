@@ -87,8 +87,10 @@ The reference model scores never affect selection or trigger a wake.
 
 - **Covered** means within 20° of the reported Discovery bearing, including
   across 0°. A single active source outside this window is eligible.
-- **Quiet** means below 32 RMS on the PCM16 scale for five 80 ms blocks.
-  Activity adds 80 ms to the direction's history within ±10° each turn.
+- **Quiet** means the source has yet to reach −80 dBFS (3.2768 RMS on the
+  PCM16 scale) or has fallen below it for five consecutive 80 ms blocks.
+  Each block at or above the threshold adds 80 ms to the direction's history
+  within ±10°.
   Quiet time subtracts at the same rate. A direction keeps its history
   across ID changes, up to 30 seconds. The weight is
   `1 / (1 + 0.3 × active seconds)`. This gives a 75% penalty at 10 seconds
