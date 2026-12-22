@@ -693,26 +693,26 @@ for i in range(0, len(data), step):
                 traces = stack.enter_context(source_client._request(endpoint, 'subscribe_trace', {}, 3))
                 self.assertTrue(json.loads(traces.readline())['data']['subscribed'])
                 self.latch.write_text('0\n')
-                clocks = []
+                clocks, decisions = [], []
                 for block in source_client._blocks(audio, 24+2*HOP):
                     magic, version, flags, start, count, pad = struct.unpack_from('<IHHQII', block)
                     self.assertEqual((magic, version, flags, count, pad), (0x3153564c, 1, 0, HOP, 0))
                     clocks.append(start)
+                    # Subscribers are nonblocking. Drain both feeds as they
+                    # arrive so the test never simulates a stalled monitor.
+                    if start and start % 1280 == 0:
+                        row = json.loads(traces.readline())
+                        self.assertEqual(row['sample'], start)
+                        self.assertEqual(row['policy'], 'priority' if priority else 'hybrid')
+                        if row['hit']:
+                            decisions.append(row['hit'])
                     if start >= 4*RATE:
                         break
                 self.assertEqual(clocks, list(range(0, 4*RATE+1, HOP)))
                 event = json.loads(events.readline())
                 self.assertEqual(event['event'], 'wake_detected')
                 self.assertIn(event['data']['detection_sample'], clocks)
-                for sample in range(1280, 4*RATE, 1280):
-                    row = json.loads(traces.readline())
-                    self.assertEqual(row['sample'], sample)
-                    self.assertEqual(row['policy'], 'priority' if priority else 'hybrid')
-                    if row['hit']:
-                        self.assertEqual(row['hit']['sample'], event['data']['detection_sample'])
-                        break
-                else:
-                    self.fail('missing decision on the device trace')
+                self.assertEqual([h['sample'] for h in decisions], [event['data']['detection_sample']])
                 state = call('status')['data']
                 self.assertEqual(state['listener'], 'micd-hybrid')
                 self.assertTrue(state['inference_active'])
