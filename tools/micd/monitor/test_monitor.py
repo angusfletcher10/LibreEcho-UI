@@ -111,16 +111,96 @@ class Monitor(unittest.TestCase):
         with self.assertRaises(ValueError):
             feed.unpack_listener(listener(0, (42, 42)))
 
-    def test_native_trace_on_listener_clock(self):
+    def native_trace(self, stack):
         root = Path(__file__).resolve().parents[3]
         track = root/'src/adapter/tracking'
+        build = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-pthread',
+                        '-I', track, Path(__file__).with_name('trace.c'),
+                        track/'wake/hybrid.c', root/'tests/test_monitor_model.c',
+                        '-lm', '-o', build/'wake-trace'], check=True, timeout=15)
+        return feed.WakeTrace(stack, build)
+
+    def trial(self, blocks):
+        """Each entry is (Discovery angle, [(ID, angle, amplitude), ...])."""
         with ExitStack() as stack:
-            build = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-            subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-pthread',
-                            '-I', track, Path(__file__).with_name('trace.c'),
-                            track/'wake/hybrid.c', root/'tests/test_monitor_model.c',
-                            '-lm', '-o', build/'wake-trace'], check=True, timeout=15)
-            trace = feed.WakeTrace(stack, build)
+            trace = self.native_trace(stack)
+            rows = []
+            # The Discovery bearing at the next boundary belongs to the
+            # completed block. Deliberately give intervening hops a different one.
+            for i in range(len(blocks)*5+1):
+                index = i//5
+                _, sources = blocks[min(index, len(blocks)-1)]
+                bearing = blocks[index-1][0] if i and i%5 == 0 else 90
+                ids = [s[0] for s in sources]+[0]*(4-len(sources))
+                angles = [s[1] for s in sources]+[0]*(4-len(sources))
+                head = struct.pack('<Q11i4x', i*256, 1, len(sources), *ids, *angles, bearing)
+                pcm = b''.join(struct.pack('<h', amp)*256 for _, _, amp in sources)
+                result = trace.push(head+bytes(1024)+pcm.ljust(2048, b'\0'), i*256)
+                if result:
+                    rows.append(result['trial'])
+            self.assertEqual(len(rows), len(blocks))
+            return rows
+
+    def test_priority_single_track_wrap_and_hold(self):
+        lone = [(1, 350, 1400)]
+        rows = self.trial([(10, lone), (11, lone), (10, lone), (11, lone)])
+        self.assertIsNone(rows[0]['source'])
+        self.assertEqual(rows[0]['candidates'][0]['gap'], 20)
+        self.assertGreater(rows[0]['candidates'][0]['score'], .55)
+        self.assertEqual(rows[1]['source']['id'], 1)
+        self.assertEqual(rows[1]['source']['support'], 1)  # covered block cannot vote
+        self.assertEqual(rows[1]['hold'], 2)
+        self.assertIsNone(rows[2]['source'])  # covering the source breaks the hold
+        self.assertEqual(rows[2]['hold'], 0)
+
+    def test_priority_buffer_order_and_reset(self):
+        # A single high score should reserve exactly two more turns for B.
+        a, b = (1, 45, 100), (2, 145, 100)
+        rows = self.trial([(0, [a, (2, 145, 1400)]), (0, [b, a]), (0, [a, b]),
+                           (0, [b, a]), (0, [a, b])])
+        self.assertEqual([r['source']['id'] for r in rows], [2, 2, 2, 1, 2])
+        self.assertEqual([r['hold'] for r in rows[:3]], [2, 1, 0])
+        self.assertEqual(rows[3]['calls'], 4)
+        self.assertEqual(rows[3]['source']['support'], 0)
+        # Force a switch. The delayed stream must catch up in order rather
+        # than dropping its high first score.
+        rows = self.trial([(0, [a, (2, 145, 1400)]),
+                           (0, [(1, 45, 1400), b]), (145, [b, a])])
+        self.assertEqual(rows[2]['calls'], 3)
+        self.assertEqual(rows[2]['source']['score'], 0)
+        self.assertEqual(rows[2]['source']['support'], 1)
+        rows = self.trial([(45, [a])]*9 + [(0, [a])])
+        self.assertEqual((rows[-1]['calls'], rows[-1]['skipped']), (6, 4))
+
+    def test_priority_can_wake_without_a_rival(self):
+        rows = self.trial([(100, [(42, 30, 1400)])]*5)
+        self.assertEqual(rows[3]['hit']['source_id'], 42)
+        self.assertEqual(rows[3]['hit']['path'], 'source')
+        self.assertEqual(rows[3]['hit']['sample'], 1280)
+        self.assertEqual(rows[3]['hit']['emitted_sample'], 4*1280+256)
+
+    def test_priority_persistence_outlives_id_but_not_silence(self):
+        tv = (44, 357, 100)
+        replacement = (50, 2, 100)
+        newcomer = (61, 120, 100)
+        rows = self.trial([(220, [tv])]*376 + [(220, [replacement, newcomer])]*2
+                          + [(220, [replacement])]*2 + [(220, [(50, 2, 0)])]*375)
+        self.assertGreater(rows[350]['candidates'][0]['penalty'], rows[50]['candidates'][0]['penalty'])
+        self.assertEqual(rows[376]['source']['id'], 61)
+        self.assertEqual(rows[376]['calls'], 1)
+        weights = {s['id']:s['penalty'] for s in rows[376]['candidates']}
+        self.assertAlmostEqual(weights[50], .9)
+        self.assertLess(weights[61], .05)
+        # The newcomer leaves on the lookahead packet for block 377.
+        self.assertEqual(rows[377]['source']['id'], 50)  # soft penalty
+        self.assertEqual(rows[377]['calls'], 2)  # new ID owns only its own audio
+        self.assertEqual(rows[-1]['candidates'][0]['penalty'], 0)
+        self.assertIsNone(rows[-1]['source'])
+
+    def test_native_trace_on_listener_clock(self):
+        with ExitStack() as stack:
+            trace = self.native_trace(stack)
             sync = feed.Align(trace)
             # Start mid-block with an isolated voice and a quieter rival.
             # Discovery joins during arbitration and wins the tie.
@@ -183,6 +263,16 @@ assert.match(traceState(traceAt(8)),/second score/);
 assert.match(traceState({...traceAt(3),decide:4096}),/160 ms/);
 assert.match(traceState({...traceAt(3),lockout:2000}),/Cooldown/);
 assert.match(wakeLabel({id:7,angle:10,score:.872}),/0.872/);
+assert.equal(wakes.length,0);
+const trial={source:{id:42},hit:{source_id:42}};
+const trace={sample:25*hop,discovery,source:{id:12},trial};
+for(let i=23;i<=25;i++)
+  ingest({sample:i*hop,sources:[],trace:i===25?trace:null,wakes:[]},new Int16Array(hop*2));
+assert.equal(traceAt(end).source.id,42);
+assert.equal(decisionTick(),23);
+priority=false;
+assert.equal(traceAt(end).source.id,12);
+assert.equal(decisionTick(),-1);
 assert.equal(wakes.length,0);
 """
         subprocess.run(['node', '--input-type=module'], input=app+checks, text=True,

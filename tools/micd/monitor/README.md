@@ -54,7 +54,7 @@ simulated scores and events, including a near miss before the first wake.
    Each step spans five microphone frames. Zoom, replay and loops use the
    same time axis as the waveform. Select a score to monitor that stream.
 2. Mint follows Discovery. The second line uses the color of the isolated
-   source the [hybrid listener](../README.md#live-signal-path) also scored.
+   source that the selected policy scored.
    A gap means no score for that stream. The first five scores after a
    fresh classifier start are zero during warm-up.
 3. Check each stream separately. The last three scores must include two
@@ -72,6 +72,41 @@ The Mac starts with fresh history when it attaches and cannot see the
 device's inference queue. Under load the Dot can pause the isolated
 classifier. A local result can differ from the Dot's actual decision and
 never changes a wake badge or the agent feed.
+
+## Compare the two listening policies
+
+**Priority** is the default Mac experiment. **Current** replays the
+[installed hybrid algorithm](../README.md#live-signal-path). Switch at any
+playhead position to compare scores and local decisions on identical audio.
+Both always listen to Discovery. The Dot continues using its own policy.
+
+Each **continuous score** comes from an independent Alexa model history
+for one ID. Click to hear that stream. Each row shows the angle from
+Discovery, the direction penalty and the source's status under Priority.
+The reference model scores never affect selection or trigger a wake.
+
+- **Covered** means within 20° of the reported Discovery bearing, including
+  across 0°. A single active source outside this window is eligible.
+- **Quiet** means below 32 RMS on the PCM16 scale for five 80 ms blocks.
+  Activity adds 80 ms to the direction's history within ±10° each turn.
+  Quiet time subtracts at the same rate. A direction keeps its history
+  across ID changes, up to 30 seconds. The weight is
+  `1 / (1 + 0.3 × active seconds)`. This gives a 75% penalty at 10 seconds
+  and 90% at 30 seconds. It does not identify a TV or a person.
+- **Waiting** earns priority each eligible turn. A rise in power over the
+  moving background boosts the weight up to 2×. The highest weighted wait
+  wins. A score of at least 0.20 reserves the next two blocks on that
+  source, provided it remains eligible. Further qualifying scores renew it.
+- **Selected** processes up to five buffered blocks and the current block
+  in order. Each ID has separate audio, speech and classifier history.
+  Covered and quiet blocks can supply context during catch-up but cannot
+  vote. After overflow the display reports expired blocks and the model
+  restarts on the remaining contiguous audio. Lost IDs discard their audio.
+
+The block count shows isolated model calls on that turn. Two alternating
+active sources can require two calls every 80 ms, even though only one
+source is selected per turn. This experiment measures selection and missed
+audio on the Mac. It does not establish real-time capacity on the Dot.
 
 ## Listen and compare
 

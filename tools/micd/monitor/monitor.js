@@ -28,7 +28,8 @@ let end=0, first=0, wakes=[], active='discovery', tab='mixes', trails=true;
 // buffered frames, but has no network connection and cannot follow live.
 let live=true, stopped=false, cursor=0, dragging=false, listening=false, muted=false;
 let playRequest=0;
-let latestTrace=-1, latestDecision=-1;
+let latestTrace=-1, latestDecision=-1, latestTrial=-1;
+let priority=true;
 let speed=1, loop=null, selecting=false, expired=false;
 let zoomSpan=0, viewLeft=0, gesture=null;
 const minLoop=.05/step, minView=.1/step;
@@ -120,6 +121,12 @@ function ingest(meta, samples) {
   frames[end%capacity]={...meta,pcm,power,noise,route};
   if (meta.trace) latestTrace=end;
   if (meta.trace?.hit) latestDecision=end;
+  if (meta.trace?.trial) {
+    const t=meta.trace;
+    t.trial.sample=t.sample;
+    t.trial.discovery=t.discovery;
+    if (t.trial.hit) latestTrial=end;
+  }
   end++;
   for (const [sample,id,angle,button,score] of meta.wakes) {
     const n=Math.round((sample-first)/hop);
@@ -183,7 +190,7 @@ function reset() {
   speed=1;loop=gesture=null;selecting=expired=false;
   zoomSpan=viewLeft=0;
   end=cursor=0;
-  latestTrace=latestDecision=-1;
+  latestTrace=latestDecision=latestTrial=-1;
   background=new Background();
   first=0;wakes=[];activity.length=0;frames.fill(undefined);
   live=true;
@@ -549,8 +556,11 @@ function bindControls() {
       if (tick!==null) pauseAt(tick);
     };
   }
+  $('priority').onclick=()=>{priority=true;draw()};
+  $('current').onclick=()=>{priority=false;draw()};
   $('localDecision').onclick=()=>{
-    if (latestDecision>=lower() && latestDecision<upper()) pauseAt(latestDecision);
+    const tick=decisionTick();
+    if (tick>=lower() && tick<upper()) pauseAt(tick);
   };
   $('discoveryScore').onclick=()=>choose('discovery');
   $('sourceScore').onclick=()=>{
@@ -1088,8 +1098,15 @@ function detailLevel(key,from,to) {
 // after a missing block, even when the ring wraps.
 const blockHops=5;
 const blockAt=n=>n-(first/hop+n)%blockHops;
+function policyAt(n) {
+  const t=at(n)?.trace;
+  return priority && t?.trial?t.trial:t;
+}
+function decisionTick() {
+  return priority && at(latestTrace)?.trace?.trial?latestTrial:latestDecision;
+}
 function traceAt(head) {
-  return at(blockAt(Math.min(end-1,Math.floor(head))))?.trace;
+  return policyAt(blockAt(Math.min(end-1,Math.floor(head))));
 }
 function traceState(t) {
   if (!t) {
@@ -1116,14 +1133,49 @@ function blockTarget(head,direction) {
   const n=blockAt(Math.min(end-1,Math.floor(head)))+direction*blockHops;
   return n>=lower() && n<upper() && at(n)?.trace?n:null;
 }
+function showPolicies(head) {
+  const current=at(blockAt(Math.min(end-1,Math.floor(head))))?.trace;
+  const trial=current?.trial;
+  $('policies').hidden=!trial;
+  $('references').hidden=!trial?.candidates.length;
+  if (!trial) return;
+  $('priority').setAttribute('aria-pressed',String(priority));
+  $('current').setAttribute('aria-pressed',String(!priority));
+  const other=priority?current:trial;
+  $('comparison').textContent=(priority?'Current':'Priority')+' · '+
+    (other.source?title(other.source.id):'Discovery only')+' · '+traceState(other);
+  $('work').textContent='Priority · '+trial.calls+' block'+(trial.calls===1?'':'s')+
+    (trial.skipped?' · '+trial.skipped+' expired · Reset':'')+
+    (trial.hold?' · Hold '+(trial.hold*80)+' ms':'');
+  const list=$('candidates');
+  while (list.children.length>trial.candidates.length) list.lastElementChild.remove();
+  trial.candidates.forEach((s,i)=>{
+    let button=list.children[i];
+    if (!button) {
+      button=document.createElement('button');
+      button.onclick=()=>choose(Number(button.dataset.id));
+      list.append(button);
+    }
+    button.dataset.id=s.id;
+    button.style.setProperty('--color',sourceColor(s.id));
+    const picked=s.id===trial.source?.id;
+    const state=picked?'Selected':s.gap<=20?'Covered':s.active?'Waiting':'Quiet';
+    button.classList.toggle('picked',picked);
+    button.textContent='#'+s.id+'  '+s.score.toFixed(3)+' · '+s.gap+'° · '+
+      Math.round(s.penalty*100)+'% penalty · '+state;
+    button.title='Listen to '+title(s.id)+' · Continuous model score, separation from Discovery, direction penalty and Priority status';
+  });
+}
 function showTrace(head,left,size) {
   const t=traceAt(head);
-  $('traceMode').textContent=casting?'Simulated':'Local replay';
+  $('traceMode').textContent=(casting?'Simulated':'Local replay')+
+    (at(latestTrace)?.trace?.trial?(priority?' · Priority':' · Current'):'');
   $('traceState').textContent=traceState(t);
   if (!$('detector').open) return;
   const panel=$('tracePanel');
   panel.hidden=latestTrace<oldest();
   if (panel.hidden) return;
+  showPolicies(head);
   for (const key of ['discovery','source']) {
     const button=$(key+'Score'),s=t?.[key];
     button.disabled=!s;
@@ -1136,10 +1188,10 @@ function showTrace(head,left,size) {
   }
   $('priorBlock').disabled=blockTarget(head,-1)===null;
   $('nextBlock').disabled=blockTarget(head,1)===null;
-  const last=$('localDecision');
-  last.hidden=latestDecision<oldest();
-  last.disabled=latestDecision<lower() || latestDecision>=upper();
-  if (!last.hidden) last.textContent='Last local wake · '+timecode(latestDecision);
+  const last=$('localDecision'),decision=decisionTick();
+  last.hidden=decision<oldest();
+  last.disabled=decision<lower() || decision>=upper();
+  if (!last.hidden) last.textContent='Last local wake · '+timecode(decision);
   const event=lastWake(head);
   $('dotEvent').textContent=(casting?'Demo':'Dot')+' · '+(event?timecode(event.n)+' · '+wakeLabel(event):'No wake yet');
   const [c,w,h]=graphics($('scorePlot'));
@@ -1149,7 +1201,7 @@ function showTrace(head,left,size) {
   c.setLineDash([]);
   const start=blockAt(Math.max(oldest(),Math.floor(left)))-blockHops;
   for (let n=start;n<Math.min(end,left+size);n+=blockHops) {
-    const row=at(n)?.trace;
+    const row=policyAt(n);
     if (!row) continue;
     const a=x(n),b=x(Math.min(end,n+blockHops));
     if (row.decide) {
@@ -1160,7 +1212,7 @@ function showTrace(head,left,size) {
       const s=row[key];
       if (!s) continue;
       const color=s.id?sourceColor(s.id):mint;
-      const prev=at(n-blockHops)?.trace?.[key];
+      const prev=policyAt(n-blockHops)?.[key];
       const level=y(s.score);
       if (prev?.id===s.id) line(c,[a,y(prev.score)],[a,level],color,1.5);
       line(c,[a,level],[b,level],color,1.8);

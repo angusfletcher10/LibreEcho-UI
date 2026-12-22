@@ -5,8 +5,9 @@ import time
 from feed import HOP, packet
 
 
-def simulated_trace(sample, angle):
+def simulated_trace(sample, sources):
     """Illustrate a near miss followed by a confirmed Discovery wake."""
+    angle = sources[0]['angle']
     block = 5*HOP
     peak = (sample//240000*240000 + 80000)//block*block
     k = (sample-peak)//block
@@ -20,7 +21,21 @@ def simulated_trace(sample, angle):
     source = window({-29: .68, -2: .24, -1: .31, 0: .76, 1: .38}, 1) if -35 <= k <= 6 else None
     hit = dict(sample=peak, emitted_sample=sample+HOP, path='spatial', source_id=1,
                azimuth_deg=angle, confidence=.93) if k == 2 else None
-    return dict(sample=sample, discovery=discovery, source=source, hit=hit,
+    # Illustrate how Priority can cover another direction in parallel.
+    age = min(375, sample//block)
+    candidates = []
+    for s in sources:
+        gap = abs((s['angle']-angle+180) % 360-180)
+        duration = age if s['id'] < 3 else sample % (18*16000)//block
+        candidates.append(dict(id=s['id'], gap=gap, active=1,
+                               penalty=1-1/(1+9*duration/375),
+                               score=discovery['score'] if s['id'] == 1 else .01))
+    other = sources[1+sample//block % (len(sources)-1)]['id']
+    trial = dict(source=window({}, other), candidates=candidates,
+                 calls=len(sources)-1, skipped=0, hold=0, hit=hit,
+                 decide=peak+2*block+HOP if k in (0, 1) else 0,
+                 lockout=peak+28000 if k >= 2 else 0)
+    return dict(sample=sample, discovery=discovery, source=source, hit=hit, trial=trial,
                 decide=peak+2*block+HOP if k in (0, 1) else 0,
                 lockout=peak+28000 if k >= 2 else 0)
 
@@ -49,7 +64,7 @@ def generate(cancelled):
         mixed = list(map(sum, zip(*signals)))
         discovery = signals[0]
         sample = index*HOP
-        trace = simulated_trace(sample, sources[0]['angle']) if index and index % 5 == 0 else None
+        trace = simulated_trace(sample, sources) if index and index % 5 == 0 else None
         wake = [[trace['hit']['sample'], 1, sources[0]['angle'], False, .93]] if trace and trace['hit'] else []
         meta = dict(sample=sample, sources=sources, bearing=sources[0]['angle'],
                     wakes=wake, raw=True, agent=True)

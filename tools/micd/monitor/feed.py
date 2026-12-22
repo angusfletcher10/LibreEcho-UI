@@ -149,7 +149,7 @@ class WakeTrace:
         try:
             self.sock.sendall(block)
             if sample and sample % (5*HOP) == 0:
-                result = json.loads(self.reader.readline(1024))
+                result = json.loads(self.reader.readline(2048))
                 if isinstance(result, dict) and result.get('sample') == sample:
                     return result
                 raise ValueError('Unaligned detector')

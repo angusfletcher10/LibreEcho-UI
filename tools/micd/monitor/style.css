@@ -291,3 +291,23 @@ kbd{background:#273038;border-radius:4px;border:1px solid #414d56;color:#ebf6ff;
  #traceState{font-size:11px}
 }
 @media(max-width:590px){#detector{margin-inline:14px}}
+#policies,#references,#candidates{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px}
+#policies{margin:0 0 9px}
+#policies .tabs{margin:0}
+#policies .tabs button{height:24px}
+#policies [aria-pressed=true]{background:#21483f;color:var(--accent)}
+#work{margin-left:auto;font:11px var(--mono)}
+#references{margin-top:8px;font-size:11px}
+#candidates{gap:5px}
+#candidates button{color:#c2cbd4;background:#171d23;border:1px solid #303941;border-radius:6px;padding:5px 8px;font-variant-numeric:tabular-nums}
+#candidates button:before{content:"";background:var(--color);width:6px;height:6px;border-radius:50%}
+#candidates button.picked,#candidates button:hover{color:var(--color);border-color:var(--color)}
+@media(max-width:680px){
+ #work{margin-left:0}
+ #comparison{order:3;width:100%}
+ #references{align-items:flex-start;flex-direction:column}
+ #candidates,#candidates button{width:100%}
+ #candidates button{justify-content:flex-start}
+ #detector summary{flex-wrap:wrap}
+ #traceState{margin-left:0;flex-basis:100%;text-align:left;min-height:15px}
+}
