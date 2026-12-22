@@ -1025,9 +1025,23 @@ $(BUILD)/log.arm.o: src/log.c
 	$(CROSS_COMPILE)$(CC) -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard \
 		-D_POSIX_C_SOURCE=200809L -std=c99 -O2 -Isrc -c $< -o $@
 
+# Only the ARM Piper daemon uses these wrappers. Other ONNX users keep
+# their normal kernels. The fallback targets are the pinned ORT archives.
+PIPER_KERNEL_FLAGS := -O3 -ffp-contract=off -std=gnu11 -march=armv7-a -mtune=cortex-a53 -mfpu=neon-vfpv4 -mfloat-abi=hard -marm
+PIPER_OBJS := $(BUILD)/piper_sgemm.arm.o $(BUILD)/piper_col2im.arm.o
+PIPER_COL2IM := _ZN11onnxruntime4math8Col2imNdIfNS_11CPUMathUtilELi2EEEvPKT_PKxS7_xxS7_S7_S7_S7_iPS3_PT0_
+
+$(BUILD)/piper_sgemm.arm.o: src/adapter/piper/kernel.c src/adapter/piper/sgemm_microkernel.h
+	$(CROSS_COMPILE)$(CC) $(PIPER_KERNEL_FLAGS) -c $< -o $@
+
+$(BUILD)/piper_col2im.arm.o: src/adapter/piper/portable.c src/adapter/piper/col2im_fast.h
+	$(CROSS_COMPILE)$(CC) $(PIPER_KERNEL_FLAGS) -DVALIDATE -c $< -o $@
+
 $(BUILD)/libreecho-ttsd-sherpa: $(BUILD)/ttsd.arm.o $(BUILD)/tts_engine_sherpa.arm.o \
-		$(BUILD)/adapter_server.arm.o $(BUILD)/log.arm.o
+		$(BUILD)/adapter_server.arm.o $(BUILD)/log.arm.o $(PIPER_OBJS)
 	$(CROSS_COMPILE)g++ $(SHERPA_LDFLAGS) \
+		-Wl,--wrap=MlasSgemmKernelZero -Wl,--wrap=MlasSgemmKernelAdd \
+		-Wl,--wrap=$(PIPER_COL2IM) $(PIPER_OBJS) \
 		$(BUILD)/ttsd.arm.o $(BUILD)/tts_engine_sherpa.arm.o \
 		$(BUILD)/adapter_server.arm.o $(BUILD)/log.arm.o \
 		-L$(FLITE_SRC)/build/arm-linux-gnueabihf/lib \

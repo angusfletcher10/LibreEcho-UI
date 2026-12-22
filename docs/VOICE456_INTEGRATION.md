@@ -16,11 +16,27 @@ Ported from #659:
   are retained.
 
 **Excluded:** `938a1e38` (STT leading-zero priming), its Zipformer tests, all
-other STT runtime/decoder/model changes, DSP changes, experimental synthesis
-kernels, rewritten inference runtimes, voice/weight changes and external TTS.
+other STT runtime/decoder/model changes, DSP changes, incremental split-graph
+synthesis, rewritten inference runtimes, voice/weight changes and external TTS.
 The stock STT daemon and Sherpa adapter remain byte-identical to the base.
 Existing optional Wyoming support remains compatible; it is not selected or
 introduced as an alternative to on-device synthesis.
+
+## Piper computation and first audio
+
+The ARM32 Sherpa TTS link wraps two MLAS SGEMM entry points and the pinned
+ORT float Col2im symbol. The fast paths target compatible matrix and 1D
+reconstruction layouts; other paths use the linked original implementations.
+For a matched reference set `LE_KREF=1 LE_COL_REFERENCE=1` before daemon
+startup. Host parity tests check dispatch and reference arithmetic; verify ARM
+call sites again if the pinned runtime changes. Models and prosody are unchanged.
+
+Keep response speed a separate acceptance check from gap-free PCM. With both
+shipped voices measure request to first nonquiet PCM and question end to audible
+answer (goal 1–2 seconds), cold and repeated, with the same text, local synthesis
+and concurrent recognition services. Count correct answers within budget and all
+stalls over 100 ms. Check mid-sentence cancellation and compare naturalness with
+the same voice on the unmodified runtime. No end-to-end speed claim is made.
 
 ## Continuity and startup tradeoff
 
@@ -108,5 +124,4 @@ full-chain latency, memory/thermal validation or matched listening approval
 is established by host tests. Compare cold/repeated turns with both selected
 voices on the exact combined image before promotion. Report first PCM, first
 nonquiet/audible onset, completion and internal/join stalls separately. Retain
-the base as rollback. No push, PR, release or device action is part of this
-candidate preparation.
+the base as rollback. This is a non-publishing integration candidate.

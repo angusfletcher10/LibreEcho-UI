@@ -289,6 +289,14 @@ sh tests/test_setup_connectivity_contract.sh
 sh tests/test_voice_pipeline_restart_contract.sh
 sh tests/test_service_env_isolation_contract.sh
 sh tests/test_tts_threads.sh
+cc -O2 -std=c11 -ffp-contract=off -Wall -Wextra -Wpedantic -Werror \
+    -DLE_SGEMM_HOST_TEST -Isrc/adapter/piper tests/test_sgemm_parity.c \
+    src/adapter/piper/kernel.c -o build/test-sgemm-parity
+./build/test-sgemm-parity
+cc -O2 -std=c11 -ffp-contract=off -Wall -Wextra -Wpedantic -Werror \
+    -DLE_COL2IM_HOST_TEST -Isrc/adapter/piper tests/test_col2im_parity.c \
+    src/adapter/piper/portable.c -o build/test-col2im-parity
+./build/test-col2im-parity
 make build/test-service-cancel-linux
 ./build/test-service-cancel-linux
 make build/test-service-env-isolation
