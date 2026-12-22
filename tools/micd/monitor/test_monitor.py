@@ -1,5 +1,5 @@
 """Transport and loopback tests. No USB or microphone access."""
-from contextlib import closing
+from contextlib import closing, ExitStack
 import http.client
 import json
 from pathlib import Path
@@ -8,6 +8,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -109,6 +110,83 @@ class Monitor(unittest.TestCase):
             feed.Align().accept('ears', bytearray(listener(0)+listener(512)))
         with self.assertRaises(ValueError):
             feed.unpack_listener(listener(0, (42, 42)))
+
+    def test_native_trace_on_listener_clock(self):
+        root = Path(__file__).resolve().parents[3]
+        track = root/'src/adapter/tracking'
+        with ExitStack() as stack:
+            build = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-pthread',
+                            '-I', track, Path(__file__).with_name('trace.c'),
+                            track/'wake/hybrid.c', root/'tests/test_monitor_model.c',
+                            '-lm', '-o', build/'wake-trace'], check=True, timeout=15)
+            trace = feed.WakeTrace(stack, build)
+            sync = feed.Align(trace)
+            # Start mid-block with an isolated voice and a quieter rival.
+            # Discovery joins during arbitration and wins the tie.
+            for i in range(2, 34):
+                head = struct.pack('<Q11i4x', i*256, 1, 2, 41, 42, 0, 0, 120, 200, 0, 0, 120)
+                loud = struct.pack('<256h', *([1400]*256))
+                quiet = struct.pack('<256h', *([100]*256))
+                frame = head+quiet+(loud if i > 10 else quiet)+loud+quiet+bytes(1024)
+                sync.accept('ears', bytearray(frame))
+            rows = [decode(packet)[0] for packet in sync.render()]
+            blocks = [r['trace'] for r in rows if 'trace' in r]
+            self.assertEqual([b['sample'] for b in blocks], list(range(1280, 7681, 1280)))
+            self.assertTrue(all(r['sample'] == r['trace']['sample'] for r in rows if 'trace' in r))
+            self.assertEqual(blocks[1]['source']['id'], 41)
+            self.assertEqual(blocks[1]['source']['support'], 1)
+            self.assertEqual(blocks[2]['source']['support'], 2)
+            self.assertTrue(blocks[2]['source']['speech'])
+            self.assertEqual(blocks[2]['decide'], 5*1280+256)
+            self.assertIsNone(blocks[3]['hit'])
+            hit = blocks[4]['hit']
+            self.assertEqual((hit['path'], hit['source_id']), ('spatial', 41))
+            self.assertEqual(hit['emitted_sample'], 5*1280+256)
+            self.assertEqual(blocks[5]['lockout'], hit['sample']+28000)
+            self.assertFalse(any(row['wakes'] for row in rows))
+
+    def test_missing_detector_keeps_device_score_and_audio(self):
+        with ExitStack() as stack:
+            empty = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            sync = feed.Align(feed.WakeTrace(stack, empty))
+            event = dict(event='wake_detected', data=dict(detection_sample=0, source_id=41,
+                         azimuth_deg=120, model='alexa_v0.1', score=.873))
+            sync.accept('wake', bytearray(json.dumps(event).encode()+b'\n'))
+            sync.accept('ears', bytearray(b''.join(listener(i*256) for i in range(4))))
+            meta, audio = decode(next(sync.render()))
+            self.assertEqual(meta['wakes'], [[0, 41, 120, False, .873]])
+            self.assertNotIn('trace', meta)
+            self.assertEqual(audio[1], bytes([2])*512)
+
+    def test_trace_follows_replay_and_silent_gaps(self):
+        app = Path(__file__).with_name('monitor.js').read_text()
+        checks = """
+import assert from 'node:assert/strict';
+running=true;
+const discovery={score:.71,peak:.71,speech:1,support:1};
+for (let i=2;i<23;i++) {
+  const sample=i*hop;
+  const trace=i%5===0 && i!==15?{sample,discovery}:null;
+  ingest({sample,sources:[],trace,wakes:[]},new Int16Array(hop*2));
+}
+assert.equal(traceAt(2),undefined);
+assert.equal(traceAt(3).sample,1280);
+assert.equal(traceAt(7.99).sample,1280);
+assert.equal(traceAt(8).sample,2560);
+assert.equal(traceAt(14),null);
+assert.equal(traceAt(end).sample,5120);
+assert.equal(blockTarget(3,1),8);
+assert.equal(blockTarget(8,1),null);
+assert.equal(blockTarget(10,-1),3);
+assert.match(traceState(traceAt(8)),/second score/);
+assert.match(traceState({...traceAt(3),decide:4096}),/160 ms/);
+assert.match(traceState({...traceAt(3),lockout:2000}),/Cooldown/);
+assert.match(wakeLabel({id:7,angle:10,score:.872}),/0.872/);
+assert.equal(wakes.length,0);
+"""
+        subprocess.run(['node', '--input-type=module'], input=app+checks, text=True,
+                       check=True, timeout=10)
 
     def test_browser_beam_gain_and_replay(self):
         # Run the actual browser model without a DOM or a device.

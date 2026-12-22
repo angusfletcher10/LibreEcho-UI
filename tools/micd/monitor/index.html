@@ -102,6 +102,21 @@
         </select>
       </label>
     </div>
+    <details id="detector" open>
+      <summary><strong>waked</strong><span id="traceMode">Local replay</span><output id="traceState"></output></summary>
+      <div id="tracePanel" hidden>
+        <div class="scores">
+          <button id="discoveryScore" title="Listen to Discovery"><b>Discovery</b><output></output><small></small></button>
+          <button id="sourceScore" title="Listen to the isolated stream"><b>Isolated</b><output></output><small></small></button>
+          <div class="blockStep">
+            <button id="priorBlock" aria-label="Previous detector block">−80 ms</button>
+            <button id="nextBlock" aria-label="Next detector block">+80 ms</button>
+          </div>
+        </div>
+        <canvas id="scorePlot" aria-label="Alexa scores over time. Select a block to pause there."></canvas>
+        <div class="traceKey"><span>Peak ≥ 0.55 · 2 of 3 ≥ 0.20 · Speech at peak</span><button id="localDecision" hidden></button><output id="dotEvent"></output></div>
+      </div>
+    </details>
     <div id="scrub" role="slider" aria-label="Audio history" tabindex="0" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0">
       <canvas id="wave"></canvas><div id="tip" hidden></div>
     </div>
@@ -141,6 +156,10 @@
   <p>The browser models the seven-mic geometry and uses recent raw audio to estimate Discovery’s background suppression. The Dot does not send its exact weights. While the estimate warms up, Discovery shows a delay-and-sum reference. Individual mics have no beam pattern.</p>
   <p><b>Raw mics</b> lets you hear each physical microphone before beamforming. The outer mic angles use the configured Dot layout.</p>
   <p>Drag the timeline to replay a moment, switch streams to compare, or click an amber marker to hear a wake. Click a colored bar under the waveform to revisit that source. Gray audio is the center mic for reference. A missing source is silent. The power button disconnects this browser and clears its history.</p>
+  <p><b>waked</b> runs the hybrid detector locally on the Dot’s listener audio. It starts with fresh history and cannot see the Dot’s processor backlog. Only amber diamonds on the waveform come from the Dot. Demo scores and events are simulated.</p>
+  <p>For local scores, build <code>make wake-trace</code> in <code>tools/micd</code> with the host ONNX Runtime in <code>build/ort</code> and the three Alexa model files in <code>build/oww</code>. Reconnect to start scoring. The Dot’s own events and audio work independently.</p>
+  <p>Click the score plot to pause. Step by 80 ms to see each model score, the peak of the last three blocks, how many reached 0.20 and whether the peak contained speech. Mint is Discovery. The second line follows the isolated source being checked, which can change or be idle. Select either readout to hear its stream.</p>
+  <p>Once a stream qualifies, the detector waits 160 ms for competing hits. Discovery wins if both qualify. A purple line marks the local decision. Cooldown lasts 1.75 s from the winning peak. Scores are uncalibrated.</p>
   <p><b>Pause view</b> holds the playhead without starting sound. New audio still replaces history after 60 seconds. <b>Stop capture</b> disconnects this tab from the feed and keeps all its buffered streams available for review. The Dot keeps running. Reloading or closing the page clears the buffer.</p>
   <p>The clock counts from capture start. Step by 100 ms to compare the map, levels and wake assignment. The Dot updates the readings every 16 ms. <b>New capture</b> asks before clearing your history.</p>
   <p>Use <b>+</b> and <b>−</b> to zoom around the playhead. Drag the strip below the waveform to move through the recording. <b>Fit</b> shows the whole timeline.</p>

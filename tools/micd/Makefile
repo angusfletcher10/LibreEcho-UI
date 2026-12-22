@@ -29,6 +29,11 @@ WAKE = $(addprefix $(TRACK)/,wake/model.cpp wake/detect.cpp wake/hybrid.cpp)
 WAKE_HEADERS = $(addprefix $(TRACK)/,wake/model.h wake/detect.h wake/hybrid.h listener.h) $(ORT_INCLUDE)/onnxruntime_c_api.h
 waked: $(DIR)/waked
 wake-replay: $(DIR)/wake-replay
+wake-trace: $(DIR)/wake-trace
+
+$(DIR)/wake-trace: monitor/trace.c $(WAKE) $(WAKE_HEADERS)
+	mkdir -p $(DIR)
+	$(CC) $(CFLAGS) $(WARN) -I$(ORT_INCLUDE) monitor/trace.c $(TRACK)/wake/model.c $(TRACK)/wake/hybrid.c $(LDFLAGS) -pthread -ldl -lm -o $@
 
 $(DIR)/waked: $(TRACK)/wake/main.cpp $(addprefix $(TRACK)/,ring.h wake/stock.cpp wake/stock.h capture.cpp capture.h) $(WAKE) $(WAKE_HEADERS)
 	mkdir -p $(DIR)
@@ -51,4 +56,4 @@ scorecard:
 test-waked: waked wake-replay
 	cd ../.. && ORT_LIB="$(abspath $(ORT_LIB))" python3 -B -m unittest tools.test_micd.Micd.check_single_live tools.test_micd.Micd.check_hybrid_live tools.test_micd.Micd.check_stock_live tools.micd.eval.check_listener -v
 
-.PHONY: all test test-waked waked wake-replay evaluate scorecard ringd
+.PHONY: all test test-waked waked wake-replay wake-trace evaluate scorecard ringd

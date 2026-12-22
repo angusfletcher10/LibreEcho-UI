@@ -28,6 +28,7 @@ let end=0, first=0, wakes=[], active='discovery', tab='mixes', trails=true;
 // buffered frames, but has no network connection and cannot follow live.
 let live=true, stopped=false, cursor=0, dragging=false, listening=false, muted=false;
 let playRequest=0;
+let latestTrace=-1, latestDecision=-1;
 let speed=1, loop=null, selecting=false, expired=false;
 let zoomSpan=0, viewLeft=0, gesture=null;
 const minLoop=.05/step, minView=.1/step;
@@ -72,7 +73,8 @@ export function agentRoute(pcm,sources) {
 export function wakeLabel(wake) {
   if (wake.button) return 'Button · no speaker assigned';
   const name=wake.id>0 ? title(wake.id) : 'Unassigned';
-  return name+(wake.angle>=0?' · '+deg(wake.angle):'');
+  return name+(wake.angle>=0?' · '+deg(wake.angle):'')+
+    (Number.isFinite(wake.score)?' · '+wake.score.toFixed(3):'');
 }
 
 function lastWake(n) {
@@ -116,10 +118,12 @@ function ingest(meta, samples) {
   const noise=background.update(meta.sample/hop+1,at(end-60),at(end-59));
   const route=agentRoute(pcm,meta.sources);
   frames[end%capacity]={...meta,pcm,power,noise,route};
+  if (meta.trace) latestTrace=end;
+  if (meta.trace?.hit) latestDecision=end;
   end++;
-  for (const [sample,id,angle,button] of meta.wakes) {
+  for (const [sample,id,angle,button,score] of meta.wakes) {
     const n=Math.round((sample-first)/hop);
-    if (n>=oldest() && n<=end+5) wakes.push({n,id,angle,button});
+    if (n>=oldest() && n<=end+5) wakes.push({n,id,angle,button,score});
   }
   while (wakes[0]?.n<oldest()) wakes.shift();
   if (loop && loop.a<oldest()) {
@@ -179,6 +183,7 @@ function reset() {
   speed=1;loop=gesture=null;selecting=expired=false;
   zoomSpan=viewLeft=0;
   end=cursor=0;
+  latestTrace=latestDecision=-1;
   background=new Background();
   first=0;wakes=[];activity.length=0;frames.fill(undefined);
   live=true;
@@ -534,6 +539,24 @@ function finishScrub(e) {
 }
 const bar=typeof document==='undefined'?null:$('scrub');
 function bindControls() {
+  $('scorePlot').onclick=e=>{
+    const {left,size}=timelineWindow();
+    pauseAt(left+hitTest(e,e.currentTarget)*size);
+  };
+  for(const [name,direction] of [['priorBlock',-1],['nextBlock',1]]) {
+    $(name).onclick=()=>{
+      const tick=blockTarget(playhead(),direction);
+      if (tick!==null) pauseAt(tick);
+    };
+  }
+  $('localDecision').onclick=()=>{
+    if (latestDecision>=lower() && latestDecision<upper()) pauseAt(latestDecision);
+  };
+  $('discoveryScore').onclick=()=>choose('discovery');
+  $('sourceScore').onclick=()=>{
+    const s=traceAt(playhead())?.source;
+    if (s) choose(s.id);
+  };
   bar.onpointerdown=bar.onpointermove=scrub;
   bar.onpointercancel=bar.onlostpointercapture=finishScrub;
   bar.onpointerleave=()=>{$('tip').hidden=true};
@@ -1060,6 +1083,96 @@ function detailLevel(key,from,to) {
   }
   return count?Math.sqrt(sum/count)/32768:null;
 }
+// Scores are stamped at the end of each absolute 1280-sample block.
+// A capture may start mid-block. Never borrow a later score or reuse one
+// after a missing block, even when the ring wraps.
+const blockHops=5;
+const blockAt=n=>n-(first/hop+n)%blockHops;
+function traceAt(head) {
+  return at(blockAt(Math.min(end-1,Math.floor(head))))?.trace;
+}
+function traceState(t) {
+  if (!t) {
+    if (!end) return 'Waiting for audio';
+    if (latestTrace>=oldest()) return 'No score at this time';
+    return end<6?'Starting…':'Scores unavailable · See setup in Help';
+  }
+  const hit=t.hit;
+  if (hit) {
+    const path=hit.path==='spatial'?'Discovery':'Isolated';
+    return 'Wake · '+path+' → '+(hit.source_id?title(hit.source_id):'Unassigned')+
+      ' · '+hit.confidence.toFixed(3);
+  }
+  if (t.decide) return 'Comparing hits · '+(t.decide-t.sample-hop)/16+' ms left';
+  if (t.lockout>t.sample) return 'Cooldown · '+((t.lockout-t.sample)/rate).toFixed(2)+' s';
+  const best=t.source?.peak>t.discovery.peak?t.source:t.discovery;
+  if (best.peak<.20) return 'Listening';
+  if (best.peak<.55) return 'Peak below 0.55';
+  if (best.support<2) return 'Needs a second score ≥ 0.20';
+  if (!best.speech) return 'No speech at peak';
+  return 'Listening';
+}
+function blockTarget(head,direction) {
+  const n=blockAt(Math.min(end-1,Math.floor(head)))+direction*blockHops;
+  return n>=lower() && n<upper() && at(n)?.trace?n:null;
+}
+function showTrace(head,left,size) {
+  const t=traceAt(head);
+  $('traceMode').textContent=casting?'Simulated':'Local replay';
+  $('traceState').textContent=traceState(t);
+  if (!$('detector').open) return;
+  const panel=$('tracePanel');
+  panel.hidden=latestTrace<oldest();
+  if (panel.hidden) return;
+  for (const key of ['discovery','source']) {
+    const button=$(key+'Score'),s=t?.[key];
+    button.disabled=!s;
+    button.querySelector('b').textContent=key==='discovery'?'Discovery':s?title(s.id):'Isolated';
+    button.querySelector('output').textContent=s?s.score.toFixed(3):'—';
+    button.querySelector('small').textContent=s?
+      'Peak '+s.peak.toFixed(3)+' · '+s.support+'/3 · '+(s.speech?'Speech':'No speech'):
+      t?'No isolated score':'No score yet';
+    button.style.color=s?.id?sourceColor(s.id):'';
+  }
+  $('priorBlock').disabled=blockTarget(head,-1)===null;
+  $('nextBlock').disabled=blockTarget(head,1)===null;
+  const last=$('localDecision');
+  last.hidden=latestDecision<oldest();
+  last.disabled=latestDecision<lower() || latestDecision>=upper();
+  if (!last.hidden) last.textContent='Last local wake · '+timecode(latestDecision);
+  const event=lastWake(head);
+  $('dotEvent').textContent=(casting?'Demo':'Dot')+' · '+(event?timecode(event.n)+' · '+wakeLabel(event):'No wake yet');
+  const [c,w,h]=graphics($('scorePlot'));
+  const x=n=>2+(n-left)*(w-4)/size,y=v=>h-6-v*(h-12);
+  c.setLineDash([4,4]);
+  for (const v of [.20,.55]) line(c,[0,y(v)],[w,y(v)],'#65717e91');
+  c.setLineDash([]);
+  const start=blockAt(Math.max(oldest(),Math.floor(left)))-blockHops;
+  for (let n=start;n<Math.min(end,left+size);n+=blockHops) {
+    const row=at(n)?.trace;
+    if (!row) continue;
+    const a=x(n),b=x(Math.min(end,n+blockHops));
+    if (row.decide) {
+      c.fillStyle='#bc91ff24';
+      c.fillRect(x(n+1),0,x(Math.min(end,n+blockHops+1))-x(n+1),h);
+    }
+    for (const key of ['source','discovery']) {
+      const s=row[key];
+      if (!s) continue;
+      const color=s.id?sourceColor(s.id):mint;
+      const prev=at(n-blockHops)?.trace?.[key];
+      const level=y(s.score);
+      if (prev?.id===s.id) line(c,[a,y(prev.score)],[a,level],color,1.5);
+      line(c,[a,level],[b,level],color,1.8);
+    }
+    if (row.hit) {
+      const marker=x((row.hit.emitted_sample-first)/hop);
+      line(c,[marker,0],[marker,h],'#c4a1ff',2);
+    }
+  }
+  line(c,[x(head),0],[x(head),h],'#f0faff',1.6);
+}
+
 function showHistory(head) {
   const [c,width,h]=graphics($('wave'));
   const w=width-4,{left,size}=timelineWindow(head);
@@ -1069,6 +1182,7 @@ function showHistory(head) {
   const col=selectedColor();
   const region=gesture?.draft??loop;
   showEditor(head,left,size,region);
+  showTrace(head,left,size);
   const seconds=size*step;
   $('duration').textContent=(stopped||zoomSpan?seconds.toFixed(3):seconds)+'s';
   $('duration').title='Visible time range';

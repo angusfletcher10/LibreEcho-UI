@@ -2,6 +2,8 @@
 from collections import deque
 from contextlib import ExitStack
 import json
+import os
+from pathlib import Path
 import re
 import select
 import socket
@@ -103,10 +105,65 @@ def packet(meta, channels):
     return struct.pack('<II', len(header), MONO*len(channels)) + header + b''.join(channels)
 
 
+class WakeTrace:
+    """One optional host detector per capture. Keep USB usable if it fails."""
+
+    def __init__(self, stack, build=Path(__file__).resolve().parents[1]/'build'):
+        self.sock = None
+        binary = build/'wake-trace'
+        if not binary.is_file():
+            return
+        runtime = os.environ.get('ORT_LIB', build/'ort/lib/libonnxruntime.dylib')
+        models = os.environ.get('MODELS', build/'oww')
+        helper = stack.enter_context(ExitStack())
+        try:
+            host, child = socket.socketpair()
+            helper.enter_context(host)
+            with child:
+                proc = subprocess.Popen([binary, runtime, models], stdin=child, stdout=child)
+            helper.callback(self.stop, proc)
+            host.settimeout(3)
+            self.reader = helper.enter_context(host.makefile('rb'))
+            if self.reader.readline(32) == b'ready\n':
+                host.settimeout(.15)
+                self.sock = host
+                self.helper = helper
+                return
+        except OSError:
+            pass
+        helper.close()
+
+    @staticmethod
+    def stop(proc):
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1)
+
+    def push(self, block, sample):
+        if self.sock is None:
+            return None
+        try:
+            self.sock.sendall(block)
+            if sample and sample % (5*HOP) == 0:
+                result = json.loads(self.reader.readline(1024))
+                if isinstance(result, dict) and result.get('sample') == sample:
+                    return result
+                raise ValueError('Unaligned detector')
+        except (ValueError, OSError):
+            self.helper.close()
+            self.sock = None
+        return None
+
+
 class Align:
     """Join peers on the capture clock. Never substitute a different speaker."""
 
-    def __init__(self):
+    def __init__(self, trace=None):
+        self.trace = trace
         self.listeners = deque()
         self.raw = deque(maxlen=16)
         self.agent = {}
@@ -124,8 +181,12 @@ class Align:
                 message = json.loads(line)
                 if message.get('event') == 'wake_detected':
                     data = message['data']
-                    self.wakes.append([int(data['detection_sample']), int(data['source_id']),
-                                       int(data['azimuth_deg']), data['model'] == 'button'])
+                    wake = [int(data['detection_sample']), int(data['source_id']),
+                            int(data['azimuth_deg']), data['model'] == 'button']
+                    score = data.get('score')
+                    if not wake[3] and isinstance(score, (float, int)) and 0 <= score <= 1:
+                        wake.append(score)
+                    self.wakes.append(wake)
         elif name == 'agent':
             while len(buf) >= AGENT:
                 magic, version, _, start, count = struct.unpack_from('<IHHQI', buf)
@@ -137,11 +198,13 @@ class Align:
                     self.agent.pop(next(iter(self.agent)))
         else:
             while len(buf) >= LISTENER:
-                frame = unpack_listener(bytes(buf[:LISTENER]))
+                block = bytes(buf[:LISTENER])
+                frame = unpack_listener(block)
                 if self.last is not None and frame[0] != self.last + HOP:
                     raise ValueError('Capture interrupted')
                 self.last = frame[0]
-                self.listeners.append(frame)
+                trace = self.trace.push(block, self.last) if self.trace else None
+                self.listeners.append((frame, trace))
                 del buf[:LISTENER]
         if len(buf) > 16384:
             raise ValueError('Unexpected packet length')
@@ -149,11 +212,13 @@ class Align:
     def render(self):
         # Leave 48 ms for different USB connection schedules and discovery.
         while len(self.listeners) > 3:
-            sample, sources, _, pcm = self.listeners.popleft()
-            _, _, angle, following = self.listeners[0]
+            (sample, sources, _, pcm), trace = self.listeners.popleft()
+            _, _, angle, following = self.listeners[0][0]
             channels = [pcm[0], following[1], *pcm[2:]]
             meta = dict(sample=sample, sources=sources, bearing=angle, wakes=self.wakes)
             self.wakes = []
+            if trace:
+                meta['trace'] = trace
             if sample in self.agent:
                 channels.append(self.agent.pop(sample))
                 meta['agent'] = True
@@ -181,6 +246,7 @@ class Align:
 def live(cancelled):
     path = device_path()
     with ExitStack() as stack:
+        sync = Align(WakeTrace(stack))
         sockets = {}
         for key, target, cmd in [('wake', WAKE, 'subscribe'), ('agent', WAKE, 'stream_audio'),
                                  ('raw', path, 'stream_sources'), ('ears', path, 'subscribe_listener')]:
@@ -191,7 +257,6 @@ def live(cancelled):
                     raise
         buffers = {key: bytearray() for key in sockets.values()}
         awaiting_ack = {'agent', 'wake'}
-        sync = Align()
         deadline = time.monotonic()+2
         while not cancelled():
             ready, _, _ = select.select(list(sockets), [], [], .2)

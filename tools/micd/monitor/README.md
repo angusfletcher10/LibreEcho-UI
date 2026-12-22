@@ -12,7 +12,7 @@ change the mix on `mic.sock`.
 Connect a single second-generation Dot with its USB data cable. The hybrid
 listener must be running, the microphone unmuted and USB debugging available.
 The Mac needs Python 3.10 or newer, Android platform tools (`adb`) and a recent
-Chrome or Safari. No package downloads are needed.
+Chrome or Safari. Local detector scores use the optional host build below.
 
 Double-click **Start Dot Monitor.command** or, from `tools/micd`, run
 
@@ -28,6 +28,50 @@ moving test sources without a device, run
 ```sh
 python3 -B monitor --demo --port 0 --open
 ```
+
+## Inspect the hybrid Alexa detector
+
+The **waked** panel in Timeline runs the current C detector on your Mac.
+It uses the same listener packets as the Dot, including source IDs, bearings,
+growth ranks and the one-hop delay on Discovery. The helper has no connection
+to the agent or LEDs and cannot request a source hold.
+
+For live scores, use the [host runtime and three ONNX models](../eval/ALEXA.md#reproduce-on-an-apple-silicon-mac)
+under `tools/micd/build/ort` and `tools/micd/build/oww`. From `tools/micd` run
+
+```sh
+make wake-trace
+python3 -B monitor --open
+```
+
+Rebuild after changing the detector. The launcher also picks up the built
+helper. Override `ORT_INCLUDE` at build time or set `ORT_LIB` and `MODELS`
+in the monitor environment for other host installations. If the helper is
+missing or stops responding, audio and Dot events continue. Demo mode uses
+simulated scores and events, including a near miss before the first wake.
+
+1. Click the score plot to pause, then step by **−80 ms** or **+80 ms**.
+   Each step spans five microphone frames. Zoom, replay and loops use the
+   same time axis as the waveform. Select a score to monitor that stream.
+2. Mint follows Discovery. The second line uses the color of the isolated
+   source the [hybrid listener](../README.md#live-signal-path) also scored.
+   A gap means no score for that stream. The first five scores after a
+   fresh classifier start are zero during warm-up.
+3. Check each stream separately. The last three scores must include two
+   at or above 0.20 and a peak of at least 0.55 with speech at that peak.
+   Scores are uncalibrated. Purple shading shows the 160 ms comparison
+   window. Discovery takes priority when both streams qualify.
+4. **Last local wake** jumps to the scoring block that resolved the decision.
+   The purple line marks emission one 16 ms hop after that block boundary.
+   Cooldown runs for 1.75 s from the winning peak.
+5. **Last wake** and amber diamonds on the waveform use the Dot's events.
+   The marker shows the reported peak time, assignment and score when
+   available. A button press has no Alexa score.
+
+The Mac starts with fresh history when it attaches and cannot see the
+device's inference queue. Under load the Dot can pause the isolated
+classifier. A local result can differ from the Dot's actual decision and
+never changes a wake badge or the agent feed.
 
 ## Listen and compare
 

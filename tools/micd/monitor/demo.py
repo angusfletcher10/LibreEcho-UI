@@ -5,6 +5,26 @@ import time
 from feed import HOP, packet
 
 
+def simulated_trace(sample, angle):
+    """Illustrate a near miss followed by a confirmed Discovery wake."""
+    block = 5*HOP
+    peak = (sample//240000*240000 + 80000)//block*block
+    k = (sample-peak)//block
+
+    def window(scores, source_id):
+        values = [scores.get(i, .01) for i in range(k-2, k+1)]
+        return dict(id=source_id, score=values[-1], peak=max(values),
+                    speech=int(max(values) > .1), support=sum(v >= .2 for v in values))
+
+    discovery = window({-29: .34, -28: .42, -2: .12, -1: .42, 0: .93, 1: .75, 2: .33}, 0)
+    source = window({-29: .68, -2: .24, -1: .31, 0: .76, 1: .38}, 1) if -35 <= k <= 6 else None
+    hit = dict(sample=peak, emitted_sample=sample+HOP, path='spatial', source_id=1,
+               azimuth_deg=angle, confidence=.93) if k == 2 else None
+    return dict(sample=sample, discovery=discovery, source=source, hit=hit,
+                decide=peak+2*block+HOP if k in (0, 1) else 0,
+                lockout=peak+28000 if k >= 2 else 0)
+
+
 def generate(cancelled):
     start = time.monotonic()
     index = 0
@@ -29,9 +49,12 @@ def generate(cancelled):
         mixed = list(map(sum, zip(*signals)))
         discovery = signals[0]
         sample = index*HOP
-        wake = [[sample, 1, sources[0]['angle'], False]] if 5 <= t % 15 < 5+.016 else []
+        trace = simulated_trace(sample, sources[0]['angle']) if index and index % 5 == 0 else None
+        wake = [[trace['hit']['sample'], 1, sources[0]['angle'], False, .93]] if trace and trace['hit'] else []
         meta = dict(sample=sample, sources=sources, bearing=sources[0]['angle'],
                     wakes=wake, raw=True, agent=True)
+        if trace:
+            meta['trace'] = trace
         rows = [mixed, discovery, *signals, discovery if sources[0]['held'] else mixed,
                 *[mixed for _ in range(7)]]
         yield packet(meta, [struct.pack('<256h', *values) for values in rows])
