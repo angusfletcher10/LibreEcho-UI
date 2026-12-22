@@ -85,6 +85,17 @@ struct le_voice_pipeline *le_voice_pipeline_start(
     const char *wake_socket, const char *stt_socket,
     le_voice_pipeline_transcript_fn transcript, void *context);
 
+/* A tracking listener hands the event connection to the conversation
+ * session for its entire lifetime. Only older listeners use streaming STT. */
+typedef void (*le_agent_session_fn)(int events, const char *tracking,
+    const char *led, struct le_voice_pipeline *pipeline);
+struct le_voice_pipeline *le_voice_pipeline_start_agent(
+    const char *wake_socket, const char *stt_socket,
+    le_voice_pipeline_transcript_fn transcript, void *context,
+    le_agent_session_fn session, const char *led);
+int le_voice_session_running(struct le_voice_pipeline *pipeline);
+void le_voice_session_audio(struct le_voice_pipeline *pipeline, int active);
+
 /* Register the pre-transcript failure sink. Safe to call before any wake;
  * NULL disables reporting. */
 void le_voice_pipeline_set_outcome_callback(

@@ -284,7 +284,7 @@ int main(int argc, char **argv)
     }
     std::unique_ptr<Model> model = model_open(library, directory);
     if (!model) return 1;
-    std::unique_ptr<Stock> stock = endpoint ? Stock::open(endpoint) : nullptr;
+    std::unique_ptr<Stock> stock = endpoint ? Stock::open(endpoint,path) : nullptr;
     if (endpoint && !stock) { perror("wakeword socket"); return 1; }
     int rc = -1;
     do {
@@ -306,8 +306,15 @@ int main(int argc, char **argv)
             rc=-1; /* no thread for the extra stream */
             break;
         }
-        File in = request(path, "{\"v\":1,\"id\":1,\"cmd\":\"subscribe_listener\",\"args\":{}}\n", false);
+        File in = request(path, stock ?
+            "{\"v\":1,\"id\":1,\"cmd\":\"subscribe_detector\",\"args\":{}}\n" :
+            "{\"v\":1,\"id\":1,\"cmd\":\"subscribe_listener\",\"args\":{}}\n", false);
         if (!in) { rc=-1; break; }
+        if (stock) {
+            uint64_t id = 0;
+            if (fread(&id,sizeof(id),1,in.get()) != 1 || !id) { rc=-1; continue; }
+            stock->start_capture(id);
+        }
         rc = listen_live(*detector, in.get(), stats, ring, stock.get());
     } while (stock && !done && !capture_permitted());
     if (rc) fputs("waked: stream failure\n", stderr);

@@ -360,6 +360,7 @@ cc -D_POSIX_C_SOURCE=200809L -std=c99 -Wall -Wextra -Wpedantic -Werror \
     -lm -o build/test-micd
 ./build/test-micd
 python3 -B tests/test_mic_tracking.py
+python3 -B tests/test_tracking_agent.py
 python3 -B tests/test_tracking_service.py
 make -C tools/micd test
 sh tests/test_waked_init_model.sh

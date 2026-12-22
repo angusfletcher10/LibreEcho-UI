@@ -34,7 +34,8 @@ flowchart LR
   WAK -->|"hold_source"| AUD
   WAK -->|"direction snapshots<br/>no audio"| RNG["ringd"]
   RNG -->|"visualizer frames"| LED["ledd and the 12-pixel ring"]
-  WAK -->|"wake event and<br/>command audio"| AGT["LibreEcho agent"]
+  WAK -->|"wake event and capture ID"| AGT["agentd"]
+  AUD -->|"directional history and live PCM"| AGT
   PRIV["Mute switch and<br/>software mute"] -.->|"checked on every read"| AUD
 ```
 
@@ -206,6 +207,8 @@ reads too slowly loses its own connection and cannot hold up anyone else.
 | Request | Returns |
 |---|---|
 | `subscribe_listener` | One fixed-size packet per hop for `waked` with the centre microphone, discovery beam, each confirmed source, IDs, angles and growth directions. |
+| `subscribe_detector` | A little-endian 64-bit capture ID followed by the same listener packets. |
+| `subscribe_turn(capture_id, first, azimuth)` | Steered history from the specified sample followed by live mono PCM. A button request replaces `azimuth` with `button:true`. |
 | `subscribe_source(id)` | The audio of one source. Ends if that ID goes away, and never switches to another source. |
 | `subscribe_direction(azimuth, follow)` | A beam at a fixed angle, or one that follows nearby speech. |
 | `subscribe_raw` | The raw nine-lane frames. |
@@ -314,7 +317,38 @@ Here is an example of a wake event on standard output.
 for the extra source. An unknown source ID is `null` on standard output
 and `0` in `wake_detected` on the agent socket. Every wake has an angle.
 
-## Standing in for the stock listener
+## agentd conversation audio
+
+Build the standard agent with `make build/libreecho-agentd`. The
+[C++17 session loop](../../src/adapter/agent_session.cpp) runs in its
+capture worker. The hybrid listener's subscription reply supplies the
+private tracking socket. This replaces the speech-recognition path for
+that connection. The existing control API remains available. There is
+no second agent process or feature switch.
+
+1. Hybrid `waked` reads the capture ID from `subscribe_detector`. Each wake
+   carries that ID, the trigger and delivery samples, angle and optional
+   source ID. Build tracking `micd` and hybrid `waked` together.
+2. The agent requests `subscribe_turn` from 160 ms before the trigger.
+   A missing source ID is fine. An acoustic wake without a valid angle
+   is rejected. An Action press requests the calibrated centre mic from
+   the press onward. A second press ends listening.
+3. `micd` checks the capture ID and three-second history boundary. It
+   queues the steered history, then follows the selected bearing. The
+   first spatial output overlaps the history by one 16 ms hop, so it
+   is discarded. The stream stays directional beyond the old five-second
+   hold. Directional tracking cannot guarantee speaker identity.
+4. The first complete frame triggers two short cyan flashes through
+   `ledd`. The agent consumes PCM locally and reports sample counts.
+   This stage does not record, send audio to a provider, run voice tools
+   or speak. Idle energy for 20 seconds, a 120-second cap, 1.2 seconds
+   without a complete frame, mute or socket loss ends the turn. A new
+   capture rejects outstanding requests from the old sample clock.
+
+Run `python3 -B tests/test_tracking_agent.py` from the repository root
+for a paced three-daemon test with simulated hardware and classifier.
+
+## Compatibility with the stock listener
 
 `waked` can also serve LibreEcho's existing
 `/run/libreecho/wakeword.sock`, so the installed agent connects to it
@@ -322,7 +356,7 @@ without changes. It answers `status`, `subscribe`, `listen` and
 `stream_audio`, and sends `wake_detected` events carrying the source ID and
 angle.
 
-The audio stream it gives the agent is the centre microphone until a wake
+The compatibility `stream_audio` feed for older clients uses the centre microphone until a wake
 with a known source, then that source's cleaned-up stream for five seconds,
 then the centre again. It never switches to a different speaker who happens
 to take over the same slot. On mute the audio clients are disconnected so

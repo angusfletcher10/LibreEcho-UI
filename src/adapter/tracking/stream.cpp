@@ -64,7 +64,7 @@ int stream_listen(const char *path)
 static int16_t calibrated[HOP];
 #endif
 
-enum Mode { REQUEST, HISTORY, LEGACY, RAW, LISTENER, SOURCE, DIRECTION, MONO };
+enum Mode { REQUEST, HISTORY, LEGACY, RAW, LISTENER, SOURCE, DIRECTION, MONO, TURN, BUTTON };
 struct Peer {
     int fd = -1;
     Mode mode = REQUEST;
@@ -160,6 +160,33 @@ static int source_slot(const Listener *block, int id)
     return -1;
 }
 
+/* Queue [first,end) and live audio on one connection. A delayed wake
+ * cannot open capture or claim samples on a replacement sample clock. */
+static int turn(Peer *p, const Ears &ears, const char *args)
+{
+    uint64_t capture, first, angle = 0, end = ears.end();
+    if (!end || !take(&args,"\"capture_id\":") || !number(&args,&capture) ||
+        !capture || capture != ears.capture_id() ||
+        !take(&args,",\"first\":") || !number(&args,&first) ||
+        first > end || end-first > 3*RATE || first%HOP) return -1;
+    bool button = take(&args,",\"button\":true");
+    if (!button && (!take(&args,",\"azimuth\":") || !number(&args,&angle) || angle>=360))
+        return -1;
+    if (strcmp(args,"}}\n")) return -1;
+    int count = (int)(end-first);
+    p->used = count*sizeof(int16_t);
+    p->data.resize(p->used + QUEUE_HOPS*HOP*sizeof(int16_t));
+    if (button) {
+        p->mode = BUTTON;
+        return ears.center_history(first,p->data.data());
+    }
+    if (count && ears.history(end,count,(int)angle,p->data.data()) != count) return -1;
+    p->focus = ears.focus((int)angle,true);
+    if (!p->focus) return -1;
+    p->mode = TURN;
+    return 0;
+}
+
 static int handshake(Peer *p, const Ears &ears, const Listener *latest, Beam &beam)
 {
     size_t left = sizeof(p->request)-1-p->received;
@@ -183,6 +210,13 @@ static int handshake(Peer *p, const Ears &ears, const Listener *latest, Beam &be
     } else if (take(&s,"subscribe_mono\",\"args\":{")) {
         p->mode = MONO;
 #endif
+    } else if (take(&s,"subscribe_turn\",\"args\":{")) {
+        return turn(p,ears,s);
+    } else if (take(&s,"subscribe_detector\",\"args\":{")) {
+        if (!ears.capture_id()) return -1;
+        p->mode = LISTENER;
+        p->used = sizeof(uint64_t);
+        bytes = sizeof(Listener);
     } else if (take(&s,"subscribe_listener\",\"args\":{")) {
         p->mode = LISTENER;
         bytes = sizeof(Listener);
@@ -220,7 +254,11 @@ static int handshake(Peer *p, const Ears &ears, const Listener *latest, Beam &be
     int buffer = (int)(bytes*QUEUE_HOPS);
     if (buffer > 8192)
         (void)setsockopt(p->fd,SOL_SOCKET,SO_SNDBUF,&buffer,sizeof(buffer));
-    p->data.resize(bytes*QUEUE_HOPS);
+    p->data.resize(p->used + bytes*QUEUE_HOPS);
+    if (p->used) {
+        uint64_t id = ears.capture_id();
+        memcpy(p->data.data(),&id,sizeof(id));
+    }
     return 0;
 }
 
@@ -329,14 +367,20 @@ static int publish(Peer *p, const uint8_t *raw, const Frame *frame, const Audio 
 #endif
     case LISTENER:
         return append(p,listener,sizeof(*listener));
+    case BUTTON:
+        return append(p,listener->center,sizeof(listener->center));
     case SOURCE: {
         int slot = source_slot(listener,p->source);
         if (slot < 0) return -1; /* Never follow a new occupant of the slot. */
         return append(p,listener->pcm[slot],sizeof(listener->pcm[slot]));
     }
+    case TURN:
     case DIRECTION: {
         int16_t mono[HOP];
         p->focus->process(raw,mono);
+        /* Spatial output lags input by one hop. The first output is
+         * already in history, and still contains discovery overlap. */
+        if (p->mode == TURN) { p->mode = DIRECTION; return 0; }
         return append(p,mono,sizeof(mono));
     }
     default:
@@ -447,7 +491,7 @@ int stream_one(int listener, const Mic *mics, int count, const char *binary,
             for (int i = 0; i < PEERS; i++) {
                 Peer *p = &peers[i];
                 if (p->mode == REQUEST || p->mode == HISTORY) continue;
-                if (publish(p,previous,&frame,&audio,&latest) || flush(p))
+                if (publish(p,previous,&frame,&audio,&latest) || (p->used && flush(p)))
                     disconnect_peer(p);
             }
             if (!subscribed(peers)) break;
