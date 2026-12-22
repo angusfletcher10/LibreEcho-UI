@@ -6,6 +6,12 @@ It made two more false triggers than discovery and seven fewer than full.
 Half the synthetic wake attempts still went undetected. Keep stock running
 until the room and playback tests support a change.
 
+Hybrid is now the only listener in the tree. The full and discovery-only
+listeners (`--mode combined` and `--mode spatial`) were removed after this
+comparison. Their rows below are frozen in the
+[saved results](paired-results.csv) and were last reproducible at commit
+`b1d72ee`. `waked` no longer takes `--mode`.
+
 ## Same recordings, original LibreEcho included
 
 The Mac replay used 128 synthetic Alexa attempts and 104 controls. Each
@@ -151,7 +157,7 @@ needed. An in-flight inference must still finish. This is evidence for
 real-time throughput on these inputs, with variable latency and no
 guarantee under sustained overload.
 
-The [paced input helper](pace.c) substituted for tinycap in a private
+The [paced input helper](pace.cpp) substituted for tinycap in a private
 test directory. Both native processes used their real socket protocol.
 No room audio was captured by the prototype during these hybrid tests.
 The original wake service and PCM capture owner were verified after
@@ -163,9 +169,9 @@ To repeat the long run, concatenate the packed fixtures A00, B00, B05,
 B14, B16, B19, N00, A04 and 1903-0 in that order with no gaps. The
 43,545,600 bytes have SHA-256
 `07989cba84722d1b328acfbc3934c3224b1913755fb3c0ec3a8a2dfefe537b72`.
-Compile `eval/pace.c` for the device with `-I../../src/adapter/tracking` and set `FIXTURE` to the file.
+Compile `eval/pace.cpp` for the device with `-I../../src/adapter/tracking` and set `FIXTURE` to the file.
 Use that executable with `micd serve --tinycap` and give `waked`
-`--mode hybrid --stats` on the same private socket. The local timing logs
+`--stats` on the same private socket. The local timing logs
 and reproduction scripts are in `build/hybrid-trial.zip`.
 
 ### Earlier discovery and capture checks
@@ -206,12 +212,13 @@ make evaluate
 `scorecard` uses the [saved candidate rows](paired-results.csv),
 [stock reference](stock.csv) and [earlier results](audio-replay.csv).
 It needs Python and NumPy. `evaluate` rebuilds the host replay binary,
-runs all three listeners on every clip and writes `build/comparison.csv`. Both
+replays hybrid on every clip and writes `build/comparison.csv`. Both
 commands refuse missing, duplicate, relabeled or mismatched raw inputs.
-Stock and prior scores always come from the reference files. A different
+Stock, prior, full and discovery scores always come from the reference
+files. A different
 corpus needs a new paired stock run before comparing scores.
 
-Full replay uses Python 3.14, NumPy, a C compiler and the existing local
+Full replay uses Python 3.14, NumPy, C and C++20 compilers and the existing local
 evaluation cache. That cache contains `build/paired-voice/replay.zip`
 (the pinned fixture generator), `frozen/arrayd`, `alexa-voices`,
 `hello-voices`, `wake-check`, `stock-comparison/results.json`,

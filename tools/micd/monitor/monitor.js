@@ -690,7 +690,7 @@ function accumulate(a,x,weight,decay=1) {
 }
 
 // Solve Rw = a for a positive-definite, diagonally loaded R. This covers
-// both beam.c's interferer model and spatial.c's measured background.
+// both beam.cpp's interferer model and spatial.cpp's measured background.
 function solve(noise,load,aim,limit) {
   const a=noise.slice(), v=aim.slice();
   for (let m=0;m<M;m++) a[2*m*(M+1)]+=load;

@@ -40,18 +40,25 @@ def build(other, tmp):
         data = (other / 'src' / name).read_bytes()
         (src / name).write_bytes(data)
         files[name] = digest(data)
-    for name in ('beam.c', 'beam.h', 'fft.h', 'spatial.c', 'spatial.h', 'ears.c', 'ears.h',
-                 'listener.h', 'eval/replay.c', 'eval/driver.c', 'eval/compare.py', 'eval/rooms.py'):
+    for name in ('beam.cpp', 'beam.h', 'fft.h', 'spatial.cpp', 'spatial.h', 'ears.cpp', 'ears.h',
+                 'listener.h', 'eval/replay.cpp', 'eval/driver.cpp', 'eval/compare.py',
+                 'eval/rooms.py'):
         directory = HERE.parent if name.startswith('eval/') else TRACK
         files[name] = digest((directory / name).read_bytes())
+    # arrayd stays C. Only the bridge and micd's beamformer are C++.
     common = ['cc', '-O3', '-std=c11', '-D_POSIX_C_SOURCE=200809L', '-D_DARWIN_C_SOURCE',
-              '-I', TRACK, '-I', src, src/'ar_math.c', src/'ar_array.c']
+              '-I', src]
     lib = tmp / 'runner.so'
     sim = tmp / 'arraysim'
-    subprocess.run(common + ['-fPIC', '-shared', HERE/'driver.c', src/'ar_beam.c',
-                             src/'ar_pipeline.c', '-lm', '-o', lib], check=True, timeout=45)
-    subprocess.run(common + [src/'ar_io.c', src/'arraysim.c', '-lm', '-o', sim],
-                   check=True, timeout=45)
+    objects = []
+    for name in ('ar_math', 'ar_array', 'ar_beam', 'ar_pipeline'):
+        objects.append(tmp / f'{name}.o')
+        subprocess.run(common + ['-fPIC', '-c', src/f'{name}.c', '-o', objects[-1]],
+                       check=True, timeout=45)
+    subprocess.run(['c++', '-O3', '-std=c++20', '-I', TRACK, '-I', src, '-fPIC', '-shared',
+                    HERE/'driver.cpp', *objects, '-lm', '-o', lib], check=True, timeout=45)
+    subprocess.run(common + [src/'ar_math.c', src/'ar_array.c', src/'ar_io.c',
+                             src/'arraysim.c', '-lm', '-o', sim], check=True, timeout=45)
     core = ct.CDLL(str(lib)).run_core
     core.argtypes = [ct.c_int, ct.c_void_p, ct.c_void_p, ct.c_int, ct.c_int, ct.c_int, ct.c_void_p]
     core.restype = ct.c_int

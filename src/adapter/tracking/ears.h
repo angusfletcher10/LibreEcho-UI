@@ -3,17 +3,29 @@
 
 #include "beam.h"
 #include "listener.h"
-typedef struct Ears Ears;
-typedef struct Focus Focus;
+#include "spatial.h"
+#include <vector>
 
-Ears *ears_new(const Beam *beam);
-void ears_disable_discovery(Ears *e);
-void ears_free(Ears *e);
-uint64_t ears_end(const Ears *e);
-void ears_push(Ears *e, const uint8_t *raw, const Frame *frame, const Audio *audio, Listener *out);
-int ears_history(const Ears *e, uint64_t end, int samples, int angle, void *out);
-Focus *ears_focus(Ears *e, int angle);
-Focus *ears_focus_follow(Ears *e, int angle);
-int ears_render(Focus *focus, const uint8_t *raw, int16_t *mono);
-void ears_unfocus(Focus *focus);
+/* Three seconds of raw microphone history, the discovery beam and the
+ * packet that listeners receive for each hop. */
+class Ears {
+public:
+    Ears(const Mic *mics, int count);
+    /* One past the newest sample pushed. */
+    uint64_t end() const { return next; }
+    void push(const uint8_t *raw, const Frame *frame, const Audio *audio, Listener *out);
+    /* Copy audio ending at 'end'. A negative angle selects the packed
+     * microphone lanes, otherwise a mono delay-and-sum beam at that bearing.
+     * Returns the sample count, or -1 outside the retained interval. */
+    int history(uint64_t end, int samples, int angle, void *out) const;
+    /* A beam of its own for one subscriber, starting from the discovery
+     * beam's noise model. Null for an angle outside 0..359. */
+    std::unique_ptr<Spatial> focus(int angle, bool follow) const;
+private:
+    std::vector<uint8_t> raw; /* ring of packed frames */
+    Mic mics[MICS];
+    int count, center = 0;
+    uint64_t next = 0;
+    Spatial discovery;
+};
 #endif

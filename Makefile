@@ -153,12 +153,18 @@ $(BUILD)/libreecho-audiod: $(AUDIOD_OBJECTS)
 
 # Optional Dot profile. Keep each binary separate from the stock build so
 # switching profiles never reuses an incompatible target or installs by default.
+# micd.c and ledd stay C99. Everything under tracking/ is C++20 and meets
+# micd.c only through tracking/tracking.h.
 TRACK_DIR = $(BUILD)/tracking
 TRACK_SRC = src/adapter/tracking
 TRACK_CC = $(CROSS_COMPILE)$(CC) $(CPPFLAGS) $(TRACKING_CPPFLAGS) $(CFLAGS) \
     -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -std=c99 -Wall -Wextra -Werror -Isrc
-TRACK_MIC = $(addprefix $(TRACK_SRC)/,tracking.c beam.c ears.c spatial.c capture.c stream.c)
-TRACK_WAKE = $(addprefix $(TRACK_SRC)/,wake/main.c wake/model.c wake/detect.c wake/hybrid.c wake/stock.c capture.c)
+TRACK_CXXFLAGS ?= $(CFLAGS)
+TRACK_CXX = $(CROSS_COMPILE)$(CXX) $(CPPFLAGS) $(TRACKING_CPPFLAGS) $(TRACK_CXXFLAGS) \
+    -std=c++20 -Wall -Wextra -Werror -Isrc
+TRACK_MIC = $(addprefix $(TRACK_SRC)/,tracking.cpp array.cpp beam.cpp ears.cpp spatial.cpp capture.cpp stream.cpp)
+TRACK_MIC_OBJECTS = $(patsubst %.c,$(TRACK_DIR)/micd/%.o,$(notdir $(MICD_SOURCES)))
+TRACK_WAKE = $(addprefix $(TRACK_SRC)/,wake/main.cpp wake/model.cpp wake/detect.cpp wake/hybrid.cpp wake/stock.cpp capture.cpp)
 TRACK_HEADERS = $(wildcard $(TRACK_SRC)/*.h)
 ORT_INCLUDE ?= tools/micd/build/ort/include
 .PHONY: tracking tracking-micd tracking-waked tracking-ringd
@@ -169,17 +175,20 @@ tracking-ringd: $(TRACK_DIR)/libreecho-ringd
 
 $(TRACK_DIR)/libreecho-micd: $(MICD_SOURCES) $(TRACK_MIC) $(TRACK_HEADERS) \
         src/adapter/mic_beamformer.h src/adapter/voice_dsp.h src/adapter/adapter.h
-	mkdir -p $(@D)
-	$(TRACK_CC) -DLE_MIC_TRACKING $(filter %.c,$^) $(LDFLAGS) -lm -o $@
+	mkdir -p $(@D)/micd
+	set -e; for source in $(MICD_SOURCES); do \
+	    $(TRACK_CC) -DLE_MIC_TRACKING -c $$source -o $(@D)/micd/$$(basename $$source .c).o; \
+	done
+	$(TRACK_CXX) -DLE_MIC_TRACKING $(TRACK_MIC) $(TRACK_MIC_OBJECTS) $(LDFLAGS) -lm -o $@
 
 $(TRACK_DIR)/libreecho-waked: $(TRACK_WAKE) $(TRACK_HEADERS) \
         $(wildcard $(TRACK_SRC)/wake/*.h) $(ORT_INCLUDE)/onnxruntime_c_api.h
 	mkdir -p $(@D)
-	$(TRACK_CC) -I$(ORT_INCLUDE) $(TRACK_WAKE) $(LDFLAGS) -pthread -ldl -lm -o $@
+	$(TRACK_CXX) -I$(ORT_INCLUDE) $(TRACK_WAKE) $(LDFLAGS) -pthread -ldl -lm -o $@
 
-$(TRACK_DIR)/libreecho-ringd: $(TRACK_SRC)/ring/main.c $(TRACK_SRC)/ring.h $(TRACK_SRC)/listener.h
+$(TRACK_DIR)/libreecho-ringd: $(TRACK_SRC)/ring/main.cpp $(TRACK_SRC)/ring.h $(TRACK_SRC)/listener.h
 	mkdir -p $(@D)
-	$(TRACK_CC) $< $(LDFLAGS) -o $@
+	$(TRACK_CXX) $< $(LDFLAGS) -o $@
 
 $(TRACK_DIR)/libreecho-ledd: $(LEDD_SOURCES) $(wildcard src/adapter/led*.h) src/adapter/adapter.h
 	mkdir -p $(@D)
@@ -1510,7 +1519,7 @@ install: $(TARGET) $(LOGD_TARGET) adapters
 	install -m 0644 config/esphome.service $(DESTDIR)/etc/libreecho/avahi-services/esphome.service
 
 clean:
-	rm -f $(addprefix $(TRACK_DIR)/libreecho-,micd waked ringd ledd)
+	rm -f $(addprefix $(TRACK_DIR)/libreecho-,micd waked ringd ledd) $(TRACK_MIC_OBJECTS)
 	rm -f $(BUILD)/libreecho-wyomingd $(BUILD)/libreecho-wyomingd-test $(BUILD)/test-wyomingd $(BUILD)/adapter/wyomingd.o
 	rm -f $(shell find $(BUILD) -name '*.d' 2>/dev/null)
 	rm -f $(BUILD)/.radiod-opus-flags

@@ -10,9 +10,10 @@ measured tradeoffs. The browser plays saved reports offline.
 
 Run `make scorecard` for the 232-clip comparison with stock LibreEcho.
 See the [Dot timing results](eval/PAIRED.md). Run `make evaluate` to replay
-the three listener modes with the local evaluation cache. The new
-`--mode hybrid` keeps discovery active and adds one competing source when
-needed. The default remains `combined` for comparison.
+the listener on every clip with the local evaluation cache. `waked` is a
+hybrid listener. It keeps discovery active and adds one competing source
+when needed. The earlier full and discovery-only listeners were removed.
+Their scores stay in the scorecard as frozen references.
 
 The [tracking profile](../../docs/architecture/micd.md) is experimental
 and off by default. It uses the same [native code](../../src/adapter/tracking/)
@@ -29,9 +30,10 @@ With the hybrid listener running and USB connected, use
 
 ## Listen to a simulated room
 
-From this directory, build with a C11 compiler, make and Python 3. The scene
-generator and tests also need NumPy. Dot Monitor tests use Node.js. The executable itself needs only libc
-and libm on a little-endian system.
+From this directory, build with a C++20 compiler, make and Python 3. The
+scene generator and tests also need NumPy. Dot Monitor tests use Node.js.
+The executable itself needs only libc, libm and the C++ runtime on a
+little-endian system.
 
 ```sh
 make
@@ -86,11 +88,10 @@ flowchart LR
   A --> R["Rolling raw history · 3 s"]
   A --> S["Isolated mono streams · one per ID"]
   A --> D["Center and background-suppressed discovery audio"]
-  S --> W["waked · Alexa per stream"]
+  S --> W["waked · Alexa on discovery plus one source"]
   D --> W
-  W -->|Request by bearing and end sample| R
-  R -->|Mono history rendered by micd| W
   W -->|Wake event| G["Future agentd consumer"]
+  R -->|History on request| G
   W -->|Optional wakeword.sock events and indexed mono audio| V["LibreEcho agentd"]
   W -->|Track bearings, focus and wake| L["ringd"]
   L -->|RGB frames| LED["LibreEcho ledd"]
@@ -103,17 +104,15 @@ over `subscribe_listener`. The center and source streams correspond to
 `sample`. The discovery stream finishes one hop later and represents
 `sample - 256`. Its bearing comes from spatial evidence in the recent
 audio. Each stream has independent model history and speech gating.
-In combined mode, a new track obtains a mono prefix using `get_history` on a second connection.
 Only `micd` knows microphone geometry and beamforming weights.
 
-| Live option | Alexa model inputs |
-|---|---|
-| `--mode spatial` | One continuous discovery beam, including when there are no tracked sources |
-| `--mode hybrid` | Discovery plus at most one isolated source during competition |
-| `--mode combined` | Full comparison path with discovery, center, all sources and retrospective searches |
+The Alexa model always hears the continuous discovery beam, including when
+there are no tracked sources. It also hears at most one isolated source
+while sources compete. The model never hears the center stream. The agent
+endpoint uses it for command audio.
 
-In hybrid mode, two sources at least 40° apart must have recent audio
-above 32 RMS on the PCM16 scale. Every 80 ms, the listener compares each
+For a source to qualify, two sources at least 40° apart must have recent
+audio above 32 RMS on the PCM16 scale. Every 80 ms, the listener compares each
 source's power with its moving background. It favors a rise of at least
 1.5× and weights directions ranked by `micd`. This estimates competing
 sound. It cannot tell whether the second sound is a person or a TV.
@@ -122,28 +121,28 @@ The extra listener stays with one ID for a 1.28 s window unless the ID
 disappears. Its independent Alexa model state runs on a second thread.
 The shared weights are loaded once. The two streams meet on the same
 audio clock after discovery's extra hop. Discovery wins coincident hits.
-For a late ID, discovery covers the onset. Hybrid skips the combined
-mode's retrospective work to avoid bursts of inference.
+For a late ID, discovery covers the onset. The listener never replays
+history, which avoids bursts of inference.
 
-When eight more 16 ms packets are waiting after a read, hybrid reserves
-the next five model blocks for discovery. Continuing pressure extends this
-pause. The extra listener starts with fresh history after any gap or ID
-change. This can cost an isolated-stream detection. The 64-packet queue
-still closes on overflow. Use `--stats` with any mode for packet counts,
-peak queue depth, maximum time from socket read through inference,
-packets exceeding 80 ms, model block counts and hybrid pauses on stderr.
-On disconnect, queued audio is discarded, including any trailing silence.
+When eight more 16 ms packets are waiting after a read, the listener
+reserves the next five model blocks for discovery. Continuing pressure
+extends this pause. The extra listener starts with fresh history after any
+gap or ID change. This can cost an isolated-stream detection. The 64-packet
+queue still closes on overflow. Use `--stats` for packet counts, peak queue
+depth, maximum time from socket read through inference, packets exceeding
+80 ms, model block counts and paused blocks on stderr. On disconnect,
+queued audio is discarded, including any trailing silence.
 
-The default `combined` listener also runs when there are zero IDs.
-It merges simultaneous detections for 160 ms and emits one JSON line.
-The spatial stream gets first choice of bearing, then a confirming source,
-then a directional scan on a center-only detection. Another live source
-can win a close call if it independently detected Alexa within 0.10 of the
-winning score and lies within 20° of a higher-ranked growth direction.
-Growth alone cannot trigger a wake. An unassigned wake
-has `source_id: null`. An unresolved direction has `azimuth_deg: null`.
-Confidence is the winning model score. It is uncalibrated. `growth_rank` is
-one-based, with zero for no match. `held` confirms that the five-second
+The listener merges simultaneous detections for 160 ms and emits one JSON
+line. `path` names the winning stream. Discovery (`spatial`) gets first
+choice, then the extra stream (`source`). A discovery wake takes an ID
+only when exactly one tracked source lies within 20° of its bearing.
+Otherwise `source_id` is `null`. Every wake has a bearing.
+
+Growth alone cannot trigger a wake. It only steers which source the extra
+stream follows. `growth_rank` is the one-based rank of the rising direction
+within 20° of the bearing, or zero for no match. Confidence is the winning
+model score. It is uncalibrated. `held` confirms that the five-second
 request to retain the ID succeeded. A rejected hold still emits the wake.
 
 ```json
@@ -197,7 +196,7 @@ matching loader. Keep a single owner of the microphone device.
 ```sh
 ./ringd --socket sessions/private/ring.sock &
 display=$!
-./waked --socket sessions/private/sources.sock --mode hybrid \
+./waked --socket sessions/private/sources.sock \
   --models "$MODELS" --runtime "$ORT_LIB" --ring sessions/private/ring.sock
 kill "$display"
 wait "$display"
@@ -242,7 +241,7 @@ standard mono output. The hybrid listener independently selects a tracked
 speaker. Hardware mute, software mute or unreadable privacy state stops
 capture and discards history.
 
-In hybrid mode, `--libreecho /run/libreecho/wakeword.sock` provides v1
+With `--libreecho /run/libreecho/wakeword.sock`, the listener provides v1
 `status`, `listen`, `subscribe` and `stream_audio`. The existing agent
 reconnects to the event and audio sockets automatically. The stream is
 indexed 16 kHz mono PCM16 with a 24-byte LVS1 header. The agent buffers
@@ -522,7 +521,8 @@ No microphone access is needed. For a standalone
 32-bit ARM Linux build with Zig 0.14.1 on the host, use the following command.
 
 ```sh
-make DIR=build/arm CC="zig cc -target arm-linux-musleabihf -mcpu=cortex_a53 -static"
+TARGET="-target arm-linux-musleabihf -mcpu=cortex_a53 -static"
+make DIR=build/arm CXX="zig c++ $TARGET"
 ```
 
 Before a device trial, verify the mixer and lane map. Record isolated taps

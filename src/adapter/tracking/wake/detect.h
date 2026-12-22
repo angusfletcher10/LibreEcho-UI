@@ -1,25 +1,71 @@
 #ifndef WAKED_DETECT_H
 #define WAKED_DETECT_H
 #include "../listener.h"
+#include "hybrid.h"
 #include "model.h"
+#include <functional>
+#include <optional>
+#include <string>
 
-/* The live backend asks micd for a mono history ending at 'end'.
- * Offline tests use the same request on a simulated capture session. */
-typedef int (*HistoryRequest)(void *ctx, uint64_t end, int samples, int angle, int16_t *mono);
+struct Detection {
+    uint64_t sample;   /* end of the winning 80 ms block */
+    uint64_t emitted;  /* end of the audio heard before deciding */
+    const char *path;  /* "spatial" for discovery, "source" for the extra stream */
+    int source_id;     /* zero without exactly one matching tracked source */
+    int angle;         /* degrees */
+    int growth_rank;   /* 1..3 if the bearing matches a rising direction, else 0 */
+    bool held;         /* micd accepted the five-second hold on source_id */
+    float confidence;  /* winning model score, uncalibrated */
+};
 
-typedef enum { FULL, TRACKS_ONLY, REPLAY_ONLY, CENTER_ONLY, SPATIAL, COMBINED, HYBRID } Mode;
-typedef struct { uint64_t discovery, extra, starts, guarded; } Work;
-typedef struct Detector Detector;
-typedef struct { uint64_t sample; int source_id, angle; float confidence; } Detection;
-Detection detector_last(const Detector *d);
-typedef int (*HoldRequest)(void *ctx, int id, unsigned ms);
-void detector_set_hold(Detector *d, HoldRequest hold);
-int parse_mode(const char *name, Mode *mode);
-Detector *detector_new(Model *model, Mode mode, HistoryRequest request, void *ctx);
-void detector_free(Detector *d);
-Work detector_work(const Detector *d);
-void detector_backlog(Detector *d, unsigned queued_hops);
-/* At most one event per hop. Return the resolved bearing or -1. Output
- * is empty or one complete JSON line, including wakes without a bearing. */
-int detector_feed(Detector *d, const Listener *p, char event[256]);
+/* One complete JSON line for stdout. */
+std::string detection_json(const Detection &wake);
+
+/* Model blocks scored per stream, cold starts of the extra stream and
+ * blocks it gave up under load. */
+struct Work { uint64_t discovery, extra, starts, guarded; };
+
+/* The hybrid Alexa listener. It always scores micd's discovery beam and
+ * adds one isolated source while two separated sources compete. */
+class Detector {
+public:
+    /* Ask micd to keep an ID through pauses. True if it accepted. */
+    using Hold = std::function<bool(int id, unsigned ms)>;
+
+    explicit Detector(Model &model, Hold hold = nullptr);
+    /* Report the packets still queued after a read so the extra stream can yield. */
+    void backlog(unsigned queued_hops);
+    /* Consume one packet. Reports at most one wake per hop. */
+    std::optional<Detection> feed(const Listener &p);
+    Work work() const { return counts; }
+private:
+    struct Hit {
+        float score;
+        int speech, id, angle;
+        uint64_t sample;
+    };
+    /* Wake evidence for one stream: its speech gate and last three blocks.
+     * Model history is kept apart, by whichever thread scores the stream. */
+    struct Evidence {
+        int id, speech_run, hang;
+        uint64_t noise;
+        Hit last[3];
+    };
+    static int voice(Evidence &e, const int16_t pcm[BLOCK]);
+    void consider(Evidence &e, const int16_t pcm[BLOCK], uint64_t end, int angle,
+                  float score, uint64_t now, Hit &best);
+    Detection decide(const Listener &p, uint64_t now);
+
+    Model &model;
+    Hybrid hybrid;
+    Hold hold;
+    History history = {};      /* discovery only */
+    int16_t block[BLOCK] = {}; /* discovery audio up to the next block boundary */
+    Evidence discovery = {}, source = {};
+    Hit discovered = {}, isolated = {}; /* best accepted hit per stream since the last wake */
+    uint64_t deadline = 0, lockout = 0;
+    uint8_t growth[3] = {};
+    bool pending = false;
+    Work counts = {};
+};
 #endif

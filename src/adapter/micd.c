@@ -23,8 +23,7 @@
 #ifdef __linux__
 #include <sys/prctl.h>
 #endif
-#include "tracking/capture.h"
-#include "tracking/stream.h"
+#include "tracking/tracking.h"
 static const struct micd_config *tracking_config;
 static const char *tracking_socket;
 #endif
@@ -1065,7 +1064,7 @@ static void relay_tracking(int client_fd, unsigned long id, int mono,
         if (poll(fds, 2, 3000) <= 0 || fds[1].revents || fds[0].revents != POLLIN)
             break;
         n = read(fd, buffer, sizeof(buffer));
-        if (n <= 0 || !capture_permitted())
+        if (n <= 0 || !mic_tracking_permitted())
             break;
         if (!started) {
             started = 1;

@@ -3,6 +3,15 @@
 For the latest results, see the [stock comparison and Dot trial](PAIRED.md).
 This page describes the earlier, smaller benchmark.
 
+**These results are frozen.** They compare listener designs that have
+since been removed in favor of hybrid: published sources only, sources
+with directional history, the center mic with a retrospective search and
+the combined default. The scripts that ran them (`eval/wakes.py` as a
+program, `eval/isolation.py` as a program, `eval/listen.py` and
+`eval/wake_check.py`) went with them. To reproduce this page, check out
+commit `b1d72ee`. `waked` now runs the hybrid listener only and takes no
+`--mode`.
+
 For the cleanest command audio on these recordings, start with the bearing
 from `waked` and call `subscribe_direction(path, azimuth, follow=True)`.
 Keep the ID if one is available. When two speakers cross, the moving beam
@@ -139,7 +148,7 @@ It does not compare a separate Claude wake engine.
 
 ## Reproduce on an Apple Silicon Mac
 
-Run from `tools/micd`. The host needs NumPy, Python 3, a C11 compiler and
+Run from `tools/micd` at commit `b1d72ee`. The host needs NumPy, Python 3, a C11 compiler and
 macOS voices. Keep the model and runtime binaries in ignored build storage.
 Use the [Microsoft runtime SDK](https://github.com/microsoft/onnxruntime/releases/tag/v1.20.1)
 and [openWakeWord model release](https://github.com/dscripka/openWakeWord/releases/tag/v0.5.1).

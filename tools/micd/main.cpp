@@ -1,10 +1,12 @@
-#define _POSIX_C_SOURCE 200809L
+#include "array.h"
 #include "capture.h"
 #include "session.h"
 #include "stream.h"
 
 #include <errno.h>
 #include <math.h>
+#include <memory>
+#include <new>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,7 +18,7 @@
 static volatile sig_atomic_t interrupted;
 static void stop(int sig) { interrupted = sig; }
 
-static void usage(void)
+static void usage()
 {
     fputs("micd record --seconds 1..30 --out NEW_DIR [--tinycap /sbin/tinycap]\n"
           "micd replay --raw capture.raw --out NEW_DIR\n"
@@ -41,48 +43,59 @@ static double number(const char *arg, double low, double high)
     return v;
 }
 
-static void array(Session *s, const char *file)
+/* Replace each gain with the device's Q14 factory calibration, if present. */
+static void array_calibrate(Mic *mics, int count)
 {
-    if (file) {
-        FILE *fp = fopen(file,"r");
-        if (!fp) { perror(file); exit(2); }
-        char line[192];
-        while (fgets(line,sizeof(line),fp)) {
-            Mic m;
-            char tail;
-            if (line[0] == '#' || line[0] == '\n') continue;
-            if (s->count == MICS ||
-                sscanf(line,"%d%f%f%f %c",&m.lane,&m.x,&m.y,&m.gain,&tail) != 4 ||
-                m.lane < 0 || m.lane >= LANES || !(fabsf(m.x) <= 100) ||
-                !(fabsf(m.y) <= 100) || !(m.gain > 0 && m.gain <= 4)) goto invalid;
-            for (int i = 0; i < s->count; i++)
-                if (m.lane == s->mics[i].lane ||
-                    (m.x == s->mics[i].x && m.y == s->mics[i].y)) goto invalid;
-            s->mics[s->count++] = m;
-        }
-        if (s->count < 3 || ferror(fp)) goto invalid;
-        fclose(fp);
+    for (int i = 0; i < count; i++) {
+        char path[64];
+        snprintf(path,sizeof(path),"/proc/idme/miccal.%d",mics[i].lane);
+        FILE *fp = fopen(path,"r");
+        int q;
+        if (fp && fscanf(fp,"%d",&q) == 1 && q > 0 && q < 65536)
+            mics[i].gain = q/16384.f;
+        if (fp) fclose(fp);
+    }
+}
+
+/* Read 3-7 distinct rows of "lane x_mm y_mm gain". Returns the count,
+ * zero for an unreadable file (see errno) or -1 for an invalid profile. */
+static int array_load(const char *path, Mic mics[MICS])
+{
+    FILE *fp = fopen(path,"r");
+    if (!fp) return 0;
+    int count = 0;
+    bool valid = true;
+    char line[192];
+    while (valid && fgets(line,sizeof(line),fp)) {
+        Mic m;
+        char tail;
+        if (line[0] == '#' || line[0] == '\n') continue;
+        valid = count < MICS &&
+            sscanf(line,"%d%f%f%f %c",&m.lane,&m.x,&m.y,&m.gain,&tail) == 4 &&
+            m.lane >= 0 && m.lane < LANES && fabsf(m.x) <= 100 &&
+            fabsf(m.y) <= 100 && m.gain > 0 && m.gain <= 4;
+        for (int i = 0; valid && i < count; i++)
+            valid = m.lane != mics[i].lane && (m.x != mics[i].x || m.y != mics[i].y);
+        if (valid) mics[count++] = m;
+    }
+    valid = valid && count >= 3 && !ferror(fp);
+    fclose(fp);
+    return valid ? count : -1;
+}
+
+static void array(Session &s, const char *file)
+{
+    if (!file) {
+        fputs("Using provisional Radar geometry. Check the Dot lane map before interpreting angles.\n",stderr);
+        s.count = array_default(s.mics);
+        if (s.live) array_calibrate(s.mics,s.count);
         return;
     }
-    fputs("Using provisional Radar geometry. Check the Dot lane map before interpreting angles.\n",stderr);
-    default_array(s->mics);
-    for (int m = 0; m < MICS; m++) {
-        Mic mic = s->mics[m];
-        if (s->live) {
-            char path[64];
-            snprintf(path,sizeof(path),"/proc/idme/miccal.%d",m);
-            FILE *fp = fopen(path,"r");
-            int q;
-            if (fp && fscanf(fp,"%d",&q) == 1 && q > 0 && q < 65536)
-                mic.gain = q/16384.f;
-            if (fp) fclose(fp);
-        }
-        s->mics[s->count++] = mic;
-    }
-    return;
-invalid:
-    fprintf(stderr,"Invalid array: supply 3-7 distinct rows of lane x_mm y_mm gain.\n");
-    exit(2);
+    s.count = array_load(file,s.mics);
+    if (!s.count) perror(file);
+    if (s.count < 0)
+        fputs("Invalid array: supply 3-7 distinct rows of lane x_mm y_mm gain.\n",stderr);
+    if (s.count <= 0) exit(2);
 }
 
 static unsigned u32(const uint8_t *p)
@@ -91,17 +104,17 @@ static unsigned u32(const uint8_t *p)
 }
 
 /* Accept a small PCM WAV, including extra chunks from desktop editors. */
-static int enroll(Beam *beam, const char *path, float threshold)
+static int enroll(Beam &beam, const char *path, float threshold)
 {
     uint8_t file[2*RATE*2+4096];
     FILE *fp = fopen(path,"rb");
     if (!fp) return -1;
     size_t len = fread(file,1,sizeof(file),fp);
-    int valid = feof(fp) && !ferror(fp);
+    bool valid = feof(fp) && !ferror(fp);
     fclose(fp);
     if (!valid || len < 44 || memcmp(file,"RIFF",4) || memcmp(file+8,"WAVE",4))
         return -1;
-    int mono = 0;
+    bool mono = false;
     for (size_t i = 12; i+8 <= len;) {
         const uint8_t *data = file+i+8;
         unsigned n = u32(file+i+4);
@@ -112,56 +125,56 @@ static int enroll(Beam *beam, const char *path, float threshold)
         if (mono && !memcmp(file+i,"data",4) && n <= 4*RATE && !(n%2)) {
             int16_t word[RATE*2];
             memcpy(word,data,n);
-            return beam_enroll(beam,word,(int)n/2,threshold);
+            return beam.enroll(word,(int)n/2,threshold);
         }
         i += 8+n+(n%2);
     }
     return -1;
 }
 
-static long long now_ms(void)
+static long long now_ms()
 {
-    struct timespec ts;
+    timespec ts;
     clock_gettime(CLOCK_MONOTONIC,&ts);
     return (long long)ts.tv_sec*1000 + ts.tv_nsec/1000000;
 }
 
-static int run(Session *s, Beam *beam, const char *tinycap, const Wake *events, int count)
+static int run(Session &s, Beam &beam, const char *tinycap, const Wake *events, int count)
 {
-    Capture c = {-1,-1};
+    Capture c; /* stops tinycap on every way out */
     int loaded = 0, next = 0;
-    long long deadline = now_ms()+s->samples/16+3000;
-    if (s->live) {
-        if (capture_start(&c,tinycap)) return -1;
-        fprintf(stderr,"Recording %.2f seconds. Press Ctrl-C to discard.\n",s->samples/(double)RATE);
+    long long deadline = now_ms()+s.samples/16+3000;
+    if (s.live) {
+        if (c.start(tinycap)) return -1;
+        fprintf(stderr,"Recording %.2f seconds. Press Ctrl-C to discard.\n",s.samples/(double)RATE);
     }
     /* Sine windows overlap by one hop. Flush the final half-window, then
      * align processed samples and raw microphone lanes in the exported clip. */
-    for (int i = 0; i <= s->frames; i++) {
+    for (int i = 0; i <= s.frames; i++) {
         int pos = i*HOP;
-        int n = s->samples-pos;
+        int n = s.samples-pos;
         if (n < 0) n = 0;
         if (n > HOP) n = HOP;
-        while (s->live && loaded < (pos+n)*STRIDE && n) {
-            int left = s->samples*STRIDE - loaded;
-            int amount = capture_read(&c,s->raw+loaded,left < 640*STRIDE ? left : 640*STRIDE);
-            if (amount <= 0 || interrupted || now_ms() > deadline) goto fail;
+        while (s.live && loaded < (pos+n)*STRIDE && n) {
+            int left = s.samples*STRIDE - loaded;
+            int amount = c.read(s.raw.data()+loaded,left < 640*STRIDE ? left : 640*STRIDE);
+            if (amount <= 0 || interrupted || now_ms() > deadline) return -1;
             loaded += amount;
-            if (loaded >= 4 && !memcmp(s->raw,"RIFF",4)) {
+            if (loaded >= 4 && !memcmp(s.raw.data(),"RIFF",4)) {
                 fputs("Expected raw tinycap stdout, received a WAV header.\n",stderr);
-                goto fail;
+                return -1;
             }
         }
-        if (interrupted) goto fail;
-        const Wake *event = NULL;
+        if (interrupted) return -1;
+        const Wake *event = nullptr;
         if (next < count && events[next].frame <= pos-HOP) event = &events[next++];
         Frame frame;
         Audio audio;
-        beam_process(beam,n ? s->raw+STRIDE*pos : NULL,n,event,&frame,&audio);
-        memcpy(s->audio[i].sum,audio.sum,sizeof(audio.sum));
+        beam.process(n ? s.raw.data()+STRIDE*pos : nullptr,n,event,&frame,&audio);
+        memcpy(s.audio[i].sum,audio.sum,sizeof(audio.sum));
         if (!i) continue;
-        s->events[i-1] = frame;
-        Audio *aligned = &s->audio[i-1];
+        s.events[i-1] = frame;
+        Audio *aligned = &s.audio[i-1];
         memcpy(aligned->source,audio.source,sizeof(audio.source));
         memcpy(aligned->focus,audio.focus,sizeof(audio.focus));
         memcpy(aligned->baseline,audio.baseline,sizeof(audio.baseline));
@@ -172,27 +185,31 @@ static int run(Session *s, Beam *beam, const char *tinycap, const Wake *events, 
                     frame.target < 0 ? "ambiguous" : "target acquired",
                     frame.target < 0 ? -1 : frame.bearing[frame.target]*5);
     }
-    if (s->live) {
-        capture_stop(&c);
+    if (s.live) {
+        c.stop();
         if (!capture_permitted()) return -1;
     }
     return next == count ? 0 : -1;
-fail:
-    if (s->live) capture_stop(&c);
-    return -1;
+}
+
+static int bad()
+{
+    usage();
+    return 2;
 }
 
 int main(int argc, char **argv)
 {
-    Session s = {.threshold=.82f};
+    Session s;
     Wake events[64];
     int count = 0;
-    const char *out = NULL, *raw = NULL, *map = NULL, *word = NULL, *binary = NULL, *socket = NULL;
+    const char *out = nullptr, *raw = nullptr, *map = nullptr, *word = nullptr,
+        *binary = nullptr, *socket = nullptr;
     if (argc == 2 && !strcmp(argv[1],"--help")) { usage(); return 0; }
-    if (argc < 2 || argc%2) goto bad;
-    int server = !strcmp(argv[1],"serve");
+    if (argc < 2 || argc%2) return bad();
+    bool server = !strcmp(argv[1],"serve");
     s.live = server || !strcmp(argv[1],"record");
-    if (!s.live && strcmp(argv[1],"replay")) goto bad;
+    if (!s.live && strcmp(argv[1],"replay")) return bad();
     for (int i = 2; i+1 < argc; i += 2) {
         char *k = argv[i], *v = argv[i+1];
         if (!strcmp(k,"--seconds")) s.samples = (int)lrint(number(v,1,MAX_SECONDS)*RATE);
@@ -208,22 +225,22 @@ int main(int argc, char **argv)
             if (colon) *colon++ = 0;
             Wake w = {(int)lrint(number(v,.016,MAX_SECONDS)*RATE),
                       colon ? (int)number(colon,0,359) : -1};
-            if (count && w.frame < events[count-1].frame+HOP) goto bad;
+            if (count && w.frame < events[count-1].frame+HOP) return bad();
             events[count++] = w;
-        } else goto bad;
+        } else return bad();
     }
     umask(077);
     signal(SIGPIPE,SIG_IGN);
     signal(SIGINT,stop);
     signal(SIGTERM,stop);
     if (server) {
-        if (!socket || s.samples || raw || out || count) goto bad;
+        if (!socket || s.samples || raw || out || count) return bad();
         if (word) fputs("serve ignores --keyword. Run waked for Alexa detection.\n",stderr);
-        array(&s,map);
+        array(s,map);
         return serve_array(socket,binary,s.mics,s.count,&interrupted);
     }
     if (socket || !out || !*out || (s.live ? (!s.samples || raw) : (!raw || binary || s.samples)))
-        goto bad;
+        return bad();
     struct stat info;
     if (lstat(out,&info) == 0 || errno != ENOENT) {
         fputs("Use a new output directory. No files will be overwritten.\n",stderr);
@@ -238,46 +255,42 @@ int main(int argc, char **argv)
         s.samples = (int)(info.st_size/STRIDE);
     }
     s.frames = (s.samples+HOP-1)/HOP;
-    if (count && events[count-1].frame > (s.frames-1)*HOP) goto bad;
-    array(&s,map);
-    Beam *beam = beam_init(s.mics,s.count);
-    s.raw = malloc((size_t)s.samples*STRIDE);
-    s.audio = calloc(s.frames+1,sizeof(Audio));
-    s.events = calloc(s.frames,sizeof(Frame));
-    if (!beam || !s.raw || !s.audio || !s.events) {
+    if (count && events[count-1].frame > (s.frames-1)*HOP) return bad();
+    array(s,map);
+    std::unique_ptr<Beam> beam;
+    try {
+        beam = std::make_unique<Beam>(s.mics,s.count);
+        s.raw.resize((size_t)s.samples*STRIDE);
+        s.audio.resize(s.frames+1);
+        s.events.resize(s.frames);
+    } catch (const std::bad_alloc &) {
         fputs("Insufficient memory. Try a shorter clip.\n",stderr);
         return 1;
     }
     if (raw) {
         FILE *fp = fopen(raw,"rb");
-        if (!fp || fread(s.raw,STRIDE,s.samples,fp) != (size_t)s.samples ||
-            getc(fp) != EOF || ferror(fp)) {
+        bool complete = fp && fread(s.raw.data(),STRIDE,s.samples,fp) == (size_t)s.samples &&
+            getc(fp) == EOF && !ferror(fp);
+        if (fp) fclose(fp);
+        if (!complete) {
             fputs("Failed to read the complete raw recording.\n",stderr);
             return 2;
         }
-        fclose(fp);
     }
-    if (word && enroll(beam,word,s.threshold)) {
+    if (word && enroll(*beam,word,s.threshold)) {
         fputs("Expected 0.2-2 s of audible 16 kHz mono PCM16 WAV for enrollment.\n",stderr);
         return 2;
     }
-    s.enrollment = word != NULL;
-    int result = run(&s,beam,binary ? binary : "/sbin/tinycap",events,count);
+    s.enrollment = word != nullptr;
+    int result = run(s,*beam,binary ? binary : "/sbin/tinycap",events,count);
     if (result || interrupted) {
         fputs("Incomplete capture discarded. Check microphone ownership and profile.\n",stderr);
         result = 1;
-    } else if (save_session(&s,out)) {
+    } else if (save_session(s,out)) {
         perror("Saving session");
         result = 1;
     } else {
         fprintf(stderr,"Open %s/index.html (%.3f s, %d frames).\n",out,s.samples/(double)RATE,s.frames);
     }
-    free(beam);
-    free(s.raw);
-    free(s.audio);
-    free(s.events);
     return result;
-bad:
-    usage();
-    return 2;
 }

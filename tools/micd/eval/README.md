@@ -20,8 +20,8 @@ unmatched directions. Tests use synthetic audio on the host.
 
 The engine revisions for the recorded run are listed below. The evaluation
 code lives on the Codex branch. It reads a separate checkout of the Claude
-branch, copies the required C sources to a temporary directory and builds
-both cores with the same compiler and `-O3`. Neither daemon starts.
+branch, copies its C sources to a temporary directory and builds both
+cores with the same toolchain and `-O3`. Neither daemon starts.
 
 | Engine | Revision |
 | --- | --- |
@@ -43,7 +43,7 @@ Open `build/comparison/index.html` locally. It embeds all 256 WAVs. The
 `results.json` beside it contains individual scores, CPU times and SHA-256
 hashes for inputs and code. Reusing the same voices avoids changes due to
 voice updates. If the voices folder is missing, the generator uses macOS
-`say`. The remaining tools require Python 3, NumPy, a C11 compiler and a
+`say`. The remaining tools require Python 3, NumPy, C11 and C++20 compilers and a
 little-endian host. To reuse the voices elsewhere, supply the generated
 16 kHz mono PCM16 files named `VOICE-wake.wav`, `VOICE-text.wav` and
 `VOICE-tv.wav` for each name in [rooms.py](rooms.py).
@@ -108,7 +108,7 @@ python3 -B eval/report.py build/comparison
 
 **SNR gain** uses Claude's approach of applying the filters learned on the
 mixture to an isolated, reverberant target. Claude supplies a shadow input.
-The [test bridge](driver.c) reuses Codex's weight function, track state and
+The [test bridge](driver.cpp) reuses Codex's weight function, track state and
 per-bin post-filter gains. The residual is the actual PCM output minus this
 filtered target, including rounding. Take 10 times the base-10 logarithm of
 target energy divided by residual energy. Subtract the same measurement for

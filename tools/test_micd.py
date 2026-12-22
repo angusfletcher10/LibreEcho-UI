@@ -87,16 +87,16 @@ class Evaluation(unittest.TestCase):
     def test_source_snr_and_hold(self):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp)/'test-snr'
-            invoke('cc', '-O2', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                   '-I', TRACK, SOURCE/'eval/test_snr.c', TRACK/'beam.c', '-lm', '-o', binary)
+            invoke('c++', '-O2', '-std=c++20', '-Wall', '-Wextra', '-Werror',
+                   '-I', TRACK, SOURCE/'eval/test_snr.cpp', TRACK/'beam.cpp', '-lm', '-o', binary)
             invoke(binary)
 
     def test_hybrid_overload_preserves_discovery_and_resets_the_extra_stream(self):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp)/'test-hybrid'
-            invoke('cc', '-O2', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                   '-I', TRACK, SOURCE/'eval/test_hybrid.c', TRACK/'wake/hybrid.c',
-                   TRACK/'wake/detect.c', '-pthread', '-lm', '-o', binary)
+            invoke('c++', '-O2', '-std=c++20', '-Wall', '-Wextra', '-Werror',
+                   '-I', TRACK, SOURCE/'eval/test_hybrid.cpp', TRACK/'wake/hybrid.cpp',
+                   TRACK/'wake/detect.cpp', '-pthread', '-lm', '-o', binary)
             invoke(binary)
 
     def test_level_changes_are_not_noise_reduction(self):
@@ -134,10 +134,10 @@ class Micd(unittest.TestCase):
         cls.bin = cls.base / 'bin/micd'
         invoke('make', '-C', SOURCE, f'DIR={cls.bin.parent}')
         cls.mock = cls.base / 'fake-device'
-        invoke('cc', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
+        invoke('c++', '-std=c++20', '-O2', '-Wall', '-Wextra', '-Werror',
                f'-DPATH_ROOT="{cls.base}"', '-I', cls.bin.parent, '-I', TRACK,
-               *sorted(TRACK.glob('*.c')),
-               *sorted(SOURCE.glob('*.c')), '-lm', '-o', cls.mock)
+               *sorted(TRACK.glob('*.cpp')),
+               *sorted(SOURCE.glob('*.cpp')), '-lm', '-o', cls.mock)
         cls.room = cls.base / 'room'
         cls.signals = scene.generate(cls.room)
         cls.raw = cls.room / 'scene.raw'
@@ -639,7 +639,7 @@ for i in range(0, len(data), step):
             self.assertEqual(actions.get(timeout=1)['action'], 'rgb')
         self.assertEqual(actions.get(timeout=1)['action'], 'stop')
 
-    def check_alexa_live(self):
+    def check_single_live(self):
         self.check_alexa_stream(False)
 
     def check_hybrid_live(self):
@@ -653,7 +653,7 @@ for i in range(0, len(data), step):
         self.latch.write_text('1\n')
         endpoint = self.work/'wakeword.sock'
         invoke('make', '-C', SOURCE, 'waked', f'DIR={self.work}',
-               f'CFLAGS=-O2 -DPATH_ROOT=\\"{self.base}\\"')
+               f'CXXFLAGS=-O2 -DPATH_ROOT=\\"{self.base}\\"')
         signal = np.zeros(5*RATE)
         word = rooms.read(SOURCE/'build/alexa-voices/Samantha-wake.wav')/32768
         signal[2*RATE:2*RATE+len(word)] = word
@@ -665,7 +665,7 @@ for i in range(0, len(data), step):
 
         with self.serving() as path, self.ring() as (ring, _, actions), subprocess.Popen([
             self.work/'waked', '--runtime', os.environ['ORT_LIB'], '--models', SOURCE/'build/oww',
-            '--mode', 'hybrid', '--socket', path, '--libreecho', endpoint, '--ring', ring
+            '--socket', path, '--libreecho', endpoint, '--ring', ring
         ], stdout=subprocess.PIPE) as proc, ExitStack() as stack:
             try:
                 for _ in range(300):
@@ -723,7 +723,7 @@ for i in range(0, len(data), step):
             self.assertNotIn(GREEN*12, [f.get('pixels') for f in frames])
         self.assertFalse(endpoint.exists())
 
-    def check_alexa_stream(self, hybrid):
+    def check_alexa_stream(self, competing):
         # Invoked by make test-waked with the pinned local assets.
         from tools.micd.eval import rooms
         import os
@@ -732,25 +732,27 @@ for i in range(0, len(data), step):
         word = rooms.read(SOURCE/'build/alexa-voices/Samantha-wake.wav')/32768
         signal[2*RATE:2*RATE+len(word)] = word
         sources = [(signal, 145)]
-        if hybrid:
+        if competing:
             sources.append((scene.tone(5, 185, 1.5)*.004, 25))
         self.source.write_bytes(scene.pack(scene.project(sources)))
-        options = ['--mode', 'hybrid', '--stats'] if hybrid else []
         with self.serving() as path, ExitStack() as stack:
-            # A missing display must not block inference. In hybrid mode
-            # exercise the complete path through ringd to the mock ledd.
+            # A missing display must not block inference. With a competing
+            # source exercise the complete path through ringd to the mock ledd.
             ring = self.work/'missing.sock'
-            if hybrid:
+            if competing:
                 ring, _, actions = stack.enter_context(self.ring())
             result = invoke(SOURCE/'build/waked', '--socket', path,
                             '--models', SOURCE/'build/oww', '--runtime', os.environ['ORT_LIB'],
-                            '--ring', ring, *options)
-        if hybrid:
-            work = dict(pair.split('=') for pair in result.stderr.decode().split())
+                            '--ring', ring, '--stats')
+        work = dict(pair.split('=') for pair in result.stderr.decode().split())
+        self.assertEqual(int(work['received']), len(signal)//HOP-1)
+        if competing:
             self.assertGreater(int(work['extra']), 0)
             self.assertLessEqual(int(work['extra']), int(work['discovery'])+1)
             self.assertGreater(int(work['starts']), 0)
-            self.assertEqual(int(work['received']), len(signal)//HOP-1)
+        else:
+            # One speaker never starts the extra stream.
+            self.assertEqual((int(work['extra']), int(work['starts'])), (0, 0))
         events = [json.loads(line) for line in result.stdout.splitlines()]
         self.assertEqual(len(events), 1)
         e = events[0]
@@ -759,7 +761,7 @@ for i in range(0, len(data), step):
         self.assertLessEqual(compare.error(e['azimuth_deg'], 145), 20)
         self.assertGreaterEqual(e['confidence'], .55)
         self.assertTrue(e['held'])
-        if hybrid:
+        if competing:
             frames = [actions.get_nowait() for _ in range(actions.qsize())]
             self.assertEqual(frames[-1]['action'], 'stop')
             rows = [f['pixels'] for f in frames if f['action'] == 'rgb']

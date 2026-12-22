@@ -2,12 +2,23 @@
 #define MICD_CAPTURE_H
 #include <stdint.h>
 
-typedef struct {
-    int fd, pid;
-} Capture;
+/* True only while both mute authorities report the microphone as live. */
+bool capture_permitted();
 
-int capture_start(Capture *c, const char *binary);
-int capture_read(Capture *c, uint8_t *dest, int size);
-void capture_stop(Capture *c);
-int capture_permitted(void);
+/* tinycap as a child process. It never outlives this object. */
+class Capture {
+public:
+    Capture() = default;
+    Capture(const Capture &) = delete;
+    Capture &operator=(const Capture &) = delete;
+    ~Capture() { stop(); }
+    int start(const char *binary);
+    /* Returns the byte count, or -1 on a gap, the end of input or mute. */
+    int read(uint8_t *dest, int size);
+    void stop();
+    bool running() const { return fd >= 0; }
+    int descriptor() const { return fd; } /* for poll, -1 while stopped */
+private:
+    int fd = -1, pid = -1;
+};
 #endif
