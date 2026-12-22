@@ -182,11 +182,10 @@ prefixes require maintainer agreement.
    example a documentation-only PR), the head has no applicable CI: state
    that explicitly in the PR evidence instead of waiting for a run that will
    never start, and every check that does run must still be green.
-7. Review closure: at least one approving review is required. Automated agent
-   reviews (e.g. Codex) must be addressed against the exact current head: fix
-   or disprove every actionable finding with evidence, reply to each thread
-   with the fixing commit or the reason it does not apply, and only then
-   resolve the thread.
+7. A separate approving review is optional on this fork. Address automated
+   reviews against the exact current head. Fix or disprove every actionable
+   finding with evidence. Reply to each thread with the fixing commit or
+   the reason it does not apply before resolving it.
 8. No force-push or history rewrite on a branch under review. Add fixup
    commits instead; never amend away reviewed history.
 9. Merging is a separate, explicit authorization. Green CI, `MERGEABLE` state,
