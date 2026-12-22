@@ -4,8 +4,8 @@ WARN = -std=c11 -Wall -Wextra -Werror
 DIR ?= build
 TRACK = ../../src/adapter/tracking
 WARN += -I$(TRACK)
-EARS = $(addprefix $(TRACK)/,beam.c ears.c spatial.c)
-HEADERS = $(addprefix $(TRACK)/,beam.h fft.h ears.h spatial.h listener.h)
+EARS = $(addprefix $(TRACK)/,array.c beam.c ears.c spatial.c)
+HEADERS = $(addprefix $(TRACK)/,array.h beam.h fft.h ears.h spatial.h listener.h)
 SRC = main.c $(TRACK)/tracking.c $(EARS) $(TRACK)/capture.c $(TRACK)/stream.c report.c
 BIN = $(DIR)/micd
 
@@ -49,6 +49,6 @@ scorecard:
 	python3 -B -m eval.paired --report eval/paired-results.csv
 
 test-waked: waked wake-replay
-	cd ../.. && ORT_LIB="$(abspath $(ORT_LIB))" python3 -B -m unittest tools.test_micd.Micd.check_alexa_live tools.test_micd.Micd.check_hybrid_live tools.test_micd.Micd.check_stock_live tools.micd.eval.check_listener -v
+	cd ../.. && ORT_LIB="$(abspath $(ORT_LIB))" python3 -B -m unittest tools.test_micd.Micd.check_single_live tools.test_micd.Micd.check_hybrid_live tools.test_micd.Micd.check_stock_live tools.micd.eval.check_listener -v
 
 .PHONY: all test test-waked waked wake-replay evaluate scorecard ringd

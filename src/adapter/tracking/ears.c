@@ -15,19 +15,12 @@ struct Ears {
     Spatial *discovery;
 };
 
-Ears *ears_new(const Beam *beam)
+Ears *ears_new(const Mic *mics, int count)
 {
     Ears *e = calloc(1, sizeof(*e));
     if (!e) return NULL;
-    if (beam) e->count = beam_geometry(beam, e->mics);
-    else {
-        e->count = MICS;
-        for (int m = 0; m < MICS; m++) {
-            double a = (150+60*m)*3.141592653589793/180;
-            float r = m == 6 ? 0 : 36;
-            e->mics[m] = (Mic){m, r*sinf(a), r*cosf(a), 1};
-        }
-    }
+    e->count = count;
+    memcpy(e->mics, mics, count*sizeof(*mics));
     float radius = INFINITY;
     for (int i = 0; i < e->count; ++i) {
         float r = hypotf(e->mics[i].x, e->mics[i].y);
@@ -36,12 +29,6 @@ Ears *ears_new(const Beam *beam)
     e->discovery = spatial_array(e->mics, e->count);
     if (!e->discovery) { free(e); return NULL; }
     return e;
-}
-
-void ears_disable_discovery(Ears *e)
-{
-    free(e->discovery);
-    e->discovery = NULL;
 }
 
 void ears_free(Ears *e)
@@ -69,10 +56,8 @@ void ears_push(Ears *e, const uint8_t *raw, const Frame *frame, const Audio *aud
         memcpy(e->raw[e->end++%RING], raw+i*STRIDE, STRIDE);
         p->center[i] = clip(decode(raw+i*STRIDE, center.lane)*center.gain);
     }
-    if (e->discovery) {
-        p->bearing = spatial_process(e->discovery, raw, p->discovery, NULL, NULL);
-        spatial_growth(e->discovery, p->growth);
-    }
+    p->bearing = spatial_process(e->discovery, raw, p->discovery, NULL, NULL);
+    spatial_growth(e->discovery, p->growth);
     for (int s = 0; frame && s < TRACKS; s++) {
         if (frame->bearing[s] < 0) continue;
         int i = p->count++;
@@ -128,7 +113,7 @@ struct Focus { Spatial *filter; };
 
 static Focus *focus_new(Ears *e, int angle, int follow)
 {
-    if (!e->discovery || angle < 0 || angle >= 360) return NULL;
+    if (angle < 0 || angle >= 360) return NULL;
     Focus *f = malloc(sizeof(*f));
     if (!f) return NULL;
     f->filter = spatial_copy(e->discovery);

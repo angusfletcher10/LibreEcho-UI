@@ -3,7 +3,6 @@
 #include "beam.h"
 
 typedef struct Spatial Spatial;
-Spatial *spatial_new(void);
 Spatial *spatial_array(const Mic *mics, int count);
 Spatial *spatial_copy(const Spatial *s);
 void spatial_fixed(Spatial *s, int angle);

@@ -4,10 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 import csv
 import hashlib
 import importlib.util
-import json
 from pathlib import Path
 import statistics
-import subprocess
 import tempfile
 import zipfile
 
@@ -17,7 +15,10 @@ HERE = Path(__file__).resolve().parent
 PREVIOUS = HERE/'audio-replay.csv'
 BUILD = HERE.parent/'build'
 FIXTURES = '5a76b9bf4476f9672729794c0c8ed197a892fd34d510377d6635974a13f4e9ef'
-MODES = ('combined', 'spatial', 'hybrid')
+# Only hybrid remains in the tree. The full and discovery-only listeners
+# are frozen rows from the last revision that could run them.
+FROZEN = ('combined', 'spatial')
+MODES = (*FROZEN, 'hybrid')
 SYSTEMS = {'stock': 'LibreEcho', 'array': 'Claude', 'base': 'Previous',
            'combined': 'Full', 'spatial': 'Discovery', 'hybrid': 'Hybrid', 'filter': 'Extra filter'}
 
@@ -49,10 +50,15 @@ def reference():
     if len(stock) != 232 or sum(int(r['wake_expected']) for r in stock.values()) != 128:
         raise ValueError('incomplete stock baseline')
     verify(stock, previous)
+    with (HERE/'paired-results.csv').open() as f:
+        saved = index(csv.DictReader(f))
+    verify(stock, saved)
     for key, row in previous.items():
         for name, value in stock[key].items():
             if name not in row:
                 row['stock_'+name] = value
+        row.update((name, value) for name, value in saved[key].items()
+                   if name.startswith(tuple(mode+'_' for mode in FROZEN)))
     return previous
 
 
@@ -78,29 +84,24 @@ def measure(task, runtime, focus):
     key, room, meta = task
     digest = compare.digest(room.raw)
     row = dict(clip=key, raw_sha256=digest, wake_expected=str(int(meta['start'] >= 0)))
-    for mode in MODES:
-        result = subprocess.run([BUILD/'wake-replay', '--models', BUILD/'oww',
-                                 '--runtime', runtime, '--mode', mode, '--raw'],
-                                input=room.raw.tobytes(), capture_output=True,
-                                check=True, timeout=45)
-        events = [json.loads(line) for line in result.stdout.splitlines()]
-        work = dict(pair.split('=') for pair in result.stderr.decode().splitlines()[-1].split())
-        start, end = meta['start'], meta['end']
-        score = wakes.score(events, start, end, meta['angle'], 256)
-        hit = next((e for e in events if start <= e['sample'] <= end+16000
-                    and e['emitted_sample']+256 <= end+16000), None)
-        audio = {}
-        if hit:
-            window = slice(meta['begin']//256, meta['stop']//256)
-            audio = isolation.focus(focus, room, [hit], window)
-        metrics = dict(wake=int(score['hit']), aim=int(score['correct']),
-                       coverage=audio.get('coverage'), extras=score['extra'],
-                       delay_ms=score['latency_ms'], snr_gain_db=audio.get('snr_gain'),
-                       si_sdr_gain_db=audio.get('sdr_gain'), held=int(bool(hit and hit['held'])),
-                       growth_rank=hit and hit['growth_rank'], path=hit and hit['path'],
-                       discovery_blocks=int(work['discovery']), extra_blocks=int(work['extra']),
-                       starts=int(work['starts']))
-        row.update({mode+'_'+name: value for name, value in metrics.items()})
+    events, work = wakes.replay([BUILD/'wake-replay', '--models', BUILD/'oww',
+                                 '--runtime', runtime], room.raw.tobytes(), '--raw')
+    start, end = meta['start'], meta['end']
+    score = wakes.score(events, start, end, meta['angle'], 256)
+    hit = next((e for e in events if start <= e['sample'] <= end+16000
+                and e['emitted_sample']+256 <= end+16000), None)
+    audio = {}
+    if hit:
+        window = slice(meta['begin']//256, meta['stop']//256)
+        audio = isolation.focus(focus, room, [hit], window)
+    metrics = dict(wake=int(score['hit']), aim=int(score['correct']),
+                   coverage=audio.get('coverage'), extras=score['extra'],
+                   delay_ms=score['latency_ms'], snr_gain_db=audio.get('snr_gain'),
+                   si_sdr_gain_db=audio.get('sdr_gain'), held=int(bool(hit and hit['held'])),
+                   growth_rank=hit and hit['growth_rank'], path=hit and hit['path'],
+                   discovery_blocks=work['discovery'], extra_blocks=work['extra'],
+                   starts=work['starts'])
+    row.update({'hybrid_'+name: value for name, value in metrics.items()})
     return row
 
 

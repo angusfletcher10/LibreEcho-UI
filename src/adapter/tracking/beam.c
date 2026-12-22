@@ -53,12 +53,6 @@ static void fft(const Beam *b, C a[N], int inverse)
     transform(b->roots, a, inverse);
 }
 
-int beam_geometry(const Beam *b, Mic *mics)
-{
-    memcpy(mics, b->mic, b->count*sizeof(*mics));
-    return b->count;
-}
-
 int beam_hold(Beam *b, int id, unsigned hops)
 {
     for (int i = 0; i < TRACKS; i++) {

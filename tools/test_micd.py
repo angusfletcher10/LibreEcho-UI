@@ -639,7 +639,7 @@ for i in range(0, len(data), step):
             self.assertEqual(actions.get(timeout=1)['action'], 'rgb')
         self.assertEqual(actions.get(timeout=1)['action'], 'stop')
 
-    def check_alexa_live(self):
+    def check_single_live(self):
         self.check_alexa_stream(False)
 
     def check_hybrid_live(self):
@@ -665,7 +665,7 @@ for i in range(0, len(data), step):
 
         with self.serving() as path, self.ring() as (ring, _, actions), subprocess.Popen([
             self.work/'waked', '--runtime', os.environ['ORT_LIB'], '--models', SOURCE/'build/oww',
-            '--mode', 'hybrid', '--socket', path, '--libreecho', endpoint, '--ring', ring
+            '--socket', path, '--libreecho', endpoint, '--ring', ring
         ], stdout=subprocess.PIPE) as proc, ExitStack() as stack:
             try:
                 for _ in range(300):
@@ -723,7 +723,7 @@ for i in range(0, len(data), step):
             self.assertNotIn(GREEN*12, [f.get('pixels') for f in frames])
         self.assertFalse(endpoint.exists())
 
-    def check_alexa_stream(self, hybrid):
+    def check_alexa_stream(self, competing):
         # Invoked by make test-waked with the pinned local assets.
         from tools.micd.eval import rooms
         import os
@@ -732,25 +732,27 @@ for i in range(0, len(data), step):
         word = rooms.read(SOURCE/'build/alexa-voices/Samantha-wake.wav')/32768
         signal[2*RATE:2*RATE+len(word)] = word
         sources = [(signal, 145)]
-        if hybrid:
+        if competing:
             sources.append((scene.tone(5, 185, 1.5)*.004, 25))
         self.source.write_bytes(scene.pack(scene.project(sources)))
-        options = ['--mode', 'hybrid', '--stats'] if hybrid else []
         with self.serving() as path, ExitStack() as stack:
-            # A missing display must not block inference. In hybrid mode
-            # exercise the complete path through ringd to the mock ledd.
+            # A missing display must not block inference. With a competing
+            # source exercise the complete path through ringd to the mock ledd.
             ring = self.work/'missing.sock'
-            if hybrid:
+            if competing:
                 ring, _, actions = stack.enter_context(self.ring())
             result = invoke(SOURCE/'build/waked', '--socket', path,
                             '--models', SOURCE/'build/oww', '--runtime', os.environ['ORT_LIB'],
-                            '--ring', ring, *options)
-        if hybrid:
-            work = dict(pair.split('=') for pair in result.stderr.decode().split())
+                            '--ring', ring, '--stats')
+        work = dict(pair.split('=') for pair in result.stderr.decode().split())
+        self.assertEqual(int(work['received']), len(signal)//HOP-1)
+        if competing:
             self.assertGreater(int(work['extra']), 0)
             self.assertLessEqual(int(work['extra']), int(work['discovery'])+1)
             self.assertGreater(int(work['starts']), 0)
-            self.assertEqual(int(work['received']), len(signal)//HOP-1)
+        else:
+            # One speaker never starts the extra stream.
+            self.assertEqual((int(work['extra']), int(work['starts'])), (0, 0))
         events = [json.loads(line) for line in result.stdout.splitlines()]
         self.assertEqual(len(events), 1)
         e = events[0]
@@ -759,7 +761,7 @@ for i in range(0, len(data), step):
         self.assertLessEqual(compare.error(e['azimuth_deg'], 145), 20)
         self.assertGreaterEqual(e['confidence'], .55)
         self.assertTrue(e['held'])
-        if hybrid:
+        if competing:
             frames = [actions.get_nowait() for _ in range(actions.qsize())]
             self.assertEqual(frames[-1]['action'], 'stop')
             rows = [f['pixels'] for f in frames if f['action'] == 'rgb']

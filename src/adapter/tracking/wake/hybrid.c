@@ -1,5 +1,4 @@
 #include "hybrid.h"
-#include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,12 +20,6 @@ struct Hybrid {
     int busy, stop;
     Assist job;
 };
-
-static int distance(int a, int b)
-{
-    int delta = abs(a-b);
-    return delta > 180 ? 360-delta : delta;
-}
 
 /* A stream can become a candidate only while two separated sources have
  * recent energy. Prefer an emerging voice to the loudest sustained sound. */
@@ -54,12 +47,12 @@ static int choose(Hybrid *h, const Listener *p)
         if (!s->active || s->rise < 1.5f) continue;
         int rival = 0;
         for (int j = 0; j < SOURCES; ++j)
-            if (h->source[j].active && distance(s->angle,h->source[j].angle) >= 40)
+            if (h->source[j].active && bearing_gap(s->angle,h->source[j].angle) >= 40)
                 rival = 1;
         if (!rival) continue;
         float weight = s->rise;
         for (int k = 0; k < 3 && p->growth[k]; ++k)
-            if (distance(s->angle,10*(p->growth[k]-1)) <= 20) {
+            if (bearing_gap(s->angle,10*(p->growth[k]-1)) <= 20) {
                 weight *= 4-k;
                 break;
             }

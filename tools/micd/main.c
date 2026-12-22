@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "array.h"
 #include "capture.h"
 #include "session.h"
 #include "stream.h"
@@ -41,48 +42,58 @@ static double number(const char *arg, double low, double high)
     return v;
 }
 
+/* Replace each gain with the device's Q14 factory calibration, if present. */
+static void array_calibrate(Mic *mics, int count)
+{
+    for (int i = 0; i < count; i++) {
+        char path[64];
+        snprintf(path,sizeof(path),"/proc/idme/miccal.%d",mics[i].lane);
+        FILE *fp = fopen(path,"r");
+        int q;
+        if (fp && fscanf(fp,"%d",&q) == 1 && q > 0 && q < 65536)
+            mics[i].gain = q/16384.f;
+        if (fp) fclose(fp);
+    }
+}
+
+/* Read 3-7 distinct rows of "lane x_mm y_mm gain". Returns the count,
+ * zero for an unreadable file (see errno) or -1 for an invalid profile. */
+static int array_load(const char *path, Mic mics[MICS])
+{
+    FILE *fp = fopen(path,"r");
+    if (!fp) return 0;
+    int count = 0, valid = 1;
+    char line[192];
+    while (valid && fgets(line,sizeof(line),fp)) {
+        Mic m;
+        char tail;
+        if (line[0] == '#' || line[0] == '\n') continue;
+        valid = count < MICS &&
+            sscanf(line,"%d%f%f%f %c",&m.lane,&m.x,&m.y,&m.gain,&tail) == 4 &&
+            m.lane >= 0 && m.lane < LANES && fabsf(m.x) <= 100 &&
+            fabsf(m.y) <= 100 && m.gain > 0 && m.gain <= 4;
+        for (int i = 0; valid && i < count; i++)
+            valid = m.lane != mics[i].lane && (m.x != mics[i].x || m.y != mics[i].y);
+        if (valid) mics[count++] = m;
+    }
+    valid = valid && count >= 3 && !ferror(fp);
+    fclose(fp);
+    return valid ? count : -1;
+}
+
 static void array(Session *s, const char *file)
 {
-    if (file) {
-        FILE *fp = fopen(file,"r");
-        if (!fp) { perror(file); exit(2); }
-        char line[192];
-        while (fgets(line,sizeof(line),fp)) {
-            Mic m;
-            char tail;
-            if (line[0] == '#' || line[0] == '\n') continue;
-            if (s->count == MICS ||
-                sscanf(line,"%d%f%f%f %c",&m.lane,&m.x,&m.y,&m.gain,&tail) != 4 ||
-                m.lane < 0 || m.lane >= LANES || !(fabsf(m.x) <= 100) ||
-                !(fabsf(m.y) <= 100) || !(m.gain > 0 && m.gain <= 4)) goto invalid;
-            for (int i = 0; i < s->count; i++)
-                if (m.lane == s->mics[i].lane ||
-                    (m.x == s->mics[i].x && m.y == s->mics[i].y)) goto invalid;
-            s->mics[s->count++] = m;
-        }
-        if (s->count < 3 || ferror(fp)) goto invalid;
-        fclose(fp);
+    if (!file) {
+        fputs("Using provisional Radar geometry. Check the Dot lane map before interpreting angles.\n",stderr);
+        s->count = array_default(s->mics);
+        if (s->live) array_calibrate(s->mics,s->count);
         return;
     }
-    fputs("Using provisional Radar geometry. Check the Dot lane map before interpreting angles.\n",stderr);
-    default_array(s->mics);
-    for (int m = 0; m < MICS; m++) {
-        Mic mic = s->mics[m];
-        if (s->live) {
-            char path[64];
-            snprintf(path,sizeof(path),"/proc/idme/miccal.%d",m);
-            FILE *fp = fopen(path,"r");
-            int q;
-            if (fp && fscanf(fp,"%d",&q) == 1 && q > 0 && q < 65536)
-                mic.gain = q/16384.f;
-            if (fp) fclose(fp);
-        }
-        s->mics[s->count++] = mic;
-    }
-    return;
-invalid:
-    fprintf(stderr,"Invalid array: supply 3-7 distinct rows of lane x_mm y_mm gain.\n");
-    exit(2);
+    s->count = array_load(file,s->mics);
+    if (!s->count) perror(file);
+    if (s->count < 0)
+        fputs("Invalid array: supply 3-7 distinct rows of lane x_mm y_mm gain.\n",stderr);
+    if (s->count <= 0) exit(2);
 }
 
 static unsigned u32(const uint8_t *p)

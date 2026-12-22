@@ -351,12 +351,18 @@ static int subscribed(const Peer *peers)
     return 0;
 }
 
-int stream_one(int listener, Beam *beam, const char *binary, volatile sig_atomic_t *stop)
+int stream_one(int listener, const Mic *mics, int count, const char *binary,
+               volatile sig_atomic_t *stop)
 {
     Peer peers[PEERS] = {0};
     for (int i = 0; i < PEERS; i++) peers[i].fd = -1;
-    Ears *ears = ears_new(beam);
-    if (!ears) return 1;
+    Beam *beam = beam_init(mics,count);
+    Ears *ears = beam ? ears_new(mics,count) : NULL;
+    if (!ears) {
+        fputs("Failed to initialise beamformer.\n",stderr);
+        free(beam);
+        return 1;
+    }
     Capture cap = {.fd=-1,.pid=-1};
     Listener latest = {0};
     uint8_t raw[RAW_BYTES], previous[RAW_BYTES];
@@ -462,5 +468,6 @@ int stream_one(int listener, Beam *beam, const char *binary, volatile sig_atomic
         disconnect_peer(p);
     }
     ears_free(ears);
+    free(beam);
     return result;
 }

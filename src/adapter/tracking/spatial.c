@@ -33,17 +33,6 @@ struct Spatial {
     int locked, fixed;
 };
 
-Spatial *spatial_new(void)
-{
-    Mic mics[MICS];
-    for (int m = 0; m < MICS; m++) {
-        double a = (150+60*m)*3.141592653589793/180;
-        float r = m == 6 ? 0 : 36;
-        mics[m] = (Mic){m, r*sinf(a), r*cosf(a), 1};
-    }
-    return spatial_array(mics, MICS);
-}
-
 Spatial *spatial_copy(const Spatial *s)
 {
     Spatial *result = malloc(sizeof(*result));

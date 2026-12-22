@@ -147,7 +147,7 @@ static void command(Stock *s, Client *c)
                     "\"channels\":1,\"frame_header_bytes\":24,\"sample_indexed\":true}");
         c->mode=AUDIO;
     } else if (!strcmp(cmd,"listen") && s->capture) {
-        notify(s,(Detection){s->next,0,-1,1.0f},"button");
+        notify(s,(Detection){.sample=s->next,.angle=-1,.confidence=1},"button");
         strcpy(data,"{\"listening\":true}");
     } else {
         ok=0;

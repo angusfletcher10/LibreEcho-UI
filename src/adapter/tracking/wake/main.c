@@ -24,6 +24,7 @@ static void stop(int sig)
     done=1;
 }
 
+/* Send one compact v1 request to micd on its own connection. */
 static FILE *request(const char *path, const char *cmd, int finite)
 {
     struct sockaddr_un addr = {.sun_family = AF_UNIX};
@@ -40,18 +41,6 @@ static FILE *request(const char *path, const char *cmd, int finite)
     }
     close(fd);
     return NULL;
-}
-
-static int history(void *path, uint64_t end, int n, int angle, int16_t *out)
-{
-    char cmd[192];
-    snprintf(cmd, sizeof(cmd), "{\"v\":1,\"id\":1,\"cmd\":\"get_history\","
-        "\"args\":{\"samples\":%d,\"azimuth\":%d,\"end\":%" PRIu64 "}}\n", n, angle, end);
-    FILE *reply = request(path, cmd, 1);
-    if (!reply) return -1;
-    int count = (int)fread(out, sizeof(*out), n, reply);
-    fclose(reply);
-    return count;
 }
 
 static int hold(void *path, int id, unsigned ms)
@@ -81,38 +70,71 @@ static int read_packet(FILE *in, Listener *p, uint64_t expected)
     return 1;
 }
 
-/* The socket reader must keep up during a burst of retrospective work.
+/* Optional ringd publisher. Only metadata, with no blocking connect or
+ * reply. A missing or busy display must never add backpressure to the
+ * inference queue. */
+typedef struct {
+    int fd;
+    struct sockaddr_un address;
+    RingUpdate latest;
+} Display;
+
+static void display_open(Display *r, const char *path)
+{
+    r->fd = -1;
+    if (!path) return;
+    r->address.sun_family = AF_UNIX;
+    strcpy(r->address.sun_path,path);
+    r->latest.version = RING_V2;
+    r->fd = socket(AF_UNIX,SOCK_DGRAM,0);
+    if (r->fd < 0 || fcntl(r->fd,F_SETFL,O_NONBLOCK)) {
+        if (r->fd >= 0) close(r->fd);
+        r->fd = -1;
+        fputs("waked: directional display unavailable\n",stderr);
+    }
+}
+
+static void display_send(Display *r, int wake)
+{
+    if (r->fd < 0) return;
+    r->latest.wake = wake;
+    r->latest.sent_ms = ring_now();
+    (void)sendto(r->fd,&r->latest,sizeof(r->latest),0,
+                 (struct sockaddr *)&r->address,sizeof(r->address));
+}
+
+/* Snapshot the tracked bearings roughly every 48 ms, and whenever the
+ * count or the highlighted source changes. */
+static void display_tracks(Display *r, const Listener *p, int focus)
+{
+    if (r->fd < 0) return;
+    int change = r->latest.count != p->count || r->latest.focus != focus;
+    r->latest.focus = focus;
+    r->latest.count = p->count;
+    for (int i = 0; i < SOURCES; ++i)
+        r->latest.angle[i] = i < p->count ? p->angle[i] : 0;
+    if (change || p->sample%(3*LISTENER_HOP) == 0) display_send(r,0);
+}
+
+/* The socket reader must keep up while a model block is being scored.
  * Fail closed on overflow. A disconnect (including mute) discards queued
  * audio and any wake still being computed. */
 enum { CAPACITY = 64 };
 typedef struct {
     Detector *detector;
     Stock *stock;
+    Display display;
     Listener queue[CAPACITY];
     int64_t arrival[CAPACITY];
-    unsigned peak, maximum_ms;
-    uint64_t received, processed, over_period;
-    int stats;
-    int ring;
-    struct sockaddr_un address;
-    RingUpdate latest;
     Focus standalone;
     uint64_t next_sample;
+    int head, count, closed;
     pthread_mutex_t lock;
     pthread_cond_t ready;
-    int head, count, closed;
+    int stats;
+    unsigned peak, maximum_ms;
+    uint64_t received, processed, over_period;
 } Live;
-
-/* Publish only metadata, with no blocking connect or reply. A missing or
- * busy display must never add backpressure to the inference queue. */
-static void publish(Live *live, int wake)
-{
-    if (live->ring < 0) return;
-    live->latest.wake = wake;
-    live->latest.sent_ms = ring_now();
-    (void)sendto(live->ring,&live->latest,sizeof(live->latest),0,
-                 (struct sockaddr *)&live->address,sizeof(live->address));
-}
 
 static void *consume(void *opaque)
 {
@@ -129,8 +151,8 @@ static void *consume(void *opaque)
         --live->count;
         detector_backlog(live->detector,live->count);
         pthread_mutex_unlock(&live->lock);
-        char event[256];
-        detector_feed(live->detector, &p, event);
+        Detection wake;
+        int woke = detector_feed(live->detector, &p, &wake);
         pthread_mutex_lock(&live->lock);
         if (live->stats) {
             unsigned ms = (unsigned)(ring_now()-arrival);
@@ -138,16 +160,17 @@ static void *consume(void *opaque)
             live->over_period += ms > 80;
             ++live->processed;
         }
-        if (live->closed) break;
-        Detection hit = detector_last(live->detector);
-        if (live->stock) stock_processed(live->stock,*event ? &hit : NULL);
-        if (*event) {
+        if (live->closed) continue;
+        if (live->stock) stock_processed(live->stock,woke ? &wake : NULL);
+        if (woke) {
+            char line[256];
+            detection_json(&wake,line);
             if (!live->stock)
-                live->standalone = wake_focus(hit.source_id,live->next_sample);
+                live->standalone = wake_focus(wake.source_id,live->next_sample);
             /* The next capture hop resolves the new ID against live slots. */
-            live->latest.focus = 0;
-            publish(live,1);
-            fputs(event, stdout);
+            live->display.latest.focus = 0;
+            display_send(&live->display,1);
+            fputs(line, stdout);
             fflush(stdout);
         }
     }
@@ -155,27 +178,16 @@ static void *consume(void *opaque)
     return NULL;
 }
 
-static int listen_live(Detector *d, FILE *in, int stats, const char *path, Stock *stock)
+static int listen_live(Detector *d, FILE *in, int stats, const char *ring, Stock *stock)
 {
     Live live = {.lock=PTHREAD_MUTEX_INITIALIZER, .ready=PTHREAD_COND_INITIALIZER};
     live.detector = d;
     live.stock = stock;
     live.stats = stats;
-    live.ring = -1;
-    if (path) {
-        live.address.sun_family = AF_UNIX;
-        strcpy(live.address.sun_path,path);
-        live.latest.version = RING_V2;
-        live.ring = socket(AF_UNIX,SOCK_DGRAM,0);
-        if (live.ring < 0 || fcntl(live.ring,F_SETFL,O_NONBLOCK)) {
-            if (live.ring >= 0) close(live.ring);
-            live.ring = -1;
-            fputs("waked: directional display unavailable\n",stderr);
-        }
-    }
+    display_open(&live.display,ring);
     pthread_t worker;
     if (pthread_create(&worker, NULL, consume, &live)) {
-        if (live.ring >= 0) close(live.ring);
+        if (live.display.fd >= 0) close(live.display.fd);
         return -1;
     }
     Listener p;
@@ -190,21 +202,14 @@ static int listen_live(Detector *d, FILE *in, int stats, const char *path, Stock
         }
         if (rc <= 0) {
             live.closed = 1;
-            live.latest.count = RING_END;
-            live.latest.focus = 0;
-            publish(&live,0);
+            live.display.latest.count = RING_END;
+            live.display.latest.focus = 0;
+            display_send(&live.display,0);
             if (stock) stock_disconnect(stock);
         } else {
             int slot = stock ? stock_service(stock,&p) : focus_slot(live.standalone,&p);
-            if (live.ring >= 0) {
-                live.next_sample = p.sample + LISTENER_HOP;
-                int change = live.latest.count != p.count || live.latest.focus != slot;
-                live.latest.focus = slot;
-                live.latest.count = p.count;
-                for (int i = 0; i < SOURCES; ++i)
-                    live.latest.angle[i] = i < p.count ? p.angle[i] : 0;
-                if (change || p.sample%(3*LISTENER_HOP) == 0) publish(&live,0);
-            }
+            live.next_sample = p.sample + LISTENER_HOP;
+            display_tracks(&live.display,&p,slot);
             int tail = (live.head+live.count)%CAPACITY;
             live.queue[tail] = p;
             if (stats) {
@@ -221,7 +226,7 @@ static int listen_live(Detector *d, FILE *in, int stats, const char *path, Stock
     pthread_join(worker, NULL);
     pthread_cond_destroy(&live.ready);
     pthread_mutex_destroy(&live.lock);
-    if (live.ring >= 0) close(live.ring);
+    if (live.display.fd >= 0) close(live.display.fd);
     if (stats) {
         Work w = detector_work(d);
         fprintf(stderr,"received=%" PRIu64 " processed=%" PRIu64 " peak_queue=%u "
@@ -237,7 +242,6 @@ int main(int argc, char **argv)
 {
     char *library = NULL, *directory = NULL, *path = NULL;
     const char *ring = NULL, *endpoint = NULL;
-    Mode mode = COMBINED;
     int stats = 0;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--stats")) { stats = 1; continue; }
@@ -250,13 +254,10 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(argv[i], "--runtime")) library = argv[i+1];
         else if (!strcmp(argv[i], "--models")) directory = argv[i+1];
-        else if (!strcmp(argv[i], "--mode")) {
-            if (!parse_mode(argv[i+1], &mode)) goto usage;
-        }
         else goto usage;
         ++i;
     }
-    if (!library || !directory || !path || (endpoint && mode!=HYBRID)) goto usage;
+    if (!library || !directory || !path) goto usage;
     signal(SIGPIPE, SIG_IGN);
     if (endpoint) {
         umask(077);
@@ -278,9 +279,8 @@ int main(int argc, char **argv)
             }
         }
         if (done) { rc=0; break; }
-        Detector *d = detector_new(model, mode, history, path);
+        Detector *d = detector_new(model, hold, path);
         if (!d) { rc=-1; break; }
-        detector_set_hold(d,hold);
         FILE *in = request(path, "{\"v\":1,\"id\":1,\"cmd\":\"subscribe_listener\",\"args\":{}}\n", 0);
         if (!in) { detector_free(d); rc=-1; break; }
         rc = listen_live(d, in, stats, ring, stock);
@@ -292,8 +292,7 @@ int main(int argc, char **argv)
     model_close(model);
     return rc ? 1 : 0;
 usage:
-    fputs("usage: waked --runtime LIB --models DIR --socket PATH "
-          "[--mode combined|full|tracks|replay|center|spatial|hybrid] [--ring PATH] "
-          "[--libreecho PATH (hybrid only)] [--stats]\n", stderr);
+    fputs("usage: waked --runtime LIB --models DIR --socket PATH [--ring PATH] "
+          "[--libreecho PATH] [--stats]\n", stderr);
     return 2;
 }

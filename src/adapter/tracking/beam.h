@@ -42,7 +42,6 @@ static inline int16_t decode(const uint8_t *p, int lane)
 
 typedef struct Beam Beam;
 Beam *beam_init(const Mic *mics, int count);
-int beam_geometry(const Beam *b, Mic *mics);
 /* Pin a confirmed ID for the next hops, or release with zero. Returns -1
  * for an unknown ID. This does not select a target or change the beam. */
 int beam_hold(Beam *b, int id, unsigned hops);

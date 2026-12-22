@@ -1,5 +1,8 @@
-/* Test-only adapter for recorded stream_sources and arrayd's fourth slot.
- * Both sides call the same native code as the two live processes. */
+/* Test-only replay of the hybrid listener without sockets or pacing.
+ * --raw runs a packed capture through the same native code as the two
+ * live processes. --stdin takes a recorded stream_sources session, whose
+ * tracks and source audio a test can supply directly. */
+#include "array.h"
 #include "ears.h"
 #include "wake/detect.h"
 #include <inttypes.h>
@@ -19,14 +22,18 @@ typedef struct {
     int16_t pcm[SOURCES][HOP];
 } Packet;
 
-static int history(void *ctx, uint64_t end, int n, int angle, int16_t *mono)
-{
-    return ears_history(((Session *)ctx)->ears, end, n, angle, mono);
-}
-
 static int hold(void *ctx, int id, unsigned ms)
 {
     return beam_hold(((Session *)ctx)->beam, id, (ms+15)/16);
+}
+
+static int report(Detector *d, const Listener *p)
+{
+    Detection wake;
+    char line[256];
+    if (!detector_feed(d,p,&wake)) return 0;
+    detection_json(&wake,line);
+    return fputs(line,stdout) == EOF ? -1 : 0;
 }
 
 /* Replay the complete capture, including the effect of a wake hold on
@@ -45,12 +52,10 @@ static int raw_capture(Detector *d, Session *s)
         beam_process(s->beam,raw,HOP,NULL,&frame,&audio);
         if (hops++) {
             Listener p;
-            char event[256];
             ears_push(s->ears,buffer[hops%2],&frame,&audio,&p);
             ranked += p.growth[0] != 0;
             for (int k=0; k<TRACKS; k++) held += frame.held[k];
-            detector_feed(d,&p,event);
-            if (*event && fputs(event,stdout) == EOF) return -1;
+            if (report(d,&p)) return -1;
         }
     }
     fprintf(stderr,"hops=%u ranked=%u held=%u\n",hops,ranked,held);
@@ -127,7 +132,6 @@ static int read_packet(FILE *in, Packet *p, uint64_t expected)
 static int offline(Detector *d, Ears *ears)
 {
     Packet p;
-    char event[256];
     for (uint64_t sample = 0;; sample += HOP) {
         int rc = read_packet(stdin, &p, sample);
         if (rc <= 0) return rc;
@@ -140,36 +144,26 @@ static int offline(Detector *d, Ears *ears)
             listener.angle[i] = p.angle[i];
             memcpy(listener.pcm[i], p.pcm[i], sizeof(p.pcm[i]));
         }
-        detector_feed(d, &listener, event);
-        if (*event && fputs(event, stdout) == EOF) return -1;
+        if (report(d, &listener)) return -1;
     }
 }
 
 int main(int argc, char **argv)
 {
-    if (argc != 8 || strcmp(argv[1], "--models") || strcmp(argv[3], "--runtime") ||
-        strcmp(argv[5], "--mode")) return 2;
-    int raw = !strcmp(argv[7],"--raw");
-    if (!raw && strcmp(argv[7],"--stdin")) return 2;
-    Mode mode;
-    if (!parse_mode(argv[6], &mode)) return 2;
+    if (argc != 6 || strcmp(argv[1], "--models") || strcmp(argv[3], "--runtime")) return 2;
+    int raw = !strcmp(argv[5],"--raw");
+    if (!raw && strcmp(argv[5],"--stdin")) return 2;
     Model *model = model_open(argv[4], argv[2]);
     if (!model) return 1;
     Mic mics[MICS];
-    for (int m=0; m<MICS; m++) {
-        double a = (150+60*m)*3.141592653589793/180;
-        float r = m == 6 ? 0 : 36;
-        mics[m] = (Mic){m,r*sinf(a),r*cosf(a),1};
-    }
-    Beam *beam = raw ? beam_init(mics,MICS) : NULL;
+    int count = array_default(mics);
+    Beam *beam = raw ? beam_init(mics,count) : NULL;
     if (raw && !beam) return 1;
-    Ears *ears = ears_new(beam);
+    Ears *ears = ears_new(mics,count);
     if (!ears) return 1;
-    if (mode != SPATIAL && mode != COMBINED && mode != HYBRID) ears_disable_discovery(ears);
     Session s = {ears,beam};
-    Detector *d = detector_new(model, mode, history, &s);
+    Detector *d = detector_new(model, raw ? hold : NULL, &s);
     if (!d) return 1;
-    if (raw) detector_set_hold(d,hold);
     int rc = raw ? raw_capture(d,&s) : offline(d, ears);
     Work w = detector_work(d);
     fprintf(stderr,"discovery=%" PRIu64 " extra=%" PRIu64 " starts=%" PRIu64 "\n",
