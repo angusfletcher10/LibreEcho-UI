@@ -17,6 +17,15 @@ copyright headers. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for
 the complete source/runtime boundary and [`SECURITY.md`](SECURITY.md) for
 private vulnerability reporting and redaction rules.
 
+## Experimental Dot microphone tracking
+
+The [tracking profile](tools/micd/README.md#run-as-the-dot-listener) adds
+multi-source tracking to `micd`, runs the hybrid Alexa `waked` and sends
+directional colours from `ringd` to `ledd`. It is off by default.
+See the [signal path](docs/architecture/micd.md), [Dot Monitor](tools/micd/monitor/README.md)
+and [audio regression tests](tools/micd/README.md#build-and-validation).
+The host tests require Python 3 with NumPy and Node.js.
+
 ## Current state at a glance
 
 The project has several different evidence levels. They must not be confused:

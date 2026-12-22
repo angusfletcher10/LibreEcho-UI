@@ -276,6 +276,8 @@ struct daemon_context {
     int pattern_saved_animation;
     int visualizer_enabled;
     int visualizer_active;
+    int rgb_active;
+    struct led_rgb rgb_frame[RING_PIXELS];
     char visualizer_owner[32];
     unsigned int visualizer_brightness;
     unsigned int visualizer_levels[RING_PIXELS];
@@ -1678,6 +1680,31 @@ static int get_arg_owner(const struct request *request, char owner[32])
     return 0;
 }
 
+static int get_arg_pixels(const struct request *request,
+                          struct led_rgb pixels[RING_PIXELS])
+{
+    struct json_span value;
+    size_t i;
+
+    /* Require exactly 72 literal hex digits, including no escaped NULs. */
+    if (json_object_find(request->args, "pixels", &value) != 1 ||
+        value.end - value.start != 6 * RING_PIXELS + 2 ||
+        *value.start != '"' || value.end[-1] != '"')
+        return -1;
+    for (i = 0; i < RING_PIXELS; i++) {
+        unsigned int rgb = 0;
+        size_t j;
+        for (j = 0; j < 6; j++) {
+            int digit = hex_digit(value.start[1 + 6 * i + j]);
+            if (digit < 0)
+                return -1;
+            rgb = (rgb << 4) | (unsigned int)digit;
+        }
+        pixels[i] = (struct led_rgb){rgb >> 16, (rgb >> 8) & 255U, rgb & 255U};
+    }
+    return 0;
+}
+
 static int get_arg_levels(const struct request *request,
                           unsigned int levels[RING_PIXELS])
 {
@@ -2272,6 +2299,11 @@ static void apply_visualizer(struct daemon_context *ctx, double now)
     unsigned int pulse;
     size_t i;
 
+    if (ctx->rgb_active) {
+        /* Already shaped levels, with the normal night and load limits. */
+        output_music_rgb(ctx, ctx->rgb_frame, ctx->visualizer_brightness);
+        return;
+    }
     visualizer_decay(ctx, now);
     pulse = ctx->visualizer_rhythm_pulse;
     for (i = 0; i < RING_PIXELS; i++)
@@ -2402,6 +2434,7 @@ static void expire_visualizer(struct daemon_context *ctx, double now)
     if (ctx->visualizer_active &&
         now - ctx->visualizer_last_frame > VISUALIZER_TIMEOUT_SECONDS) {
         ctx->visualizer_active = 0;
+        ctx->rgb_active = 0;
         ctx->visualizer_owner[0] = '\0';
         ctx->visualizer_impact = 0;
         ctx->visualizer_rhythm_pulse = 0;
@@ -2711,7 +2744,7 @@ static void apply_base_state(struct daemon_context *ctx, double now)
 }
 
 /*
- * Idle auto-off (UI #323).  Any request other than a status read is activity:
+ * Idle auto-off (UI #323).  Activity excludes status and passive RGB:
  * a button, the wake word, playback frames, a meter, an announcement or the
  * owner changing a setting.  Activity restarts the countdown and wakes a
  * sleeping base.  When the countdown expires the base idle ring goes dark; the
@@ -2990,6 +3023,29 @@ static void update_pattern(struct daemon_context *ctx, double now)
     hardware_apply(ctx, &output);
 }
 
+/* A passive overlay may only refresh its own frames. Music and system
+ * displays can preempt it, even between the producer's status and frame. */
+static int start_rgb(struct daemon_context *ctx, const struct led_rgb *pixels,
+                     unsigned int brightness, const char *owner, double now)
+{
+    if (!ctx->visualizer_enabled || ctx->startup_animation_active ||
+        ctx->test_active || ctx->pattern_active || ctx->meter_active ||
+        ctx->animation_active || ctx->sleep_active || ctx->sunrise_active ||
+        ctx->idle_base_asleep ||
+        (ctx->visualizer_active &&
+         (!ctx->rgb_active || strcmp(owner, ctx->visualizer_owner))))
+        return 0;
+    memcpy(ctx->rgb_frame, pixels, sizeof(ctx->rgb_frame));
+    memset(ctx->visualizer_levels, 0, sizeof(ctx->visualizer_levels));
+    ctx->visualizer_brightness = brightness;
+    copy_pattern_owner(ctx->visualizer_owner, owner);
+    ctx->rgb_active = 1;
+    ctx->visualizer_active = 1;
+    ctx->visualizer_last_frame = now;
+    apply_visualizer(ctx, now);
+    return 1;
+}
+
 static void start_visualizer(struct daemon_context *ctx,
                              const unsigned int levels[RING_PIXELS],
                              unsigned int brightness, const char *owner,
@@ -3008,6 +3064,10 @@ static void start_visualizer(struct daemon_context *ctx,
     if (!ctx->visualizer_enabled)
         return;
 
+    if (ctx->rgb_active) {
+        ctx->rgb_active = 0;
+        first_frame = 1;
+    }
     /* A v1 spectrum frame supersedes a v2 music stream. */
     if (ctx->music_active) {
         ctx->music_active = 0;
@@ -3160,6 +3220,7 @@ static void start_music_v2(struct daemon_context *ctx,
     }
     ctx->music_features = *features;
     le_music_director_update(&ctx->music_director, features, now);
+    ctx->rgb_active = 0;
     ctx->music_active = 1;
     ctx->music_brightness = brightness;
     copy_pattern_owner(ctx->visualizer_owner, owner);
@@ -3176,6 +3237,7 @@ static void stop_visualizer(struct daemon_context *ctx, const char *owner,
         (owner && owner[0] && strcmp(owner, ctx->visualizer_owner)))
         return;
     ctx->visualizer_active = 0;
+    ctx->rgb_active = 0;
     ctx->visualizer_owner[0] = '\0';
     ctx->visualizer_impact = 0;
     ctx->visualizer_rhythm_pulse = 0;
@@ -3327,6 +3389,7 @@ static int status_json(const struct daemon_context *ctx, char *out,
         "\"animation_active\":%s,\"animation_profile\":\"%s\","
         "\"startup_animation_active\":%s,"
         "\"pattern_active\":%s,\"pattern\":\"%s\",\"pattern_owner\":\"%s\","
+        "\"visualizer_rgb_supported\":true,"
         "\"visualizer_enabled\":%s,\"visualizer_active\":%s,"
         "\"visualizer_owner\":\"%s\","
         "\"visualizer_mood\":\"%s\","
@@ -3357,7 +3420,7 @@ static int status_json(const struct daemon_context *ctx, char *out,
         ctx->visualizer_enabled ? "true" : "false",
         ctx->visualizer_active ? "true" : "false", ctx->visualizer_owner,
         ctx->visualizer_active &&
-                ctx->visualizer_mood >= 0 &&
+                !ctx->rgb_active && ctx->visualizer_mood >= 0 &&
                 ctx->visualizer_mood < VISUALIZER_MOOD_COUNT
             ? visualizer_mood_names[ctx->visualizer_mood] : "idle",
         ctx->meter_active ? "true" : "false", ctx->meter_value,
@@ -3463,9 +3526,10 @@ static int handle_request(struct daemon_context *ctx, int fd,
 
     /* Patterns and meters count when one is shown, or when a stop ends one
        that was showing: a sender that clears an owner it never set must not
-       hold the ring awake.  Every other request is activity on receipt. */
+       hold the ring awake. Passive RGB updates also leave idle time alone. */
     if (strcmp(request.command, "pattern") != 0 &&
-        strcmp(request.command, "meter") != 0)
+        strcmp(request.command, "meter") != 0 &&
+        strcmp(request.command, "visualizer") != 0)
         idle_note_activity(ctx, now);
 
     if (strcmp(request.command, "activity") == 0)
@@ -3700,9 +3764,28 @@ static int handle_request(struct daemon_context *ctx, int fd,
             get_arg_owner(&request, owner) != 0)
             return send_response(fd, request.id, 0, NULL,
                                  "visualizer requires a valid action and owner");
+        if (!strcmp(action, "rgb")) {
+            struct led_rgb pixels[RING_PIXELS];
+            int accepted;
+
+            if (get_arg_pixels(&request, pixels) != 0 ||
+                get_arg_unsigned(&request, "brightness", &brightness, 100) != 0)
+                return send_response(fd, request.id, 0, NULL,
+                                     "rgb requires 12 hex RGB pixels and brightness in 0..100");
+            accepted = start_rgb(ctx, pixels, brightness, owner, now);
+            return send_response(fd, request.id, 1,
+                                 accepted
+                                     ? "{\"visualizer_active\":true,\"accepted\":true}"
+                                     : ctx->visualizer_active
+                                         ? "{\"visualizer_active\":true,\"accepted\":false}"
+                                         : "{\"visualizer_active\":false,\"accepted\":false}",
+                                 NULL);
+        }
         if (!strcmp(action, "frame")) {
             struct le_music_features features;
             int parsed;
+
+            idle_note_activity(ctx, now);
 
             if (get_arg_levels(&request, levels) != 0 ||
                 get_arg_unsigned(&request, "brightness", &brightness, 100) != 0)
@@ -3740,6 +3823,9 @@ static int handle_request(struct daemon_context *ctx, int fd,
                                  NULL);
         }
         if (!strcmp(action, "stop")) {
+            if (!ctx->rgb_active && ctx->visualizer_active &&
+                !strcmp(owner, ctx->visualizer_owner))
+                idle_note_activity(ctx, now);
             stop_visualizer(ctx, owner, now);
             return send_response(fd, request.id, 1,
                                  "{\"visualizer_active\":false}", NULL);

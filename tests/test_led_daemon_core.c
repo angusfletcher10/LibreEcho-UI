@@ -968,6 +968,27 @@ int main(void)
     require_condition(strstr(last_response,
                              "\"idle_auto_off\":{\"minutes\":5,\"asleep\":true}") != NULL,
                       "status must report the auto-off setting and state");
+    /* A continuous direction display must neither wake the base nor
+       keep restarting its countdown while the microphone is active. */
+    {
+        const char *rgb = "{\"v\":1,\"id\":1,\"cmd\":\"visualizer\",\"args\":"
+            "{\"action\":\"rgb\",\"owner\":\"ring\",\"brightness\":100,"
+            "\"pixels\":\"6b98b36b98b36b98b36b98b36b98b36b98b3"
+            "6b98b36b98b36b98b36b98b36b98b36b98b3\"}}";
+        ctx.visualizer_enabled = 1;
+        fire(&ctx, rgb);
+        require_condition(response_ok() && ctx.idle_base_asleep && !ctx.visualizer_active,
+                          "RGB must leave a sleeping ring alone");
+        ctx.idle_base_asleep = 0;
+        fire(&ctx, rgb);
+        require_condition(response_ok() && ctx.visualizer_active &&
+                          ctx.idle_last_activity == 1000.0, "RGB must preserve idle timer");
+        idle_auto_off_tick(&ctx, 1300.0);
+        fire(&ctx, "{\"v\":1,\"id\":1,\"cmd\":\"visualizer\",\"args\":"
+                   "{\"action\":\"stop\",\"owner\":\"ring\"}}");
+        require_condition(response_ok() && ctx.idle_base_asleep && all_dark(&ctx),
+                          "RGB release must respect auto-off");
+    }
     /* A stop for an owner that holds nothing is not activity. */
     fire(&ctx, "{\"v\":1,\"id\":1,\"cmd\":\"pattern\",\"args\":"
                "{\"name\":\"stop\",\"owner\":\"esphome\"}}");

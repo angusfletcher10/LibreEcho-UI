@@ -1,0 +1,37 @@
+#!/bin/sh
+# The supervisor sends KILL to the old process group as soon as its wrapper
+# exits. This bounded handoff runs in a separate session so it can finish.
+set -eu
+base=$PWD
+result=0
+restore_adapter() {
+    name=$1
+    socket=$2
+    init=/etc/init.d/libreecho-$name.init
+    local_bin=$base/libreecho-$name
+    pid=$(cat "/var/run/libreecho-$name.pid" 2>/dev/null || true)
+    case "$pid" in ''|*[!0-9]*) pid=0;; esac
+    exe=$(readlink "/proc/$pid/exe" || true)
+    if test "$exe" = "$local_bin"; then
+        DAEMON="$local_bin" timeout 9 "$init" stop || result=1
+    elif test -n "$exe"; then
+        # Another owner took over during shutdown. Never signal it.
+        return 0
+    fi
+    if ! test -S "$socket" || ! timeout 5 "$init" status >/dev/null; then
+        timeout 8 "$init" start || result=1
+    fi
+}
+if test "$1" = 1; then
+    restore_adapter ledd /run/libreecho/led.sock
+fi
+# micd must be available first. Stock waked only connects once, and its
+# init script waits for mic.sock before starting the daemon.
+if test "${3:-0}" = 1; then
+    restore_adapter micd /run/libreecho/mic.sock
+fi
+if test "$2" = 1 && ! test -S /run/libreecho/wakeword.sock; then
+    timeout 10 /etc/init.d/libreecho-waked.init start || result=1
+fi
+if test "$result" = 0; then echo "Stock handoff complete"; fi
+exit "$result"
