@@ -28,8 +28,8 @@ let end=0, first=0, wakes=[], active='discovery', tab='mixes', trails=true;
 // buffered frames, but has no network connection and cannot follow live.
 let live=true, stopped=false, cursor=0, dragging=false, listening=false, muted=false;
 let playRequest=0;
-let latestTrace=-1, latestDecision=-1, latestTrial=-1;
-let priority=true;
+let latestTrace=-1, latestDecision=-1;
+const pendingTraces=new Map();
 let speed=1, loop=null, selecting=false, expired=false;
 let zoomSpan=0, viewLeft=0, gesture=null;
 const minLoop=.05/step, minView=.1/step;
@@ -118,16 +118,27 @@ function ingest(meta, samples) {
   // delayed 512-sample analysis window therefore starts at end - 60.
   const noise=background.update(meta.sample/hop+1,at(end-60),at(end-59));
   const route=agentRoute(pcm,meta.sources);
-  frames[end%capacity]={...meta,pcm,power,noise,route};
-  if (meta.trace) latestTrace=end;
-  if (meta.trace?.hit) latestDecision=end;
-  if (meta.trace?.trial) {
-    const t=meta.trace;
-    t.trial.sample=t.sample;
-    t.trial.discovery=t.discovery;
-    if (t.trial.hit) latestTrial=end;
-  }
+  // The Dot scores on a different thread and sends results on its own
+  // clocked subscription. Attach late rows to their audio, and keep up to
+  // a second of early rows until those samples reach the ring.
+  const {traces=[],...frame}=meta;
+  frames[end%capacity]={...frame,pcm,power,noise,route};
   end++;
+  if (pendingTraces.has(end-1)) {
+    traces.push(pendingTraces.get(end-1));
+    pendingTraces.delete(end-1);
+  }
+  for (const row of traces) {
+    const n=(row.sample-first)/hop;
+    if (!Number.isInteger(n) || n<oldest() || n>=end+rate/hop || row.sample%(hop*blockHops)) continue;
+    if (n>=end) {
+      pendingTraces.set(n,row);
+      continue;
+    }
+    at(n).trace=row;
+    latestTrace=Math.max(n,latestTrace);
+    if (row.hit) latestDecision=Math.max(n,latestDecision);
+  }
   for (const [sample,id,angle,button,score] of meta.wakes) {
     const n=Math.round((sample-first)/hop);
     if (n>=oldest() && n<=end+5) wakes.push({n,id,angle,button,score});
@@ -190,7 +201,8 @@ function reset() {
   speed=1;loop=gesture=null;selecting=expired=false;
   zoomSpan=viewLeft=0;
   end=cursor=0;
-  latestTrace=latestDecision=latestTrial=-1;
+  latestTrace=latestDecision=-1;
+  pendingTraces.clear();
   background=new Background();
   first=0;wakes=[];activity.length=0;frames.fill(undefined);
   live=true;
@@ -243,7 +255,7 @@ async function connect() {
       let i=0;
       while (i+8<=data.length) {
         const header=view.getUint32(i,true), size=view.getUint32(i+4,true);
-        if (header>4096 || size>16384 || size%512) throw Error('Invalid packet');
+        if (header>16384 || size>16384 || size%512) throw Error('Invalid packet');
         if (i+8+header+size>data.length) break;
         i+=8;
         const meta=JSON.parse(decoder.decode(data.subarray(i,i+header)));
@@ -556,15 +568,12 @@ function bindControls() {
       if (tick!==null) pauseAt(tick);
     };
   }
-  $('priority').onclick=()=>{priority=true;draw()};
-  $('current').onclick=()=>{priority=false;draw()};
-  $('localDecision').onclick=()=>{
-    const tick=decisionTick();
-    if (tick>=lower() && tick<upper()) pauseAt(tick);
+  $('decision').onclick=()=>{
+    if (latestDecision>=lower() && latestDecision<upper()) pauseAt(latestDecision);
   };
   $('discoveryScore').onclick=()=>choose('discovery');
   $('sourceScore').onclick=()=>{
-    const s=traceAt(playhead())?.source;
+    const s=at(displayBlock(playhead()))?.trace?.source;
     if (s) choose(s.id);
   };
   bar.onpointerdown=bar.onpointermove=scrub;
@@ -1098,21 +1107,17 @@ function detailLevel(key,from,to) {
 // after a missing block, even when the ring wraps.
 const blockHops=5;
 const blockAt=n=>n-(first/hop+n)%blockHops;
-function policyAt(n) {
-  const t=at(n)?.trace;
-  return priority && t?.trial?t.trial:t;
-}
-function decisionTick() {
-  return priority && at(latestTrace)?.trace?.trial?latestTrial:latestDecision;
-}
-function traceAt(head) {
-  return policyAt(blockAt(Math.min(end-1,Math.floor(head))));
+function displayBlock(head) {
+  const n=blockAt(Math.min(end-1,Math.floor(head)));
+  // On the live edge the Dot may still be scoring. Show the latest
+  // available block with its delay, never interpolate a gap in replay.
+  return live && latestTrace>=oldest() && latestTrace<n && n-latestTrace<rate/hop ? latestTrace : n;
 }
 function traceState(t) {
   if (!t) {
     if (!end) return 'Waiting for audio';
     if (latestTrace>=oldest()) return 'No score at this time';
-    return end<6?'Starting…':'Scores unavailable · See setup in Help';
+    return end<63?'Waiting for scores…':'No scores from Dot';
   }
   const hit=t.hit;
   if (hit) {
@@ -1122,34 +1127,22 @@ function traceState(t) {
   }
   if (t.decide) return 'Comparing hits · '+(t.decide-t.sample-hop)/16+' ms left';
   if (t.lockout>t.sample) return 'Cooldown · '+((t.lockout-t.sample)/rate).toFixed(2)+' s';
-  const best=t.source?.peak>t.discovery.peak?t.source:t.discovery;
-  if (best.peak<.20) return 'Listening';
-  if (best.peak<.55) return 'Peak below 0.55';
-  if (best.support<2) return 'Needs a second score ≥ 0.20';
-  if (!best.speech) return 'No speech at peak';
   return 'Listening';
 }
 function blockTarget(head,direction) {
-  const n=blockAt(Math.min(end-1,Math.floor(head)))+direction*blockHops;
+  const n=displayBlock(head)+direction*blockHops;
   return n>=lower() && n<upper() && at(n)?.trace?n:null;
 }
-function showPolicies(head) {
-  const current=at(blockAt(Math.min(end-1,Math.floor(head))))?.trace;
-  const trial=current?.trial;
-  $('policies').hidden=!trial;
-  $('references').hidden=!trial?.candidates.length;
-  if (!trial) return;
-  $('priority').setAttribute('aria-pressed',String(priority));
-  $('current').setAttribute('aria-pressed',String(!priority));
-  const other=priority?current:trial;
-  $('comparison').textContent=(priority?'Current':'Priority')+' · '+
-    (other.source?title(other.source.id):'Discovery only')+' · '+traceState(other);
-  $('work').textContent='Priority · '+trial.calls+' block'+(trial.calls===1?'':'s')+
-    (trial.skipped?' · '+trial.skipped+' expired · Reset':'')+
-    (trial.hold?' · Hold '+(trial.hold*80)+' ms':'');
+function showSelection(t) {
+  const candidates=t?.candidates??[];
+  $('selection').hidden=!candidates.length && !t?.guarded;
+  $('work').textContent=t?.guarded?'Isolated scoring paused · Dot busy':
+    t?.policy==='priority'?t.calls+' isolated block'+(t.calls===1?'':'s')+
+    (t.skipped?' · '+t.skipped+' expired':'')+
+    (t.hold?' · Hold '+(t.hold*80)+' ms':''):'';
   const list=$('candidates');
-  while (list.children.length>trial.candidates.length) list.lastElementChild.remove();
-  trial.candidates.forEach((s,i)=>{
+  while (list.children.length>candidates.length) list.lastElementChild.remove();
+  candidates.forEach((s,i)=>{
     let button=list.children[i];
     if (!button) {
       button=document.createElement('button');
@@ -1158,24 +1151,25 @@ function showPolicies(head) {
     }
     button.dataset.id=s.id;
     button.style.setProperty('--color',sourceColor(s.id));
-    const picked=s.id===trial.source?.id;
-    const state=picked?'Selected':s.gap<=20?'Covered':s.active?'Waiting':'Quiet';
-    button.classList.toggle('picked',picked);
-    button.textContent='#'+s.id+'  '+s.score.toFixed(3)+' · '+s.gap+'° · '+
-      Math.round(s.penalty*100)+'% penalty · '+state;
-    button.title='Listen to '+title(s.id)+' · Continuous model score, separation from Discovery, direction penalty and Priority status';
+    button.classList.toggle('picked',s.status==='selected');
+    const state=s.status[0].toUpperCase()+s.status.slice(1);
+    button.textContent='#'+s.id+' · '+state+' · '+s.gap+'° · '+Math.round(s.penalty*100)+'% penalty';
+    button.title='Listen to '+title(s.id)+' · Dot selection, separation from Discovery and direction penalty';
   });
 }
 function showTrace(head,left,size) {
-  const t=traceAt(head);
-  $('traceMode').textContent=(casting?'Simulated':'Local replay')+
-    (at(latestTrace)?.trace?.trial?(priority?' · Priority':' · Current'):'');
+  const n=displayBlock(head),t=at(n)?.trace;
+  const policy=t?.policy??at(latestTrace)?.trace?.policy;
+  const delay=t && live && n<blockAt(Math.min(end-1,Math.floor(head)))?
+    ' · '+Math.round((head-n)*step*1000)+' ms behind':'';
+  $('traceMode').textContent=(casting?'Simulated':'Dot')+
+    (policy==='priority'?' · Priority':policy==='hybrid'?' · Hybrid':'')+delay;
   $('traceState').textContent=traceState(t);
   if (!$('detector').open) return;
   const panel=$('tracePanel');
   panel.hidden=latestTrace<oldest();
   if (panel.hidden) return;
-  showPolicies(head);
+  showSelection(t);
   for (const key of ['discovery','source']) {
     const button=$(key+'Score'),s=t?.[key];
     button.disabled=!s;
@@ -1188,10 +1182,10 @@ function showTrace(head,left,size) {
   }
   $('priorBlock').disabled=blockTarget(head,-1)===null;
   $('nextBlock').disabled=blockTarget(head,1)===null;
-  const last=$('localDecision'),decision=decisionTick();
+  const last=$('decision'),decision=latestDecision;
   last.hidden=decision<oldest();
   last.disabled=decision<lower() || decision>=upper();
-  if (!last.hidden) last.textContent='Last local wake · '+timecode(decision);
+  if (!last.hidden) last.textContent='Last decision · '+timecode(decision);
   const event=lastWake(head);
   $('dotEvent').textContent=(casting?'Demo':'Dot')+' · '+(event?timecode(event.n)+' · '+wakeLabel(event):'No wake yet');
   const [c,w,h]=graphics($('scorePlot'));
@@ -1201,7 +1195,7 @@ function showTrace(head,left,size) {
   c.setLineDash([]);
   const start=blockAt(Math.max(oldest(),Math.floor(left)))-blockHops;
   for (let n=start;n<Math.min(end,left+size);n+=blockHops) {
-    const row=policyAt(n);
+    const row=at(n)?.trace;
     if (!row) continue;
     const a=x(n),b=x(Math.min(end,n+blockHops));
     if (row.decide) {
@@ -1212,7 +1206,7 @@ function showTrace(head,left,size) {
       const s=row[key];
       if (!s) continue;
       const color=s.id?sourceColor(s.id):mint;
-      const prev=policyAt(n-blockHops)?.[key];
+      const prev=at(n-blockHops)?.trace?.[key];
       const level=y(s.score);
       if (prev?.id===s.id) line(c,[a,y(prev.score)],[a,level],color,1.5);
       line(c,[a,level],[b,level],color,1.8);

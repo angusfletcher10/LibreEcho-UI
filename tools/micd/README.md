@@ -111,7 +111,7 @@ there are no tracked sources. It also hears at most one isolated source
 while sources compete. The model never hears the center stream. The agent
 endpoint uses it for command audio.
 
-For a source to qualify, two sources at least 40° apart must have recent
+By default, two sources at least 40° apart must have recent
 audio above 32 RMS on the PCM16 scale. Every 80 ms, the listener compares each
 source's power with its moving background. It favors a rise of at least
 1.5× and weights directions ranked by `micd`. This estimates competing
@@ -121,8 +121,17 @@ The extra listener stays with one ID for a 1.28 s window unless the ID
 disappears. Its independent Alexa model state runs on a second thread.
 The shared weights are loaded once. The two streams meet on the same
 audio clock after discovery's extra hop. Discovery wins coincident hits.
-For a late ID, discovery covers the onset. The listener never replays
-history, which avoids bursts of inference.
+For a late ID, discovery covers the onset. The default policy does not
+replay history.
+
+The experimental `waked --priority` option admits a single active source
+more than 20° from Discovery. It uses a −80 dBFS activity threshold,
+penalizes sustained directions and favors rising or waiting sources.
+A typical turn lasts 12 blocks (960 ms). A 4× rise over the smoothed
+background plus a noise floor can interrupt steady audio. A score of
+at least 0.20 protects the next two eligible blocks. The listener can
+score one previous block before the current one. With three or more
+packets waiting it drops that catch-up block. See [Reading Priority](monitor/README.md#reading-priority).
 
 When eight more 16 ms packets are waiting after a read, the listener
 reserves the next five model blocks for discovery. Continuing pressure
@@ -242,8 +251,10 @@ speaker. Hardware mute, software mute or unreadable privacy state stops
 capture and discards history.
 
 With `--libreecho /run/libreecho/wakeword.sock`, the listener provides v1
-`status`, `listen`, `subscribe` and `stream_audio`. The existing agent
-reconnects to the event and audio sockets automatically. The stream is
+`status`, `listen`, `subscribe` and `stream_audio`. The private `subscribe_trace`
+command sends a JSON line per 80 ms block with the active policy, sample
+index, scores, selection and decision. It sends no audio. Mute closes the
+subscription. The existing agent reconnects to the event and audio sockets automatically. The stream is
 indexed 16 kHz mono PCM16 with a 24-byte LVS1 header. The agent buffers
 center-mic audio up to the decision. On a wake with a known source, the
 next five seconds use that source while it exists. If the ID disappears

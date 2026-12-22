@@ -182,7 +182,11 @@ static void consume(Live &live)
             ++live.processed;
         }
         if (live.closed) continue;
-        if (live.stock) live.stock->processed(wake ? &*wake : nullptr);
+        if (live.stock) {
+            const Detection *hit = wake ? &*wake : nullptr;
+            live.stock->processed(hit);
+            if (p.sample && p.sample%BLOCK == 0) live.stock->trace(live.detector,hit);
+        }
         if (wake) {
             if (!live.stock)
                 live.standalone = wake_focus(wake->source_id,live.next_sample);
@@ -247,7 +251,7 @@ static int listen_live(Detector &detector, FILE *in, bool stats, const char *rin
 static int usage()
 {
     fputs("usage: waked --runtime LIB --models DIR --socket PATH [--ring PATH] "
-          "[--libreecho PATH] [--stats]\n", stderr);
+          "[--libreecho PATH] [--priority] [--stats]\n", stderr);
     return 2;
 }
 
@@ -255,8 +259,9 @@ int main(int argc, char **argv)
 {
     char *library = nullptr, *directory = nullptr, *path = nullptr;
     const char *ring = nullptr, *endpoint = nullptr;
-    bool stats = false;
+    bool stats = false, priority = false;
     for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--priority")) { priority = true; continue; }
         if (!strcmp(argv[i], "--stats")) { stats = true; continue; }
         if (i+1 == argc) return usage();
         if (!strcmp(argv[i], "--socket")) path = argv[i+1];
@@ -296,7 +301,7 @@ int main(int argc, char **argv)
         if (done) { rc=0; break; }
         std::optional<Detector> detector;
         try {
-            detector.emplace(*model, [path](int id, unsigned ms) { return hold(path,id,ms); });
+            detector.emplace(*model, [path](int id, unsigned ms) { return hold(path,id,ms); }, priority);
         } catch (const std::exception &) {
             rc=-1; /* no thread for the extra stream */
             break;

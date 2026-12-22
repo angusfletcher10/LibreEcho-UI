@@ -39,13 +39,13 @@ flowchart LR
 ```
 
 These programs communicate through Unix sockets on the Dot. The optional
-USB monitor subscribes to audio separately. The source paths in the table
+USB monitor subscribes to audio and wake scores separately. The source paths in the table
 are relative to [src/adapter/tracking](../../src/adapter/tracking/).
 
 | Program | Source | Owns |
 |---|---|---|
 | `micd` | `tracking.cpp`, `array.cpp`, `capture.cpp`, `stream.cpp`, `beam.cpp`, `spatial.cpp`, `ears.cpp` | tinycap, direction finding, source IDs, every beam, the raw history |
-| `waked` | `wake/main.cpp`, `wake/detect.cpp`, `wake/hybrid.cpp`, `wake/model.cpp`, `wake/stock.cpp` | the Alexa model, the wake decision, the socket the agent connects to |
+| `waked` | `wake/main.cpp`, `wake/detect.cpp`, `wake/hybrid.cpp`, `wake/priority.cpp`, `wake/model.cpp`, `wake/stock.cpp` | the Alexa model, the wake decision, the socket the agent connects to |
 | `ringd` | `ring/main.cpp` | the LED display of directions and the wake |
 
 ## Capture and mute

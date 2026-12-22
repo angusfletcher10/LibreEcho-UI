@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <thread>
 
+class Priority;
+
 /* One block of the selected source, scored on the second thread. */
 struct Assist {
     int id, angle;
@@ -35,6 +37,7 @@ public:
      * hop, before submitting any more work. Returns 1 for a submitted job,
      * -1 for a block under load protection, and 0 otherwise. */
     int push(const Listener &p);
+    void submit(Priority *batch);
     const Assist &finish();
 private:
     struct Source {
@@ -53,6 +56,7 @@ private:
     std::condition_variable changed;
     bool busy = false, stop = false;
     Assist job = {};
+    Priority *batch = nullptr;
     std::thread worker; /* last, so it starts with everything above ready */
 };
 #endif

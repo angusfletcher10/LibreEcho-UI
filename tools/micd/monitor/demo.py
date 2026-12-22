@@ -5,37 +5,34 @@ import time
 from feed import HOP, packet
 
 
+# Scripted telemetry for the demo. No scores are derived from audio.
+# Each tuple gives the score, peak, speech flag and support count.
+EXAMPLE = {
+    -29: (.34, .34, 1, 1), -28: (.42, .42, 1, 2),
+    -27: (.01, .42, 1, 2), -26: (.01, .42, 1, 1),
+    -2: (.12, .12, 1, 0), -1: (.42, .42, 1, 1),
+    0: (.93, .93, 1, 2), 1: (.75, .93, 1, 3), 2: (.33, .93, 1, 3),
+    3: (.01, .75, 1, 2), 4: (.01, .33, 1, 1),
+}
+
+
 def simulated_trace(sample, sources):
     """Illustrate a near miss followed by a confirmed Discovery wake."""
     angle = sources[0]['angle']
     block = 5*HOP
     peak = (sample//240000*240000 + 80000)//block*block
     k = (sample-peak)//block
-
-    def window(scores, source_id):
-        values = [scores.get(i, .01) for i in range(k-2, k+1)]
-        return dict(id=source_id, score=values[-1], peak=max(values),
-                    speech=int(max(values) > .1), support=sum(v >= .2 for v in values))
-
-    discovery = window({-29: .34, -28: .42, -2: .12, -1: .42, 0: .93, 1: .75, 2: .33}, 0)
-    source = window({-29: .68, -2: .24, -1: .31, 0: .76, 1: .38}, 1) if -35 <= k <= 6 else None
+    score, high, speech, support = EXAMPLE.get(k, (.01, .01, 0, 0))
+    discovery = dict(id=0, score=score, peak=high, speech=speech, support=support)
     hit = dict(sample=peak, emitted_sample=sample+HOP, path='spatial', source_id=1,
                azimuth_deg=angle, confidence=.93) if k == 2 else None
-    # Illustrate how Priority can cover another direction in parallel.
-    age = min(375, sample//block)
-    candidates = []
-    for s in sources:
-        gap = abs((s['angle']-angle+180) % 360-180)
-        duration = age if s['id'] < 3 else sample % (18*16000)//block
-        candidates.append(dict(id=s['id'], gap=gap, active=1,
-                               penalty=1-1/(1+9*duration/375),
-                               score=discovery['score'] if s['id'] == 1 else .01))
-    other = sources[1+sample//block % (len(sources)-1)]['id']
-    trial = dict(source=window({}, other), candidates=candidates,
-                 calls=len(sources)-1, skipped=0, hold=0, hit=hit,
-                 decide=peak+2*block+HOP if k in (0, 1) else 0,
-                 lockout=peak+28000 if k >= 2 else 0)
-    return dict(sample=sample, discovery=discovery, source=source, hit=hit, trial=trial,
+    candidates = [dict(id=s['id'], gap=abs((s['angle']-angle+180) % 360-180),
+                       active=1, penalty=penalty, status=status)
+                  for s, (status, penalty) in zip(sources, [('covered', .6), ('selected', .2),
+                                                            ('waiting', .8)])]
+    return dict(sample=sample, policy='priority', discovery=discovery, hit=hit,
+                source=dict(id=2, score=.01, peak=.01, speech=0, support=0),
+                candidates=candidates, calls=1, skipped=0, hold=0, guarded=False,
                 decide=peak+2*block+HOP if k in (0, 1) else 0,
                 lockout=peak+28000 if k >= 2 else 0)
 
@@ -69,7 +66,7 @@ def generate(cancelled):
         meta = dict(sample=sample, sources=sources, bearing=sources[0]['angle'],
                     wakes=wake, raw=True, agent=True)
         if trace:
-            meta['trace'] = trace
+            meta['traces'] = [trace]
         rows = [mixed, discovery, *signals, discovery if sources[0]['held'] else mixed,
                 *[mixed for _ in range(7)]]
         yield packet(meta, [struct.pack('<256h', *values) for values in rows])

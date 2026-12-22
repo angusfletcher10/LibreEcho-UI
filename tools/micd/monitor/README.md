@@ -4,7 +4,7 @@ A Mac browser console for the [hybrid Dot listener](../README.md#run-as-the-dot-
 It attaches over USB to the existing audio session and leaves wake detection running.
 The monitor connects to the private `ears.sock` from tracking-enabled
 `libreecho-micd` for sources and raw audio, and to `wakeword.sock` for
-events and the agent feed. It does not open another capture device or
+events, detector scores and the agent feed. It does not open another capture device or
 change the mix on `mic.sock`.
 
 ## Start
@@ -12,7 +12,7 @@ change the mix on `mic.sock`.
 Connect a single second-generation Dot with its USB data cable. The hybrid
 listener must be running, the microphone unmuted and USB debugging available.
 The Mac needs Python 3.10 or newer, Android platform tools (`adb`) and a recent
-Chrome or Safari. Local detector scores use the optional host build below.
+Chrome or Safari.
 
 Double-click **Start Dot Monitor.command** or, from `tools/micd`, run
 
@@ -29,86 +29,49 @@ moving test sources without a device, run
 python3 -B monitor --demo --port 0 --open
 ```
 
-## Inspect the hybrid Alexa detector
+## Inspect the Dot’s wake detector
 
-The **waked** panel in Timeline runs the current C detector on your Mac.
-It uses the same listener packets as the Dot, including source IDs, bearings,
-growth ranks and the one-hop delay on Discovery. The helper has no connection
-to the agent or LEDs and cannot request a source hold.
+The **waked** panel in Timeline displays the policy running on the Dot.
+It subscribes to `subscribe_trace` on `wakeword.sock`. The Mac runs no
+detectors and needs no ONNX runtime or model files. Older listeners still
+provide audio and wake events without scores. Demo mode uses scripted data.
 
-For live scores, use the [host runtime and three ONNX models](../eval/ALEXA.md#reproduce-on-an-apple-silicon-mac)
-under `tools/micd/build/ort` and `tools/micd/build/oww`. From `tools/micd` run
+Click the plot to pause, then step by **−80 ms** or **+80 ms**. Mint follows
+Discovery. The other line follows the isolated source that the Dot scored.
+Select either readout to hear its audio. Scores arrive asynchronously and
+are aligned to their original audio by sample index. A gap means there
+was no score for that stream. A fresh model reports zero for five blocks.
 
-```sh
-make wake-trace
-python3 -B monitor --open
-```
+A wake needs two scores at or above 0.20 in the same stream’s last three
+blocks, with a peak of at least 0.55 and speech at that peak. Scores are
+uncalibrated. Purple shading shows the 160 ms comparison window. Discovery
+wins a tie. **Last decision** jumps to the block where the Dot resolved the
+wake. **Last wake** and amber diamonds show the reported peak time and
+source assignment. A button press has no Alexa score.
 
-Rebuild after changing the detector. The launcher also picks up the built
-helper. Override `ORT_INCLUDE` at build time or set `ORT_LIB` and `MODELS`
-in the monitor environment for other host installations. If the helper is
-missing or stops responding, audio and Dot events continue. Demo mode uses
-simulated scores and events, including a near miss before the first wake.
+### Reading Priority
 
-1. Click the score plot to pause, then step by **−80 ms** or **+80 ms**.
-   Each step spans five microphone frames. Zoom, replay and loops use the
-   same time axis as the waveform. Select a score to monitor that stream.
-2. Mint follows Discovery. The second line uses the color of the isolated
-   source that the selected policy scored.
-   A gap means no score for that stream. The first five scores after a
-   fresh classifier start are zero during warm-up.
-3. Check each stream separately. The last three scores must include two
-   at or above 0.20 and a peak of at least 0.55 with speech at that peak.
-   Scores are uncalibrated. Purple shading shows the 160 ms comparison
-   window. Discovery takes priority when both streams qualify.
-4. **Last local wake** jumps to the scoring block that resolved the decision.
-   The purple line marks emission one 16 ms hop after that block boundary.
-   Cooldown runs for 1.75 s from the winning peak.
-5. **Last wake** and amber diamonds on the waveform use the Dot's events.
-   The marker shows the reported peak time, assignment and score when
-   available. A button press has no Alexa score.
+The Dot reports each tracked ID’s angle from Discovery and direction
+penalty. A direction accrues 80 ms of activity for each block at or above
+−80 dBFS within ±10°. Quiet time subtracts at the same rate. The weight is
+`1 / (1 + 0.3 × active seconds)`, giving a 75% penalty at 10 seconds and
+90% at 30 seconds. This history survives ID changes. It cannot identify a TV.
 
-The Mac starts with fresh history when it attaches and cannot see the
-device's inference queue. Under load the Dot can pause the isolated
-classifier. A local result can differ from the Dot's actual decision and
-never changes a wake badge or the agent feed.
+- **Covered** means within 20° of Discovery, including across 0°.
+- **Quiet** means below −80 dBFS (3.2768 RMS on the PCM16 scale) at
+  startup or for five consecutive blocks. A lone active source outside
+  Discovery’s coverage qualifies.
+- **Waiting** earns priority with time. Rising energy boosts the weight
+  up to 2×. A strong onset can interrupt a steady source.
+- **Selected** normally keeps a turn for 12 blocks (960 ms) so the model
+  can warm up. A score of 0.20 or more reserves the next two eligible
+  blocks. Only the selected ID gets an isolated score.
+- **Paused** means the Dot reserved processing time for Discovery.
 
-## Compare the two listening policies
-
-**Priority** is the default Mac experiment. **Current** replays the
-[installed hybrid algorithm](../README.md#live-signal-path). Switch at any
-playhead position to compare scores and local decisions on identical audio.
-Both always listen to Discovery. The Dot continues using its own policy.
-
-Each **continuous score** comes from an independent Alexa model history
-for one ID. Click to hear that stream. Each row shows the angle from
-Discovery, the direction penalty and the source's status under Priority.
-The reference model scores never affect selection or trigger a wake.
-
-- **Covered** means within 20° of the reported Discovery bearing, including
-  across 0°. A single active source outside this window is eligible.
-- **Quiet** means the source has yet to reach −80 dBFS (3.2768 RMS on the
-  PCM16 scale) or has fallen below it for five consecutive 80 ms blocks.
-  Each block at or above the threshold adds 80 ms to the direction's history
-  within ±10°.
-  Quiet time subtracts at the same rate. A direction keeps its history
-  across ID changes, up to 30 seconds. The weight is
-  `1 / (1 + 0.3 × active seconds)`. This gives a 75% penalty at 10 seconds
-  and 90% at 30 seconds. It does not identify a TV or a person.
-- **Waiting** earns priority each eligible turn. A rise in power over the
-  moving background boosts the weight up to 2×. The highest weighted wait
-  wins. A score of at least 0.20 reserves the next two blocks on that
-  source, provided it remains eligible. Further qualifying scores renew it.
-- **Selected** processes up to five buffered blocks and the current block
-  in order. Each ID has separate audio, speech and classifier history.
-  Covered and quiet blocks can supply context during catch-up but cannot
-  vote. After overflow the display reports expired blocks and the model
-  restarts on the remaining contiguous audio. Lost IDs discard their audio.
-
-The block count shows isolated model calls on that turn. Two alternating
-active sources can require two calls every 80 ms, even though only one
-source is selected per turn. This experiment measures selection and missed
-audio on the Mac. It does not establish real-time capacity on the Dot.
+Each ID keeps separate audio and model history. The Dot can catch up one
+previous block before scoring the current block. Under pressure it only
+scores the current block. The panel reports expired blocks when an ID
+resumes. Gaps restart its classifier. A missed block can cost a wake.
 
 ## Listen and compare
 

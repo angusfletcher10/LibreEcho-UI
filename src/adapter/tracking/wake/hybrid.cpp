@@ -1,4 +1,5 @@
 #include "hybrid.h"
+#include "priority.h"
 #include <string.h>
 
 /* A stream can become a candidate only while two separated sources have
@@ -62,8 +63,11 @@ void Hybrid::score_source()
             continue;
         }
         guard.unlock();
-        if (job.fresh) model.reset(history);
-        job.score = model.score(history,job.pcm);
+        if (batch) batch->score(model);
+        else {
+            if (job.fresh) model.reset(history);
+            job.score = model.score(history,job.pcm);
+        }
         guard.lock();
         busy = false;
         changed.notify_one();
@@ -120,10 +124,16 @@ int Hybrid::push(const Listener &p)
     job.id = selected = s->id;
     job.angle = s->angle;
     memcpy(job.pcm,s->pcm,sizeof(job.pcm));
+    submit(nullptr);
+    return 1;
+}
+
+void Hybrid::submit(Priority *work)
+{
     std::lock_guard guard(lock);
+    batch = work;
     busy = true;
     changed.notify_one();
-    return 1;
 }
 
 const Assist &Hybrid::finish()

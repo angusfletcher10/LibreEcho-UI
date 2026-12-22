@@ -96,7 +96,7 @@ class Evaluation(unittest.TestCase):
             binary = Path(tmp)/'test-hybrid'
             invoke('c++', '-O2', '-std=c++20', '-Wall', '-Wextra', '-Werror',
                    '-I', TRACK, SOURCE/'eval/test_hybrid.cpp', TRACK/'wake/hybrid.cpp',
-                   TRACK/'wake/detect.cpp', '-pthread', '-lm', '-o', binary)
+                   TRACK/'wake/detect.cpp', TRACK/'wake/priority.cpp', '-pthread', '-lm', '-o', binary)
             invoke(binary)
 
     def test_level_changes_are_not_noise_reduction(self):
@@ -645,7 +645,10 @@ for i in range(0, len(data), step):
     def check_hybrid_live(self):
         self.check_alexa_stream(True)
 
-    def check_stock_live(self):
+    def check_priority_live(self):
+        self.check_stock_live(priority=True)
+
+    def check_stock_live(self, priority=False):
         """Exercise the actual two-socket agent protocol and both sides of a mute."""
         import os
         from tools.micd.eval import rooms
@@ -665,7 +668,8 @@ for i in range(0, len(data), step):
 
         with self.serving() as path, self.ring() as (ring, _, actions), subprocess.Popen([
             self.work/'waked', '--runtime', os.environ['ORT_LIB'], '--models', SOURCE/'build/oww',
-            '--socket', path, '--libreecho', endpoint, '--ring', ring
+            '--socket', path, '--libreecho', endpoint, '--ring', ring,
+            *(['--priority'] if priority else [])
         ], stdout=subprocess.PIPE) as proc, ExitStack() as stack:
             try:
                 for _ in range(300):
@@ -686,6 +690,8 @@ for i in range(0, len(data), step):
                 self.assertFalse(call('status')['data']['capture_active'])
                 audio = stack.enter_context(source_client._request(endpoint, 'stream_audio', {}, 3))
                 self.assertTrue(json.loads(audio.readline())['ok'])
+                traces = stack.enter_context(source_client._request(endpoint, 'subscribe_trace', {}, 3))
+                self.assertTrue(json.loads(traces.readline())['data']['subscribed'])
                 self.latch.write_text('0\n')
                 clocks = []
                 for block in source_client._blocks(audio, 24+2*HOP):
@@ -698,6 +704,15 @@ for i in range(0, len(data), step):
                 event = json.loads(events.readline())
                 self.assertEqual(event['event'], 'wake_detected')
                 self.assertIn(event['data']['detection_sample'], clocks)
+                for sample in range(1280, 4*RATE, 1280):
+                    row = json.loads(traces.readline())
+                    self.assertEqual(row['sample'], sample)
+                    self.assertEqual(row['policy'], 'priority' if priority else 'hybrid')
+                    if row['hit']:
+                        self.assertEqual(row['hit']['sample'], event['data']['detection_sample'])
+                        break
+                else:
+                    self.fail('missing decision on the device trace')
                 state = call('status')['data']
                 self.assertEqual(state['listener'], 'micd-hybrid')
                 self.assertTrue(state['inference_active'])

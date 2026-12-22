@@ -80,6 +80,45 @@ void Stock::processed(const Detection *wake)
     if (wake) notify(*wake,"alexa_v0.1");
 }
 
+/* Optional read-only subscription. Emit a row only after both workers have
+ * finished, on the same sample clock as subscribe_listener. No audio. */
+void Stock::trace(const Detector &detector, const Detection *wake)
+{
+    bool subscribed = false;
+    for (const Client &c : clients) subscribed |= c.fd>=0 && c.mode==TRACE;
+    if (!subscribed) return;
+
+    const auto t = detector.trace();
+    char line[1536];
+    size_t used = 0;
+    auto append = [&](const char *fmt, auto... args) {
+        if (used >= sizeof(line)) return;
+        int n = snprintf(line+used,sizeof(line)-used,fmt,args...);
+        used = n<0 ? sizeof(line) : used+n;
+    };
+    auto window = [&](const ScoreWindow &s) {
+        append("{\"id\":%d,\"score\":%.6f,\"peak\":%.6f,\"speech\":%d,\"support\":%d}",
+               s.id,s.score,s.peak,s.speech,s.support);
+    };
+    append("{\"sample\":%" PRIu64 ",\"policy\":\"%s\",\"discovery\":",
+           t.sample,t.priority ? "priority" : "hybrid");
+    window(t.discovery);
+    append(",\"source\":%s",t.source ? "" : "null");
+    if (t.source) window(*t.source);
+    append(",\"decide\":%" PRIu64 ",\"lockout\":%" PRIu64 ",\"calls\":%d,"
+           "\"skipped\":%d,\"hold\":%d,\"guarded\":%s,\"candidates\":[",
+           t.decide,t.lockout,t.calls,t.skipped,t.hold,t.guarded ? "true" : "false");
+    for (int i=0; i<t.count; ++i) {
+        const auto &s = t.candidates[i];
+        append("%s{\"id\":%d,\"gap\":%d,\"active\":%d,\"penalty\":%.3f,\"status\":\"%s\"}",
+               i ? "," : "",s.id,s.gap,s.active,s.penalty,s.status);
+    }
+    auto event = wake ? detection_json(*wake) : std::string("null");
+    if (event.ends_with('\n')) event.pop_back();
+    append("],\"hit\":%s}\n",event.c_str());
+    if (used < sizeof(line)) broadcast(TRACE,line,used);
+}
+
 void Stock::status(char out[768]) const
 {
     int events=0, audio=0;
@@ -121,6 +160,9 @@ void Stock::command(Client &c)
     } else if (!strcmp(cmd,"subscribe")) {
         strcpy(data,"{\"subscribed\":true}");
         c.mode=EVENTS;
+    } else if (!strcmp(cmd,"subscribe_trace")) {
+        strcpy(data,"{\"subscribed\":true}");
+        c.mode=TRACE;
     } else if (!strcmp(cmd,"stream_audio")) {
         strcpy(data,"{\"streaming\":true,\"format\":\"pcm_s16_le\",\"sample_rate\":16000,"
                     "\"channels\":1,\"frame_header_bytes\":24,\"sample_indexed\":true}");
@@ -197,5 +239,5 @@ void Stock::disconnect()
     sources=0;
     focus=Focus{};
     for (Client &c : clients)
-        if (c.fd>=0 && c.mode==AUDIO) drop(c.fd);
+        if (c.fd>=0 && (c.mode==AUDIO || c.mode==TRACE)) drop(c.fd);
 }

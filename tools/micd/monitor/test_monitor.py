@@ -1,5 +1,5 @@
 """Transport and loopback tests. No USB or microphone access."""
-from contextlib import closing, ExitStack
+from contextlib import closing
 import http.client
 import json
 from pathlib import Path
@@ -8,7 +8,6 @@ import socket
 import struct
 import subprocess
 import sys
-import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -29,15 +28,16 @@ def decode(block):
 
 class Monitor(unittest.TestCase):
     def test_tracking_profile_with_unassigned_wake(self):
-        # Exercise the four streams together. An unassigned wake must leave
+        # Exercise a Dot without a trace feed. An unassigned wake must leave
         # the agent on the calibrated centre even with an active track.
         path = '/run/libreecho/hybrid.x12Abc/ears.sock'
         ack = b'{"ok":true}\n'
         wake = dict(event='wake_detected', data=dict(detection_sample=0, source_id=0,
-                                                   azimuth_deg=-1, model='alexa_v0.1'))
+                                                   azimuth_deg=-1, model='alexa_v0.1', score=.873))
         header = dict(type='audio', sample=0, raw_bytes=6912, samples=256,
                       sources=[dict(id=41, snr_db=6.2, held=False)])
         streams = {
+            (feed.WAKE, 'subscribe_trace'): b'{"ok":false}\n',
             (feed.WAKE, 'subscribe'): ack + json.dumps(wake).encode() + b'\n',
             (feed.WAKE, 'stream_audio'): ack + struct.pack('<IHHQII', 0x3153564c, 1, 0, 0, 256, 0)
                                         + bytes([1])*512,
@@ -59,7 +59,8 @@ class Monitor(unittest.TestCase):
                 patch.object(feed, 'open_stream', connect), closing(feed.live(lambda: False)) as packets:
             meta, audio = decode(next(packets))
         self.assertFalse(streams)
-        self.assertEqual(meta['wakes'], [[0, 0, -1, False]])
+        self.assertNotIn('traces', meta)
+        self.assertEqual(meta['wakes'], [[0, 0, -1, False, .873]])
         self.assertEqual(meta['sources'][0]['id'], 41)
         self.assertEqual(audio[3], audio[0])
         self.assertNotEqual(audio[3], audio[2])
@@ -111,186 +112,71 @@ class Monitor(unittest.TestCase):
         with self.assertRaises(ValueError):
             feed.unpack_listener(listener(0, (42, 42)))
 
-    def native_trace(self, stack):
-        root = Path(__file__).resolve().parents[3]
-        track = root/'src/adapter/tracking'
-        build = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-        subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-pthread',
-                        '-I', track, Path(__file__).with_name('trace.c'),
-                        track/'wake/hybrid.c', root/'tests/test_monitor_model.c',
-                        '-lm', '-o', build/'wake-trace'], check=True, timeout=15)
-        return feed.WakeTrace(stack, build)
-
-    def trial(self, blocks):
-        """Each entry is (Discovery angle, [(ID, angle, amplitude), ...])."""
-        with ExitStack() as stack:
-            trace = self.native_trace(stack)
-            rows = []
-            # The Discovery bearing at the next boundary belongs to the
-            # completed block. Deliberately give intervening hops a different one.
-            for i in range(len(blocks)*5+1):
-                index = i//5
-                _, sources = blocks[min(index, len(blocks)-1)]
-                bearing = blocks[index-1][0] if i and i%5 == 0 else 90
-                ids = [s[0] for s in sources]+[0]*(4-len(sources))
-                angles = [s[1] for s in sources]+[0]*(4-len(sources))
-                head = struct.pack('<Q11i4x', i*256, 1, len(sources), *ids, *angles, bearing)
-                pcm = b''.join(amp if isinstance(amp, bytes) else struct.pack('<h', amp)*256
-                               for _, _, amp in sources)
-                result = trace.push(head+bytes(1024)+pcm.ljust(2048, b'\0'), i*256)
-                if result:
-                    rows.append(result['trial'])
-            self.assertEqual(len(rows), len(blocks))
-            return rows
-
-    def test_priority_minus_80_dbfs_and_quiet_release(self):
-        # Mix amplitudes 3 and 4 around 3.2768 RMS without rounding to
-        # an integer PCM sample. Repeat the same 16 ms hop five times.
-        def block(fours):
-            pcm = struct.pack('<256h', *([4]*fours + [3]*(256-fours)))
-            return (0, [(1, 90, pcm)])
-
-        below, above = block(63), block(64)
-        rows = self.trial([below, above]+[below]*5)
-        self.assertEqual([r['candidates'][0]['active'] for r in rows], [0, 1, 1, 1, 1, 1, 0])
-        self.assertIsNone(rows[0]['source'])
-        self.assertEqual(rows[1]['source']['id'], 1)
-        self.assertGreater(rows[1]['candidates'][0]['penalty'], 0)
-        self.assertEqual(rows[2]['candidates'][0]['penalty'], 0)
-        self.assertIsNone(rows[-1]['source'])
-
-    def test_priority_single_track_wrap_and_hold(self):
-        lone = [(1, 350, 1400)]
-        rows = self.trial([(10, lone), (11, lone), (10, lone), (11, lone)])
-        self.assertIsNone(rows[0]['source'])
-        self.assertEqual(rows[0]['candidates'][0]['gap'], 20)
-        self.assertGreater(rows[0]['candidates'][0]['score'], .55)
-        self.assertEqual(rows[1]['source']['id'], 1)
-        self.assertEqual(rows[1]['source']['support'], 1)  # covered block cannot vote
-        self.assertEqual(rows[1]['hold'], 2)
-        self.assertIsNone(rows[2]['source'])  # covering the source breaks the hold
-        self.assertEqual(rows[2]['hold'], 0)
-
-    def test_priority_buffer_order_and_reset(self):
-        # A single high score should reserve exactly two more turns for B.
-        a, b = (1, 45, 100), (2, 145, 100)
-        rows = self.trial([(0, [a, (2, 145, 1400)]), (0, [b, a]), (0, [a, b]),
-                           (0, [b, a]), (0, [a, b])])
-        self.assertEqual([r['source']['id'] for r in rows], [2, 2, 2, 1, 2])
-        self.assertEqual([r['hold'] for r in rows[:3]], [2, 1, 0])
-        self.assertEqual(rows[3]['calls'], 4)
-        self.assertEqual(rows[3]['source']['support'], 0)
-        # Force a switch. The delayed stream must catch up in order rather
-        # than dropping its high first score.
-        rows = self.trial([(0, [a, (2, 145, 1400)]),
-                           (0, [(1, 45, 1400), b]), (145, [b, a])])
-        self.assertEqual(rows[2]['calls'], 3)
-        self.assertEqual(rows[2]['source']['score'], 0)
-        self.assertEqual(rows[2]['source']['support'], 1)
-        rows = self.trial([(45, [a])]*9 + [(0, [a])])
-        self.assertEqual((rows[-1]['calls'], rows[-1]['skipped']), (6, 4))
-
-    def test_priority_can_wake_without_a_rival(self):
-        rows = self.trial([(100, [(42, 30, 1400)])]*5)
-        self.assertEqual(rows[3]['hit']['source_id'], 42)
-        self.assertEqual(rows[3]['hit']['path'], 'source')
-        self.assertEqual(rows[3]['hit']['sample'], 1280)
-        self.assertEqual(rows[3]['hit']['emitted_sample'], 4*1280+256)
-
-    def test_priority_persistence_outlives_id_but_not_silence(self):
-        tv = (44, 357, 100)
-        replacement = (50, 2, 100)
-        newcomer = (61, 120, 100)
-        rows = self.trial([(220, [tv])]*376 + [(220, [replacement, newcomer])]*2
-                          + [(220, [replacement])]*2 + [(220, [(50, 2, 0)])]*375)
-        self.assertGreater(rows[350]['candidates'][0]['penalty'], rows[50]['candidates'][0]['penalty'])
-        self.assertEqual(rows[376]['source']['id'], 61)
-        self.assertEqual(rows[376]['calls'], 1)
-        weights = {s['id']:s['penalty'] for s in rows[376]['candidates']}
-        self.assertAlmostEqual(weights[50], .9)
-        self.assertLess(weights[61], .05)
-        # The newcomer leaves on the lookahead packet for block 377.
-        self.assertEqual(rows[377]['source']['id'], 50)  # soft penalty
-        self.assertEqual(rows[377]['calls'], 2)  # new ID owns only its own audio
-        self.assertEqual(rows[-1]['candidates'][0]['penalty'], 0)
-        self.assertIsNone(rows[-1]['source'])
-
-    def test_native_trace_on_listener_clock(self):
-        with ExitStack() as stack:
-            trace = self.native_trace(stack)
-            sync = feed.Align(trace)
-            # Start mid-block with an isolated voice and a quieter rival.
-            # Discovery joins during arbitration and wins the tie.
-            for i in range(2, 34):
-                head = struct.pack('<Q11i4x', i*256, 1, 2, 41, 42, 0, 0, 120, 200, 0, 0, 120)
-                loud = struct.pack('<256h', *([1400]*256))
-                quiet = struct.pack('<256h', *([100]*256))
-                frame = head+quiet+(loud if i > 10 else quiet)+loud+quiet+bytes(1024)
-                sync.accept('ears', bytearray(frame))
-            rows = [decode(packet)[0] for packet in sync.render()]
-            blocks = [r['trace'] for r in rows if 'trace' in r]
-            self.assertEqual([b['sample'] for b in blocks], list(range(1280, 7681, 1280)))
-            self.assertTrue(all(r['sample'] == r['trace']['sample'] for r in rows if 'trace' in r))
-            self.assertEqual(blocks[1]['source']['id'], 41)
-            self.assertEqual(blocks[1]['source']['support'], 1)
-            self.assertEqual(blocks[2]['source']['support'], 2)
-            self.assertTrue(blocks[2]['source']['speech'])
-            self.assertEqual(blocks[2]['decide'], 5*1280+256)
-            self.assertIsNone(blocks[3]['hit'])
-            hit = blocks[4]['hit']
-            self.assertEqual((hit['path'], hit['source_id']), ('spatial', 41))
-            self.assertEqual(hit['emitted_sample'], 5*1280+256)
-            self.assertEqual(blocks[5]['lockout'], hit['sample']+28000)
-            self.assertFalse(any(row['wakes'] for row in rows))
-
-    def test_missing_detector_keeps_device_score_and_audio(self):
-        with ExitStack() as stack:
-            empty = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-            sync = feed.Align(feed.WakeTrace(stack, empty))
-            event = dict(event='wake_detected', data=dict(detection_sample=0, source_id=41,
-                         azimuth_deg=120, model='alexa_v0.1', score=.873))
-            sync.accept('wake', bytearray(json.dumps(event).encode()+b'\n'))
-            sync.accept('ears', bytearray(b''.join(listener(i*256) for i in range(4))))
-            meta, audio = decode(next(sync.render()))
-            self.assertEqual(meta['wakes'], [[0, 41, 120, False, .873]])
-            self.assertNotIn('trace', meta)
-            self.assertEqual(audio[1], bytes([2])*512)
+    def test_fragmented_late_device_scores_keep_their_own_clock(self):
+        sync = feed.Align()
+        sync.accept('ears', bytearray(b''.join(listener(i*256) for i in range(16))))
+        self.assertTrue(all('traces' not in decode(p)[0] for p in sync.render()))
+        rows = [dict(sample=i*1280, policy='priority', source=dict(id=41, score=.71))
+                for i in (1, 2)]
+        wire = b''.join(json.dumps(row).encode()+b'\n' for row in rows)
+        buf = bytearray(wire[:12])
+        sync.accept('trace', buf)
+        buf.extend(wire[12:])
+        sync.accept('trace', buf)
+        sync.accept('ears', bytearray(listener(16*256)+listener(17*256)))
+        a, b = map(decode, sync.render())
+        self.assertEqual(a[0]['traces'], rows)
+        self.assertNotIn('traces', b[0])
 
     def test_trace_follows_replay_and_silent_gaps(self):
         app = Path(__file__).with_name('monitor.js').read_text()
         checks = """
 import assert from 'node:assert/strict';
 running=true;
+live=false;
 const discovery={score:.71,peak:.71,speech:1,support:1};
+function row(i) { return {sample:i*hop,policy:'priority',discovery}; }
+function receive(i,traces=[]) {
+  ingest({sample:i*hop,sources:[],traces,wakes:[]},new Int16Array(hop*2));
+}
+const traceAt=head=>at(displayBlock(head))?.trace;
 for (let i=2;i<23;i++) {
-  const sample=i*hop;
-  const trace=i%5===0 && i!==15?{sample,discovery}:null;
-  ingest({sample,sources:[],trace,wakes:[]},new Int16Array(hop*2));
+  // Start midway through a block. Receive two earlier scores together
+  // and the third before its audio. One intervening score never arrives.
+  receive(i,i===18?[row(0),row(5),row(10),row(20)]:[]);
+  if (i===18) assert.equal(latestTrace,8);
 }
 assert.equal(traceAt(2),undefined);
 assert.equal(traceAt(3).sample,1280);
 assert.equal(traceAt(7.99).sample,1280);
 assert.equal(traceAt(8).sample,2560);
-assert.equal(traceAt(14),null);
+assert.equal(traceAt(14),undefined);
 assert.equal(traceAt(end).sample,5120);
 assert.equal(blockTarget(3,1),8);
 assert.equal(blockTarget(8,1),null);
 assert.equal(blockTarget(10,-1),3);
-assert.match(traceState(traceAt(8)),/second score/);
+assert.match(traceState(traceAt(8)),/Listening/);
 assert.match(traceState({...traceAt(3),decide:4096}),/160 ms/);
 assert.match(traceState({...traceAt(3),lockout:2000}),/Cooldown/);
 assert.match(wakeLabel({id:7,angle:10,score:.872}),/0.872/);
 assert.equal(wakes.length,0);
-const trial={source:{id:42},hit:{source_id:42}};
-const trace={sample:25*hop,discovery,source:{id:12},trial};
-for(let i=23;i<=25;i++)
-  ingest({sample:i*hop,sources:[],trace:i===25?trace:null,wakes:[]},new Int16Array(hop*2));
+for(let i=23;i<=35;i++) receive(i);
+live=true;
+assert.equal(traceAt(end).sample,5120);
+const decision={...row(25),source:{id:42},hit:{source_id:42}};
+receive(36,[decision]);
 assert.equal(traceAt(end).source.id,42);
-assert.equal(decisionTick(),23);
-priority=false;
-assert.equal(traceAt(end).source.id,12);
-assert.equal(decisionTick(),-1);
+live=false;
+assert.equal(traceAt(end),undefined);
+assert.equal(traceAt(23).source.id,42);
+assert.equal(latestDecision,23);
 assert.equal(wakes.length,0);
+// A late score cannot land in a recycled slot or a different block.
+for(let i=37;i<capacity+26;i++) receive(i);
+receive(capacity+26,[decision,row(capacity+26),row(3*capacity)]);
+assert.equal(traceAt(end),undefined);
+assert.equal(pendingTraces.size,0);
+assert.equal(at(latestDecision),undefined);
 """
         subprocess.run(['node', '--input-type=module'], input=app+checks, text=True,
                        check=True, timeout=10)

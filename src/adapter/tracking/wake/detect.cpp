@@ -6,8 +6,9 @@
 constexpr int HOP = LISTENER_HOP, MERGE = 2*BLOCK, RECENT = 5*BLOCK, COOLDOWN = 28000;
 static_assert(BLOCK % HOP == 0, "a model block holds whole hops");
 
-Detector::Detector(Model &model, Hold hold)
-    : model(model), hybrid(model), hold(std::move(hold))
+Detector::Detector(Model &model, Hold hold, bool use_priority)
+    : model(model), priority(use_priority ? std::make_unique<Priority>() : nullptr),
+      hybrid(model), hold(std::move(hold))
 {
     model.reset(history);
 }
@@ -16,7 +17,10 @@ void Detector::backlog(unsigned queued_hops)
 {
     /* One normal 80 ms inference can queue five packets. At eight
      * waiting hops (128 ms) reserve the next 400 ms for discovery. */
-    if (queued_hops >= 8) hybrid.pause();
+    if (priority) priority->budget(queued_hops);
+    if (queued_hops < 8) return;
+    if (priority) priority->pause();
+    else hybrid.pause();
 }
 
 /* Ten millisecond energy gate with 20 ms attack and 200 ms release.
@@ -103,6 +107,16 @@ Detection Detector::decide(const Listener &p, uint64_t now)
 std::optional<Detection> Detector::feed(const Listener &p)
 {
     uint64_t now = p.sample+HOP;
+    int calls = 0;
+    if (priority) {
+        priority->retire(p);
+        if (p.sample && p.sample%BLOCK == 0) {
+            calls = priority->prepare(p);
+            if (calls > 0) hybrid.submit(priority.get());
+            guarded = calls < 0;
+            if (guarded) ++counts.guarded;
+        }
+    }
     /* Discovery has one extra hop of lookahead, so this packet carries
      * the hop before its sample clock. */
     if (p.sample) {
@@ -116,23 +130,44 @@ std::optional<Detection> Detector::feed(const Listener &p)
     /* The packet's complete ID list is authoritative, including removals.
      * Slot order can change while a track lives. */
     if (isolated.id && !contains(p, isolated.id)) isolated.id = 0;
-    if (!contains(p, source.id)) source.id = 0;
-    /* The selected source was scored concurrently. Collect it on the
-     * matching discovery block, then submit the block that just ended. */
-    if (pending) {
-        const Assist &a = hybrid.finish();
-        if (a.fresh || source.id != a.id) {
-            source = Evidence{};
-            source.id = a.id;
-            ++counts.starts;
+    if (priority) {
+        if (calls > 0) {
+            hybrid.finish();
+            const auto &turn = priority->turn();
+            Evidence &e = tracks[turn.slot];
+            if (turn.fresh) {
+                e = Evidence{};
+                e.id = turn.id;
+                ++counts.starts;
+            }
+            counts.extra += calls;
+            for (int i=0; i<calls; ++i) {
+                const auto &b = priority->result(i);
+                uint64_t end = p.sample-(calls-i-1)*BLOCK;
+                consider(e,b.pcm,end,b.angle,b.score,now,isolated);
+            }
         }
-        if (contains(p, a.id))
-            consider(source, a.pcm, p.sample, a.angle, a.score, now, isolated);
+        priority->append(p);
+    } else {
+        if (!contains(p, source.id)) source.id = 0;
+        /* The selected source was scored concurrently. Collect it on the
+         * matching discovery block, then submit the block that just ended. */
+        if (pending) {
+            const Assist &a = hybrid.finish();
+            if (a.fresh || source.id != a.id) {
+                source = Evidence{};
+                source.id = a.id;
+                ++counts.starts;
+            }
+            if (contains(p, a.id))
+                consider(source, a.pcm, p.sample, a.angle, a.score, now, isolated);
+        }
+        int submission = hybrid.push(p);
+        pending = submission > 0;
+        if ((p.sample+HOP)%BLOCK == 0) guarded = submission < 0;
+        counts.guarded += submission < 0;
+        counts.extra += pending;
     }
-    int submission = hybrid.push(p);
-    pending = submission > 0;
-    counts.guarded += submission < 0;
-    counts.extra += pending;
     /* Wait 160 ms after the first accepted hit so both streams can report. */
     if (!deadline && (isolated.score || discovered.score)) {
         memcpy(growth, p.growth, sizeof(growth));
@@ -140,6 +175,44 @@ std::optional<Detection> Detector::feed(const Listener &p)
     }
     if (!deadline || now < deadline) return std::nullopt;
     return decide(p, now);
+}
+
+/* A snapshot for the Mac monitor. The listener never serializes audio. */
+DetectorTrace Detector::trace() const
+{
+    auto window = [](const Evidence &e) {
+        ScoreWindow result = {};
+        result.id = e.id;
+        result.score = e.last[2].score;
+        for (const Hit &h : e.last) {
+            result.support += h.score >= .20f;
+            if (h.score > result.peak) {
+                result.peak = h.score;
+                result.speech = h.speech;
+            }
+        }
+        return result;
+    };
+    DetectorTrace t = {};
+    t.sample = discovery.last[2].sample;
+    t.discovery = window(discovery);
+    t.decide = deadline;
+    t.lockout = lockout;
+    t.priority = bool(priority);
+    t.guarded = guarded;
+    if (priority) {
+        const auto &turn = priority->turn();
+        t.calls = turn.calls;
+        t.skipped = turn.skipped;
+        t.hold = turn.hold;
+        t.count = turn.count;
+        for (int i=0; i<t.count; ++i) t.candidates[i] = turn.candidates[i];
+        if (turn.calls) t.source = window(tracks[turn.slot]);
+    } else if (t.sample && source.last[2].sample == t.sample) {
+        t.source = window(source);
+        t.calls = 1;
+    }
+    return t;
 }
 
 std::string detection_json(const Detection &wake)
