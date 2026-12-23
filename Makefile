@@ -248,7 +248,7 @@ $(BUILD)/libreecho-agentd: $(AGENTD_OBJECTS)
 AGENT_RTC_LIBS ?= -ldatachannel -lopus -lpthread -lm
 AGENT_RTC_FLAGS = $(CPPFLAGS) $(filter-out -std=%,$(CFLAGS)) $(CXXFLAGS) \
 	-std=c++17 -Wall -Wextra -Werror -Isrc $(AGENT_RTC_CPPFLAGS)
-AGENT_RTC_HEADERS = src/adapter/agent_live.h src/adapter/agent_delegate.h src/adapter/agent_fields.h src/adapter/agent_tools.h \
+AGENT_RTC_HEADERS = src/adapter/agent_live.h src/adapter/agent_reply.h src/adapter/agent_delegate.h src/adapter/agent_fields.h src/adapter/agent_tools.h \
 	src/adapter/agent_actions.h src/timezone.h src/adapter/timer_schedule.h src/adapter/llm_http.h src/le_sha256.h
 AGENT_RTC_COMMON = src/adapter/agent_live.cpp src/adapter/agent_delegate.cpp src/adapter/agent_tools.cpp \
 	src/adapter/agent_proposal.cpp src/adapter/agent_actions.cpp src/adapter/agent_home.cpp \
