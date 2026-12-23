@@ -512,6 +512,31 @@ through a private config pipe and the offer through stdin. It uses
 `LE_AGENT_CA_BUNDLE` for trust and a 4.5-second request deadline.
 Cancelling the call stops the worker and any outstanding curl process.
 
+On the Dot, parsing a full PEM bundle for each HTTPS connection can cost
+more than 150 ms. For a deployment using curl with OpenSSL, stage an
+[indexed certificate directory](https://curl.se/docs/manpage.html#--capath)
+from the exact public CA file installed in the assistant payload. Run
+this on the build host with OpenSSL and `sha256sum` available.
+
+```sh
+sh tools/agent-ca-index stage "$bundle" "$stage/issuer-index"
+install -m 0700 tools/agent-ca-index "$stage/agent-ca-index"
+```
+
+Keep the index and its checksums under the same ownership, permissions
+and integrity checks as the worker. In the deployed launcher, set `dir`
+to the absolute service directory and wrap the existing worker command.
+
+```sh
+exec /bin/sh "$dir/agent-ca-index" run "$dir/issuer-index" "$dir/worker" "$@"
+```
+
+The launcher checks the active `LE_AGENT_CA_BUNDLE` and all indexed files
+on every call before selecting `capath`. With a new owner CA, a rotated
+bundle, missing tools or a stale index, the original file still supplies
+trust. Hostname and certificate verification stay enabled. No connection
+is held open between calls.
+
 #### Build and verify
 
 Use CMake, OpenSSL and Opus development files for the build

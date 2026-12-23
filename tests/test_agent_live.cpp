@@ -23,7 +23,10 @@ static int mock_curl(int argc, char **argv)
     fclose(pipe);
     assert(strstr(config,"url = \"https://api.openai.com/v1/live/sessions\""));
     assert(strstr(config,"Authorization: Bearer private-fixture"));
-    assert(strstr(config,"cacert = \"test-ca.pem\""));
+    if (!strcmp(getenv("LE_AGENT_CA_BUNDLE"),"capath:/test/roots")) {
+        assert(strstr(config,"capath = \"/test/roots\"") && !strstr(config,"cacert = "));
+    } else assert(strstr(config,"cacert = \"test-ca.pem\"") && !strstr(config,"capath = "));
+    assert(!strstr(config,"insecure") && strstr(config,"tlsv1.2"));
     assert(strstr(config,"max-time = 4.500\n"));
     assert(strstr(config,"proto = \"=https\""));
     size_t n = fread(body,1,sizeof(body)-1,stdin);
@@ -64,6 +67,10 @@ int main(int argc, char **argv)
     assert(exchange("./check",offer,sdp));
     assert(!strcmp(sdp,"v=0\r\na=answer\r\n"));
     assert(!exchange("./check","v=0\r\na=reject\r\n",sdp));
+    assert(!setenv("LE_AGENT_CA_BUNDLE","capath:/test/roots",1));
+    assert(exchange("./check",offer,sdp));
+    assert(!setenv("LE_AGENT_CA_BUNDLE","capath:/test/roots:/elsewhere",1));
+    assert(!exchange("./check",offer,sdp));
     assert(!unlink(LE_AGENT_KEY));
 
     Standby state{};
