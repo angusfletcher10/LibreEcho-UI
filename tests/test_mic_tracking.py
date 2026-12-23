@@ -94,12 +94,15 @@ def check_echo(root, mic, tracker, muted):
             rng = np.random.default_rng(42)
             hops, n = 440, 256
             speaker = rng.integers(-12000, 12000, size=(hops, n), dtype='<i2')
-            # Different room paths on all seven mics, delayed about 32 ms.
+            # Different room paths on all seven mics, with a 32 ms direct
+            # path and a second path near the Dot's measured playback delay.
             raw = np.zeros((hops, n, 9, 3), dtype=np.uint8)
             lanes = raw[:, :, :7, 1:].view('<i2').reshape(hops*n, 7)
             for lane in range(7):
                 delay = 2*n + lane
                 lanes[delay:, lane] = speaker.ravel()[:-delay] // 2
+                reflection = 5*n + lane
+                lanes[reflection:, lane] += speaker.ravel()[:-reflection] // 4
             # Independent near-end voice harmonics during playback.
             t = np.arange(32*n) * (2*np.pi*185/16000)
             near = (4000*np.sin(t) + 1800*np.sin(2*t)).astype('<i2')

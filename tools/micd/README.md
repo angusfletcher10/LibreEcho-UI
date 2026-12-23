@@ -313,6 +313,10 @@ Set `SPEEX_PREFIX` for a local static SpeexDSP installation or
 `ARM_SPEEX_PREFIX` for a target build. On macOS add
 `TRACKING_CPPFLAGS=-Dst_mtim=st_mtimespec` for the Linux timestamp field
 in the LED adapter. This builds four host binaries under `build/tracking/`.
+For the Dot, build the ARM SpeexDSP library and the tracking-micd target
+with `CFLAGS="-O3 -ffast-math -fno-finite-math-only"`. Check that the
+16 kHz capture clock keeps up with playback under load. The filters lose
+alignment if tinycap overruns its 160 ms buffer.
 The regular image and install targets continue to use the stock services.
 Use `make tracking-micd` or `make tracking-ringd` to build either component
 without the ONNX headers. The wake binary loads the runtime at launch.

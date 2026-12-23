@@ -89,7 +89,7 @@ Tracking micd listens on `/run/libreecho-audio/aec-reference.sock` for the
 assistant replies, media and system sounds. The receiver resamples the mono
 48 kHz feed to 16 kHz. Every 16 ms, seven independent SpeexDSP echo filters
 use the same 256 speaker samples to estimate the echo at each microphone.
-Each filter has a 200 ms tail. Calibration and spatial processing follow
+Each filter has a 128 ms tail. Calibration and spatial processing follow
 cancellation, so discovery, tracking, live turns and their preroll agree.
 
 Microphone capture never waits for playback. An absent, inactive, stale

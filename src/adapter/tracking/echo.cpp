@@ -9,6 +9,9 @@
 
 static constexpr char endpoint[] = PATH_ROOT "/run/libreecho-audio/aec-reference.sock";
 static constexpr uint64_t freshness = 250000000; // Same 250 ms as stock waked.
+// The Dot queues roughly 80 ms of playback and capture. Eight partitions
+// leave room for reflections while keeping seven filters within one hop.
+static constexpr int tail_samples = 8*HOP;
 static_assert(RATE == LE_VOICE_AEC_RATE && RATE == LE_VOICE_REFERENCE_OUTPUT_RATE);
 
 Echo::~Echo()
@@ -20,7 +23,7 @@ Echo::~Echo()
 void Echo::start()
 {
     for (auto &filter : filters) {
-        if (le_voice_aec_init(&filter,HOP,LE_VOICE_AEC_DEFAULT_FILTER_SAMPLES)) {
+        if (le_voice_aec_init(&filter,HOP,tail_samples)) {
             fputs("micd: cannot initialise echo cancellation\n",stderr);
             return;
         }
