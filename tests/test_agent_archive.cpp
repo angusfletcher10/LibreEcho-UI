@@ -84,6 +84,18 @@ int main()
     ++entry.started;
     assert(save(entry,r));
     assert(!access(wave,R_OK) && !access(json,R_OK));
+    // Fail the descriptor replacement while the final hop is short. Recovery
+    // must never present padding as a complete recording after a second try.
+    const char *draft = "timeline.d/1001-1234-0.part";
+    assert(!rename(wave,"timeline.d/1001-1234-0.pcm"));
+    assert(!rename(json,"timeline.d/1001-1234-0.ready"));
+    assert(!truncate("timeline.d/1001-1234-0.pcm",44+1500));
+    assert(!mkdir(draft,0700));
+    recover();
+    assert(access(json,F_OK) && !rmdir(draft));
+    recover();
+    contains(json,"\"audio_status\":\"partial\"");
+    contains(json,"\"audio_frames\":512");
     // An interrupted audio write still has a durable descriptor. Keep its
     // valid samples, adjust the WAV and show that the copy is incomplete.
     assert(!rename(wave,"timeline.d/1001-1234-0.pcm"));

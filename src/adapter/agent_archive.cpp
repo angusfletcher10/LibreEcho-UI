@@ -247,6 +247,20 @@ static bool store(int dir, const char *name, const void *head, size_t first,
 
 static char body[128*1024];
 
+// Make the loss durable before changing the file length. A second recovery
+// must not mistake a padded final hop for a complete recording.
+static bool shorten(int dir, const Name &key, char *tail, unsigned available, unsigned rendered)
+{
+    size_t prefix = (size_t)(tail-body);
+    int size = snprintf(tail,sizeof(body)-prefix,
+        ",\"audio_frames\":%u,\"rendered_frames\":%u,\"audio_status\":\"%s\"}\n",
+        available,rendered<available ? rendered : available,available ? "partial" : "failed");
+    auto part = key.file(".part");
+    return size>0 && (size_t)size<sizeof(body)-prefix &&
+        store(dir,part.text,body,prefix+(size_t)size) &&
+        !renameat(dir,part.text,dir,key.file(".ready").text) && !fsync(dir);
+}
+
 // A durable .ready descriptor precedes the first audio byte. If we lost
 // power during a write, keep complete PCM periods, round the final period
 // up with silence and mark the clip as incomplete. Never replace a .wav.
@@ -269,38 +283,29 @@ static bool repair(int dir, const Name &key)
     if (!frames && !key.exists(dir,".pcm")) return key.publish(dir);
     auto pcm = key.file(".pcm");
     int file = openat(dir,pcm.text,O_RDWR|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
-    unsigned available = 0;
     if (file>=0) {
         if (fstat(file,&st) || !owned(st) || st.st_size<0 || st.st_size>44+4*(off_t)frames) {
             close(file);
             return false;
         }
-        if (st.st_size==44+4*(off_t)frames && frames) {
-            bool ok = !fsync(file);
-            close(file);
-            return ok && key.publish(dir);
-        }
         if (st.st_size>44) {
             constexpr unsigned period = 4*LISTENER_HOP;
-            available = ((unsigned)st.st_size-44+period-1)/period*LISTENER_HOP;
+            unsigned available = ((unsigned)st.st_size-44+period-1)/period*LISTENER_HOP;
             uint32_t bytes = 4*available, riff = bytes+36;
-            bool ok = !ftruncate(file,44+bytes) && pwrite(file,&riff,4,4)==4 &&
-                pwrite(file,&bytes,4,40)==4 && !fsync(file);
+            // Repeat header repair even if a crash left exactly the new
+            // number of frames on disk with the old RIFF lengths.
+            bool ok = (st.st_size==44+4*(off_t)frames ||
+                       shorten(dir,key,tail,available,rendered)) &&
+                pwrite(file,&riff,4,4)==4 && pwrite(file,&bytes,4,40)==4 &&
+                !ftruncate(file,44+bytes) && !fsync(file);
             close(file);
-            if (!ok) return false;
+            return ok && key.publish(dir);
         } else {
             close(file);
             if (unlinkat(dir,pcm.text,0)) return false; // No audio samples.
         }
     } else if (errno!=ENOENT) return false;
-    size_t prefix = (size_t)(tail-body);
-    int size = snprintf(tail,sizeof(body)-prefix,
-        ",\"audio_frames\":%u,\"rendered_frames\":%u,\"audio_status\":\"%s\"}\n",
-        available,rendered<available ? rendered : available,available ? "partial" : "failed");
-    auto part = key.file(".part");
-    return size>0 && (size_t)size<sizeof(body)-prefix &&
-        store(dir,part.text,body,prefix+(size_t)size) &&
-        !renameat(dir,part.text,dir,ready.text) && !fsync(dir) && key.publish(dir);
+    return shorten(dir,key,tail,0,0) && key.publish(dir);
 }
 
 static void recover(int dir)
