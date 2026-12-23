@@ -337,7 +337,9 @@ function updateTextScroll() {
 function messageCue(c,m) {
   if (!c?.capture_id || !Number.isSafeInteger(c.emitted_sample)) return null;
   const input=m.role==='user', key=input?'uplink':'speaker';
-  const ms=Math.max(0,m.receivedMs-(input?2500:150));
+  const batch=Math.max(c.ready_ms??0,c.media?.batch_ms??0);
+  const ms=input && m.id===0 && m.receivedMs<=batch+2500 ? 0 :
+    Math.max(0,m.receivedMs-(input?2500:150));
   const target=Math.floor((c.emitted_sample+ms*16-first)/hop);
   if (target<oldest()) return null;
   // The call flag trails the wake emission by a few hops. The mixer can
@@ -621,6 +623,11 @@ function showCall(n,frame) {
   const stale=inCall && (n-frame.observed)*step>1.5;
   const status=$('callState');
   $('callPanel').hidden=!c && !inCall;
+  if ($('liveEvents')?.open && typeof window!=='undefined' && window.dispatchEvent) {
+    const item=conversations.get(callId(owner));
+    window.dispatchEvent(new CustomEvent('dot:call',{detail:{summary:c,rows:item?.rows??[],
+      through:following?elapsed:Infinity}}));
+  }
   const failed=c?.reason && !['button','standby','stop','timeout'].includes(c.reason);
   status.dataset.kind=failed?'error':inCall?'active':'';
   if (!inCall && !c) {
@@ -732,7 +739,8 @@ function ingest(meta, samples) {
     $('playAudio').disabled=false;
     $('capture').hidden=false;
     status(casting?'Demo input':'USB connected',casting?'demo':'ready');
-    controlState(!casting,casting?'Demo · No device controls':'Using defaults');
+    if (casting) controlState(false,'Demo · No device controls');
+    else if (connection) sendControls(true);
   }
   if (end>=180) retryCount=0;
 }
@@ -755,44 +763,69 @@ export function callInput(frame) {
   return deg((frame.call-1)*10)+' · '+mode;
 }
 
-let controlRequest, renewControls;
+let controlRequest, renewControls, changeQueued=false;
+const micOption=id=>Number($(id).querySelector('input:checked').value);
+function selectDefaults() {
+  for (const id of ['wakeMic','actionMic']) $(id).querySelector('input[value="0"]').checked=true;
+}
 function controlState(enabled, label) {
   if (typeof document==='undefined' || !$('wakeMic')) return;
   $('actionMic').disabled=$('wakeMic').disabled=!enabled;
-  $('micReset').disabled=!enabled || !Number($('actionMic').value) && !Number($('wakeMic').value);
+  $('micReset').disabled=!enabled || !micOption('actionMic') && !micOption('wakeMic');
   $('debugState').textContent=label;
 }
 function clearControls() {
   clearTimeout(renewControls);
   controlRequest?.abort();
   controlRequest=null;
+  changeQueued=false;
   if (typeof document==='undefined' || !$('wakeMic')) return;
-  $('actionMic').value=$('wakeMic').value='0';
+  selectDefaults();
   controlState(false,'Waiting for USB');
 }
-async function sendControls() {
+async function sendControls(read=false) {
   if (casting || !connection || !end || stopped) return;
-  const wake=Number($('wakeMic').value), action=Number($('actionMic').value);
+  const check=read===true;
   clearTimeout(renewControls);
-  controlRequest?.abort();
+  if (controlRequest) {
+    if (!check) changeQueued=true;
+    return;
+  }
+  const wake=micOption('wakeMic'), action=micOption('actionMic');
+  if (!check) controlState(true,'Applying…');
   const req=controlRequest=new AbortController();
-  const guard=setTimeout(()=>req.abort(),3000);
+  const guard=setTimeout(()=>req.abort(),7000);
   try {
-    const res=await fetch('/debug',{method:'POST',signal:req.signal,
-      headers:{...callHeaders,'Content-Type':'application/json'},body:JSON.stringify({wake,action})});
+    const res=await fetch(check?'/settings':'/debug',{method:'POST',signal:req.signal,
+      headers:{...callHeaders,'Content-Type':'application/json'},
+      body:check?undefined:JSON.stringify({wake,action})});
     if (!res.ok) throw Error();
     const applied=await res.json();
-    if (controlRequest!==req) return;
-    if (wake!==applied.wake || action!==applied.action) throw Error();
-    controlState(true,wake||action?'Live override':'Using defaults');
-    if (wake||action) renewControls=setTimeout(sendControls,4000);
+    if (controlRequest!==req || changeQueued) return;
+    if (check) {
+      if (![0,1,2].includes(applied.wake)||![0,1].includes(applied.action)) throw Error();
+      $('wakeMic').querySelector('input[value="'+applied.wake+'"]').checked=true;
+      $('actionMic').querySelector('input[value="'+applied.action+'"]').checked=true;
+    } else if (wake!==applied.wake || action!==applied.action) throw Error();
+    if (applied.wake || applied.action) {
+      controlState(true,check?'Temporary override on Dot':'Live override');
+      // A newly opened tab may observe another tab's settings, but
+      // cannot keep that tab's override alive.
+      renewControls=setTimeout(()=>sendControls(check),4000);
+    } else controlState(true,'Using defaults');
   } catch {
-    if (controlRequest!==req) return;
-    clearControls();
-    controlState(true,'Unavailable · Previous settings expire in 12 s');
+    if (controlRequest!==req || changeQueued) return;
+    controlState(!check,'Settings unavailable · Checking again…');
+    renewControls=setTimeout(()=>sendControls(true),5000);
   } finally {
     clearTimeout(guard);
-    if (controlRequest===req) controlRequest=null;
+    if (controlRequest===req) {
+      controlRequest=null;
+      if (changeQueued) {
+        changeQueued=false;
+        sendControls();
+      }
+    }
   }
 }
 function unsubscribe() {
@@ -846,6 +879,7 @@ function reset() {
   $('messages').activeCue=null;
   $('callPanel').hidden=true;
   $('callNote').textContent='';
+  if (typeof window!=='undefined' && window.dispatchEvent) window.dispatchEvent(new Event('dot:reset'));
   fillPicker();
   live=true;
   if (typeof active==='number') active='discovery';
@@ -885,7 +919,7 @@ async function connect() {
     casting=response.headers.get('X-Input')==='demo';
     $('refreshCalls').disabled=casting;
     if (!casting) refreshCalls();
-    $('device').textContent=casting?'Synthetic room':'Echo Dot  ·  2nd gen';
+    $('status').title=casting?'Synthetic room':'Echo Dot · 2nd gen';
     const reader=response.body.getReader();
     const decoder=new TextDecoder();
     let tail=new Uint8Array(0);
@@ -1337,7 +1371,7 @@ function bindControls() {
   $('back5').onclick=()=>skip(-5);
   $('wakeMic').onchange=$('actionMic').onchange=sendControls;
   $('micReset').onclick=()=>{
-    $('actionMic').value=$('wakeMic').value='0';
+    selectDefaults();
     sendControls();
   };
   $('powerButton').onclick=()=>{if(stopped||connection||retryTimer)disconnect();else{retryCount=0;connect()}};
@@ -1364,7 +1398,7 @@ function bindControls() {
   $('mixes').onclick=()=>{tab='mixes';draw()};
   $('mics').onclick=()=>{tab='mics';draw()};
   window.addEventListener('keydown',e=>{
-    if (gesture || $('info').open || $('replace').open || ['INPUT','SELECT','SUMMARY'].includes(e.target.tagName) ||
+    if ($('liveView').hidden || e.target.closest?.('#views,#callDebug') || gesture || $('info').open || $('replace').open || ['INPUT','SELECT','SUMMARY'].includes(e.target.tagName) ||
         e.target.closest?.('#callPanel') || e.ctrlKey||e.metaKey||e.altKey) return;
     if(e.code==='Space') {if(!e.repeat) togglePlay()}
     else if(e.code==='ArrowLeft') e.shiftKey?skip(-5):stepBy(-1);
@@ -1379,6 +1413,12 @@ function bindControls() {
     else if(e.code==='End') seek(end);
     else return;
     e.preventDefault();
+  });
+  window.addEventListener('dot:library',()=>{
+    if (listening && !live) pauseAt(playhead());
+    else { listening=false; updatePlay(); }
+    playRequest++;
+    stopAudio();
   });
   window.addEventListener('pagehide',disconnect);
 }
@@ -2094,7 +2134,7 @@ function draw() {
 }
 let lastDraw=0;
 function paint(ms) {
-  if (ms-lastDraw>(listening&&(loop||zoomSpan)?32:65)) {draw();lastDraw=ms}
+  if (!$('liveView').hidden && ms-lastDraw>(listening&&(loop||zoomSpan)?32:65)) {draw();lastDraw=ms}
   requestAnimationFrame(paint);
 }
 if (typeof document!=='undefined') {

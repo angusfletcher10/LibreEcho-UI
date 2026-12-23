@@ -55,6 +55,11 @@ def conversation(row):
             if type(row.get(key)) is not int or not 0 <= row[key] <= limit:
                 raise ValueError('Invalid conversation counter')
             result[key] = row[key]
+    for key, limit in (('events', 1536), ('events_dropped', 2**32-1)):
+        if key in row:
+            if type(row[key]) is not int or not 0 <= row[key] <= limit:
+                raise ValueError('Invalid event count')
+            result[key] = row[key]
     media = row.get('media')
     if media is not None:
         if not isinstance(media, dict) or any(type(media.get(k)) is not int or
@@ -80,11 +85,12 @@ def transcript_key(body):
     return dict(body, capture_id=int(capture_id(body['capture_id'])))
 
 
-def transcript_page(key):
+def transcript_page(key, events=False):
     # Calls have independent timelines. An expired ID must never read the
     # current call, even when the client is still paging an earlier call.
     with ExitStack() as stack:
-        sock = open_stream(stack, AGENT_SOCKET, 'conversation_transcript', key)
+        args = dict(key, events=True) if events else key
+        sock = open_stream(stack, AGENT_SOCKET, 'conversation_transcript', args)
         sock.settimeout(.6)
         reply = json.loads(stack.enter_context(sock.makefile('rb')).readline(4096))
     if not reply['ok']:
@@ -93,20 +99,34 @@ def transcript_page(key):
     identity = dict(key, capture_id=str(key['capture_id']))
     if any(page.get(k) != v for k, v in identity.items()):
         raise ValueError('Transcript clock mismatch')
-    count, end, rows = page.get('count'), page.get('next'), page.get('deltas')
+    field = 'events' if events else 'deltas'
+    count, end, rows = page.get('count'), page.get('next'), page.get(field)
     if (type(count) is not int or type(end) is not int or
             not key['cursor'] <= end <= count <= 1536 or
             not isinstance(rows, list) or len(rows) != end-key['cursor'] or
             len(rows)>48 or (not rows and end<count)):
         raise ValueError('Invalid transcript page')
+    validate_rows(rows, events)
+    return dict(identity, next=end, count=count, **{field: rows})
+
+
+def validate_rows(rows, events=False):
+    if not isinstance(rows, list) or len(rows)>1536:
+        raise ValueError('Bad timeline')
     for row in rows:
+        if events:
+            if (not isinstance(row, list) or len(row) != 3 or
+                    type(row[0]) is not int or not 0 <= row[0] <= 125000 or
+                    not isinstance(row[1], str) or not re.fullmatch('[a-z][a-z0-9_.]{0,55}', row[1]) or
+                    type(row[2]) is not int or not -1 <= row[2] < 2**31):
+                raise ValueError('Bad event')
+            continue
         if (not isinstance(row, list) or len(row) != 5 or row[0] not in ('U', 'A') or
                 any(type(t) is not int for t in row[1:4]) or
                 not (0 <= row[1] <= row[2] < 2**31 or row[1] == row[2] == -1) or
                 not 0 <= row[3] <= 125000 or not isinstance(row[4], str) or
                 not 0 < len(row[4].encode('utf-8')) <= 1007):
             raise ValueError('Invalid transcript fragment')
-    return dict(identity, next=end, count=count, deltas=rows)
 
 
 def current_conversation():
@@ -181,6 +201,16 @@ def debug_settings(body):
             type(body['action']) is not int or body['action'] not in (0, 1)):
         raise ValueError('Invalid call controls')
     return dict(wake=body['wake'], action=body['action'])
+
+
+def read_debug():
+    with ExitStack() as stack:
+        sock = open_stream(stack, device_path(), 'call_settings')
+        sock.settimeout(.6)
+        result = stack.enter_context(sock.makefile('rb')).read(2)
+        if len(result) != 2:
+            raise ValueError('Call controls unavailable')
+        return debug_settings(dict(wake=result[0], action=result[1]))
 
 
 def set_debug(settings):

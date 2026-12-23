@@ -152,6 +152,48 @@ class Monitor(unittest.TestCase):
         subprocess.run(['node', '--input-type=module'], input=app+checks, text=True,
                        cwd=Path(__file__).parent, check=True, timeout=10)
 
+    def test_controls_order_and_read_only_on_reconnect(self):
+        self.run_monitor(r"""
+import assert from 'node:assert/strict';
+const inputs={wakeMic:{value:'0'},actionMic:{value:'0'}};
+const fields={wakeMic:{},actionMic:{},micReset:{},debugState:{}};
+for (const id of Object.keys(inputs)) {
+  fields[id].querySelector=s=>{
+    if(s.includes('value=')) inputs[id].value=s.match(/\d+/)[0];
+    return inputs[id];
+  };
+}
+globalThis.document={getElementById:id=>fields[id]};
+connection=new AbortController();
+end=1;
+const paths=[], calls=[];
+let release;
+globalThis.fetch=async (path,req)=>{
+  paths.push(path);
+  if(path==='/settings') return {ok:true,json:async()=>({wake:1,action:0})};
+  const body=JSON.parse(req.body);
+  calls.push(body);
+  if(calls.length===1) await new Promise(resolve=>release=resolve);
+  return {ok:true,json:async()=>body};
+};
+await sendControls(true);
+assert.deepEqual(paths,['/settings']);
+assert.equal(inputs.wakeMic.value,'1');
+assert.equal(fields.debugState.textContent,'Temporary override on Dot');
+inputs.wakeMic.value='2';
+const pending=sendControls();
+selectDefaults();
+await sendControls();
+assert.equal(calls.length,1);
+release();
+await pending;
+await new Promise(setImmediate);
+assert.deepEqual(calls,[{wake:2,action:0},{wake:0,action:0}]);
+assert.equal(fields.debugState.textContent,'Using defaults');
+clearControls();
+assert(fields.wakeMic.disabled && fields.actionMic.disabled);
+""")
+
     def test_interleaved_transcript_and_replay(self):
         self.run_monitor(r"""
 import assert from 'node:assert/strict';
@@ -845,7 +887,8 @@ import assert from 'node:assert/strict';
 // a canvas, USB connection or speaker.
 const controls=new Map();
 globalThis.document={getElementById(id){
-  if (!controls.has(id)) controls.set(id,{classList:{add(){},remove(){}},lastElementChild:{}});
+  if (!controls.has(id)) controls.set(id,{classList:{add(){},remove(){}},lastElementChild:{},
+    querySelector:()=>({value:'0'})});
   return controls.get(id);
 }};
 draw=()=>{};

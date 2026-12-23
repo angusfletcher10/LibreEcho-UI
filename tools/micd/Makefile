@@ -39,7 +39,7 @@ $(DIR)/wake-replay: eval/replay.cpp $(WAKE) $(EARS) $(WAKE_HEADERS) $(HEADERS)
 	$(CXX) $(CXXFLAGS) $(CXXWARN) -I$(ORT_INCLUDE) eval/replay.cpp $(WAKE) $(EARS) $(LDFLAGS) -pthread -ldl -lm -o $@
 
 test:
-	cd ../.. && python3 -B -m unittest tools.test_micd tools.micd.monitor.test_monitor -v
+	cd ../.. && python3 -B -m unittest tools.test_micd tools.micd.monitor.test_monitor tools.micd.monitor.test_archive -v
 
 ORT_LIB ?= build/ort/lib/libonnxruntime.dylib
 evaluate: wake-replay
