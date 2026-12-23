@@ -256,6 +256,28 @@ struct BlockedCall {
     size_t padding;
     int16_t audio[5*960*2]{};
     size_t bytes = 0;
+    Media report{};
+    int fragments = 0;
+
+    void collect() {
+        const char *expected[] = {"red"," red","Blue."};
+        for (;;) {
+            unsigned char packet[sizeof(Delta)+1];
+            ssize_t n = recv(control,packet,sizeof(packet),MSG_DONTWAIT);
+            if (n<0 && errno==EINTR) continue;
+            if (n<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) return;
+            if (n==(ssize_t)sizeof(report)) {
+                memcpy(&report,packet,sizeof(report));
+                continue;
+            }
+            Delta delta;
+            assert(n==(ssize_t)sizeof(delta) && fragments<3);
+            memcpy(&delta,packet,sizeof(delta));
+            assert(delta.role==(fragments==2 ? 'A' : 'U'));
+            assert(!strcmp(delta.text,expected[fragments++]));
+            assert(delta.start_ms>=0 && delta.start_ms<delta.end_ms);
+        }
+    }
 };
 
 static void *resume_call(void *arg)
@@ -309,9 +331,15 @@ static void *resume_call(void *arg)
     for (int i=0;i<150 && packets<BATCH+1;++i) poll(nullptr,0,5);
     assert(packets==BATCH+1);
 
-    // The echo crosses the peer asynchronously. The fifth packet must
-    // arrive while the reader is still blocked for a continuous burst.
-    poll(nullptr,0,50);
+    // The echo crosses the peer asynchronously. Wait for the receiver's
+    // own counter while the reader is blocked. Sending is not receipt.
+    pollfd feedback{test.control,POLLIN,0};
+    const auto deadline = ring_now()+800;
+    while (test.report.received<5 && ring_now()<deadline) {
+        test.collect();
+        if (test.report.received<5) poll(&feedback,1,50);
+    }
+    assert(test.report.received==5);
     while (test.padding) {
         char data[4096];
         size_t n = test.padding<sizeof(data) ? test.padding : sizeof(data);
@@ -369,25 +397,9 @@ int main(int argc,char **argv)
     assert(read(pair[1],&status,1)==1 && status=='I');
     assert(packets==BATCH+1 && call.state.started && call.state.resumed && call.state.paused);
     assert(call.bus.stalls>0 && !call.bus.write_errors);
-    const char *expected[] = {"red"," red","Blue."};
-    int fragments = 0;
-    Media report;
-    for (;;) {
-        unsigned char packet[sizeof(Delta)+1];
-        ssize_t n = recv(reports[1],packet,sizeof(packet),MSG_DONTWAIT);
-        if (n<0) break;
-        if (n==(ssize_t)sizeof(report)) {
-            memcpy(&report,packet,sizeof(report));
-            continue;
-        }
-        Delta delta;
-        assert(n==(ssize_t)sizeof(delta) && fragments<3);
-        memcpy(&delta,packet,sizeof(delta));
-        assert(delta.role==(fragments==2 ? 'A' : 'U'));
-        assert(!strcmp(delta.text,expected[fragments++]));
-        assert(delta.start_ms>=0 && delta.start_ms<delta.end_ms);
-    }
-    assert(fragments==3 && report.tag=='M' && report.dropped==1);
+    test.collect();
+    const Media &report = test.report;
+    assert(test.fragments==3 && report.tag=='M' && report.dropped==1);
     assert(report.sent==BATCH+1 && report.received==5 && !report.lost);
     fprintf(stderr,"startup: %u ms prepared, %u ms delivered, %u ms from track open (including grant wait)\n",
             report.prepared_ms,report.batch_ms,report.batch_send_ms);
