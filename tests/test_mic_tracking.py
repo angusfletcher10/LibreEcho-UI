@@ -114,6 +114,31 @@ def check_call_controls(tracker, stream, pipe, capture, end):
     changed = False
     for button in (False, True):
         trigger = dict(button=True) if button else dict(azimuth=350)
+        # Set the override before the wake. Compare the buffered samples
+        # against the matching live lanes, including Discovery's lookahead.
+        with request(tracker, 'call_debug', wake=2, action=1) as reply:
+            assert reply.read() == bytes([1])
+        recent = []
+        for j in range(4):
+            pipe.sendall(blocks[j*n*27:(j+1)*n*27])
+            recent.append(stream.read(3128))
+            end += n
+        start = end-3*n
+        buffered = (b''.join(row[568:1080] for row in recent[2:]) if button else
+                    b''.join(row[56:568] for row in recent[1:]))
+        assert any(buffered)
+        with request(tracker, 'subscribe_turn', capture_id=capture, first=start,
+                     **trigger, call=True) as prior:
+            assert prior.read(len(buffered)) == buffered
+            for j in range(2):
+                pipe.sendall(blocks[j*n*27:(j+1)*n*27])
+                packet = stream.read(3128)
+                if button or j:
+                    assert prior.read(2*n) == (packet[568:1080] if button else recent[-1][56:568])
+                recent.append(packet)
+                end += n
+        with request(tracker, 'call_debug', wake=0, action=0) as reply:
+            assert reply.read() == bytes([1])
         with request(tracker, 'subscribe_turn', capture_id=capture, first=end-n,
                      **trigger, call=True) as turn:
             assert len(turn.read(2*n)) == 2*n

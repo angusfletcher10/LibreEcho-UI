@@ -186,7 +186,7 @@ static int source_slot(const Listener *block, int id)
 
 /* Queue [first,end) and live audio on one connection. A delayed wake
  * cannot open capture or claim samples on a replacement sample clock. */
-static int turn(Peer *p, const Ears &ears, const char *args)
+static int turn(Peer *p, const Ears &ears, const char *args, const CallSettings &settings)
 {
     uint64_t capture, first, angle = 0, end = ears.end();
     if (!end || !take(&args,"\"capture_id\":") || !number(&args,&capture) ||
@@ -206,13 +206,20 @@ static int turn(Peer *p, const Ears &ears, const char *args)
     if (button) {
         p->mode = BUTTON;
         if (call) p->call = CALL_CENTER;
+        if (call && settings.action==CALL_DISCOVERY && count) {
+            // The last buffered hop is the next live Discovery output.
+            p->used -= HOP*sizeof(int16_t);
+            p->primed = true;
+            return ears.discovery_history(first,p->data.data());
+        }
         return ears.center_history(first,p->data.data());
     }
-    if (count && ears.history(end,count,(int)angle,p->data.data()) != count) return -1;
     p->focus = ears.focus((int)angle,true);
     if (!p->focus) return -1;
     if (call) p->call = 1 + ((angle+5)/10)%36;
     p->mode = TURN;
+    if (call && settings.wake==CALL_MIDDLE) return ears.center_history(first,p->data.data());
+    if (count && ears.history(end,count,(int)angle,p->data.data()) != count) return -1;
     return 0;
 }
 
@@ -241,7 +248,8 @@ static int handshake(Peer *p, const Ears &ears, const Listener *latest, Beam &be
         p->mode = MONO;
 #endif
     } else if (take(&s,"subscribe_turn\",\"args\":{")) {
-        return turn(p,ears,s);
+        if (settings.expires && now_ms()>=settings.expires) settings = {};
+        return turn(p,ears,s,settings);
     } else if (take(&s,"subscribe_detector\",\"args\":{")) {
         if (!ears.capture_id()) return -1;
         p->mode = LISTENER;

@@ -23,6 +23,8 @@ public:
     int history(uint64_t end, int samples, int angle, void *out) const;
     /* Action starts at the press, using the same centre mic as live packets. */
     int center_history(uint64_t first, uint8_t *out) const;
+    // Discovery trails capture by one hop. Copy only fully rendered hops.
+    int discovery_history(uint64_t first, uint8_t *out) const;
     /* A beam of its own for one subscriber, starting from the discovery
      * beam's noise model. Null for an angle outside 0..359. */
     std::unique_ptr<Spatial> focus(int angle, bool follow) const;
@@ -35,6 +37,7 @@ private:
     /* The raw API needs all nine packed lanes. Steered preroll needs
      * only the seven microphone samples used by the live beams. */
     std::vector<int16_t> clean;
+    std::vector<int16_t> discovered;
     Mic mics[MICS];
     int count, center = 0;
     uint64_t next = 0, capture = 0;
