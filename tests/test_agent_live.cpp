@@ -118,6 +118,19 @@ int main(int argc, char **argv)
     snprintf(too_long,sizeof(too_long),
              "{\"type\":\"session.output_transcript.delta\",\"delta\":\"%01100d\"}",1);
     assert(conversation.event(too_long,47004,&delta) && !delta.text[0]);
+    // Binary Live events can contain invalid UTF-8. Lose only the bad
+    // fragment, keeping the speaker notification and the next valid text.
+    const char *invalid[] = {"\x80", "\xc0\xaf", "\xe2\x82", "\xed\xa0\x80",
+                             "\xf4\x90\x80\x80", "\xf0\x80\x80\x80", "\xc2!"};
+    for (const char *bytes : invalid) {
+        snprintf(too_long,sizeof(too_long),
+                 "{\"type\":\"session.input_transcript.delta\",\"delta\":\"go%s\"}",bytes);
+        assert(conversation.event(too_long,47005,&delta));
+        assert(delta.role=='U' && !delta.text[0]);
+    }
+    assert(conversation.event(R"({"type":"session.output_transcript.delta","delta":"é日🎧"})",
+                              47006,&delta));
+    assert(delta.role=='A' && !strcmp(delta.text,"é日🎧"));
 
     char path[] = "agent-key-XXXXXX", key[32];
     int fd = mkstemp(path);
