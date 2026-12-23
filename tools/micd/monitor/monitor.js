@@ -487,6 +487,7 @@ function showMedia(c,frame) {
   if (!m) return;
   const warnings=[];
   if (m.skipped_ms) warnings.push(m.skipped_ms+' ms skipped');
+  if (m.padded_ms) warnings.push(m.padded_ms+' ms filled');
   if (m.fifo_empty) warnings.push('Pipe empty ×'+m.fifo_empty);
   if (m.lost) warnings.push(m.lost+' packet'+(m.lost===1?'':'s')+' lost');
   if (m.limited) warnings.push('Mic at full scale');
@@ -507,6 +508,7 @@ function showMedia(c,frame) {
     ['Play queue / peak',m.queued_ms+' / '+m.peak_ms+' ms'],
     ['Last pipe depth',displayMs(m.fifo_ms)],['Min before write',displayMs(m.low_ms)],
     ['Empty before write',m.fifo_empty??'—'],['Write retries',m.stalls],
+    ['Gap fill',displayMs(m.padded_ms)],['Silence removed',displayMs(m.trimmed_ms)],
     ['Playback skipped',displayMs(m.skipped_ms)],['Mic RMS',decibels(m.mic_rms)],
     ['Mic peak',decibels(m.mic_peak)],['Full-scale samples',m.limited],
     ['Echo delay',frame?.aec_delay>=0?displayMs(Math.round(frame.aec_delay/16)):'—']

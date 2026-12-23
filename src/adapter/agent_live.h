@@ -45,6 +45,7 @@ struct Media {
     uint32_t fifo_empty = 0, low_ms = 0;
     uint32_t prepared_ms = 0;
     int32_t ice_ms = -1;
+    uint32_t padded_ms = 0, trimmed_ms = 0;
 };
 static_assert(sizeof(Media)<sizeof(Delta));
 

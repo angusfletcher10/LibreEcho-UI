@@ -20,6 +20,7 @@ extern "C" {
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 namespace {
@@ -30,15 +31,61 @@ constexpr int OUTPUT_RATE = CLOCK_RATE;
 constexpr int EVENT_MAX = 32768;
 std::atomic<bool> gathered{false}, failed{false};
 
+constexpr int PERIOD_BYTES = 2048*4;
+constexpr int WARM_BYTES = 140*(OUTPUT_RATE/1000)*4;
+
+// Only the playback writer changes this state. The renderer can already
+// have a complete period in flight when the FIFO gets low. Let an
+// arriving packet interrupt one short wait before inserting any silence.
+struct SpeakerGap {
+    static constexpr int RAMP = OUTPUT_RATE/500;
+    static constexpr int GRACE_MS = 8;
+    int last = 0;
+    int64_t low_since = -1;
+    bool padding = false;
+
+    bool due(int depth, int64_t now) {
+        if (depth>=PERIOD_BYTES) {
+            low_since = -1;
+            return false;
+        }
+        if (low_since<0) low_since = now;
+        return !depth || padding || now-low_since>=GRACE_MS;
+    }
+
+    bool render(int16_t *pcm, int n, bool pad, int depth, unsigned extra) {
+        low_since = -1;
+        // Reclaim time only from digital silence after a delayed burst
+        // has restored the normal reserve. Keep quiet speech intact.
+        if (!pad && extra>=(unsigned)n && depth>=WARM_BYTES) {
+            int i = 0;
+            while (i<n && pcm[i]>=-1 && pcm[i]<=1) ++i;
+            if (i==n) return false;
+        }
+        if (pad) {
+            memset(pcm,0,(size_t)n*sizeof(*pcm));
+            for (int i=0;i<RAMP && i<n;++i) pcm[i] = (int16_t)(last*(RAMP-i)/RAMP);
+        } else if (padding) {
+            for (int i=0;i<RAMP && i<n;++i) pcm[i] = (int16_t)(pcm[i]*i/RAMP);
+        }
+        padding = pad;
+        last = pcm[n-1];
+        return true;
+    }
+};
+
 // The system FIFO can take over a second to start draining. Its writer
 // must never hold the microphone, event channel or packet receive loop.
 class Playback {
     static constexpr int BLOCK = OUTPUT_RATE/50, CAP = 16*BLOCK;
+    SpeakerGap gap;
     int16_t samples[CAP]{};
     int head = 0, count = 0;
     int peak = 0;
     uint32_t skipped = 0, stalls = 0, primed = 0, fifo_ms = 0;
     uint32_t fifo_empty = 0, low_ms = UINT32_MAX;
+    uint32_t padded = 0, trimmed = 0;
+    bool metered = false;
     int64_t first_write = 0;
     bool closing = false, writing = false, started = false;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -62,17 +109,48 @@ class Playback {
             if (done) break;
             int queued = 0;
             if (ioctl(fd,FIONREAD,&queued)) break;
-            if (queued<=13*(int)sizeof(silence) &&
-                write(fd,silence,sizeof(silence))<0 && errno!=EAGAIN && errno!=EINTR) break;
+            // Some hosts always return zero on a FIFO writer. Only guard
+            // a bus that has actually held two full render periods.
+            if (queued>=2*PERIOD_BYTES) metered = true;
+            if (queued<=WARM_BYTES-(int)sizeof(silence)) {
+                ssize_t n = write(fd,silence,sizeof(silence));
+                if (n<0 && errno!=EAGAIN && errno!=EINTR) break;
 #ifdef __APPLE__
-            // Darwin reports zero queued bytes on a FIFO writer.
-            break;
+                // Darwin reports zero queued bytes on a FIFO writer.
+                break;
+#else
+                // Fill complete periods before the renderer wakes. Once
+                // primed, sleep until more silence can fit.
+                if (n>0) continue;
 #endif
+            }
             poll(nullptr,0,5);
         }
         // Keep the same writer open across the handoff to the audio bus.
         bus->fd = fd;
         bus->opened = 1;
+    }
+
+    // The Dot closes PCM on a short read. Keep one complete period ready
+    // if packets stop coming, without making every call wait for a larger
+    // jitter buffer. Called with the queue lock held by the writer only.
+    bool needs_padding() {
+        while (!closing && (!started || !count)) {
+            int depth = 0;
+            if (!metered || !first_write || ioctl(bus->fd,FIONREAD,&depth)) {
+                pthread_cond_wait(&changed,&lock);
+                continue;
+            }
+            if (gap.due(depth,ring_now())) return true;
+            timespec until{};
+            clock_gettime(CLOCK_REALTIME,&until);
+            if ((until.tv_nsec+=SpeakerGap::GRACE_MS*1000000)>=1000000000) {
+                ++until.tv_sec;
+                until.tv_nsec -= 1000000000;
+            }
+            pthread_cond_timedwait(&changed,&lock,&until);
+        }
+        return false;
     }
 
     void write_loop() {
@@ -81,21 +159,30 @@ class Playback {
         for (;;) {
             pthread_mutex_lock(&lock);
             writing = false;
-            while (!closing && (!started || !count)) pthread_cond_wait(&changed,&lock);
-            int n = count<BLOCK ? count : BLOCK;
-            for (int i=0;i<n;++i) pcm[i] = samples[(head+i)%CAP];
-            head = (head+n)%CAP;
-            count -= n;
-            writing = n>0;
+            bool pad = needs_padding();
+            int n = pad ? BLOCK/2 : (count<BLOCK ? count : BLOCK);
+            if (!pad) {
+                for (int i=0;i<n;++i) pcm[i] = samples[(head+i)%CAP];
+                head = (head+n)%CAP;
+                count -= n;
+            }
+            writing = n>0 && !pad;
             pthread_mutex_unlock(&lock);
             if (!n) return;
             int prior = -1;
             if (bus->opened) (void)ioctl(bus->fd,FIONREAD,&prior);
+            if (!gap.render(pcm,n,pad,prior,padded-trimmed)) {
+                pthread_mutex_lock(&lock);
+                trimmed += n;
+                pthread_mutex_unlock(&lock);
+                continue;
+            }
             int rc = le_live_audio_out_write(bus,pcm,n,OUTPUT_RATE);
             int bytes = 0;
             if (bus->opened) (void)ioctl(bus->fd,FIONREAD,&bytes);
             pthread_mutex_lock(&lock);
             stalls = bus->stalls;
+            if (!rc && pad) padded += n;
             if (prior>=0) {
                 uint32_t depth = (uint32_t)prior/(4*CLOCK_RATE/1000);
                 if (depth<low_ms) low_ms = depth;
@@ -123,7 +210,7 @@ public:
         // The peer sends Opus silence while the cold FIFO is still waking.
         // warm() is already supplying silence. Retain just one packet of
         // digital zero (including one LSB of decoder rounding). After any
-        // other sample, queue every packet unchanged, including pauses.
+        // other sample, let the writer handle pauses and gap recovery.
         if (!started) {
             for (int i=0;i<n;++i)
                 if (pcm[i]>1 || pcm[i]<-1) { started = true; break; }
@@ -150,6 +237,8 @@ public:
         media.peak_ms = peak/(OUTPUT_RATE/1000);
         media.skipped_ms = skipped/(OUTPUT_RATE/1000);
         media.primed_ms = primed/(OUTPUT_RATE/1000);
+        media.padded_ms = padded/(OUTPUT_RATE/1000);
+        media.trimmed_ms = trimmed/(OUTPUT_RATE/1000);
         media.fifo_ms = fifo_ms;
         media.fifo_empty = fifo_empty;
         media.low_ms = low_ms==UINT32_MAX ? 0 : low_ms;

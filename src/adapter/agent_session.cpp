@@ -171,8 +171,10 @@ public:
             unsigned char packet[sizeof(live::Delta)+1];
             ssize_t n = recv(reports,packet,sizeof(packet),MSG_DONTWAIT);
             if (n<=0) break;
-            // The previous R-only worker sent the same fixed prefix.
-            if (n==(ssize_t)sizeof(live::Media) || n==(ssize_t)offsetof(live::Media,prepared_ms)) {
+            // Older workers sent the same fixed prefix.
+            if (n==(ssize_t)sizeof(live::Media) ||
+                n==(ssize_t)offsetof(live::Media,padded_ms) ||
+                n==(ssize_t)offsetof(live::Media,prepared_ms)) {
                 live::Media m;
                 memcpy(&m,packet,(size_t)n);
                 if (m.tag!='M') continue;
@@ -561,12 +563,14 @@ int le_agent_conversation(char *out, size_t size)
             "\"fifo_empty\":%u,\"low_ms\":%u,\"longest_gap_ms\":%u,"
             "\"offer_ms\":%d,\"exchange_ms\":%d,\"track_ms\":%d,\"events_ms\":%d,"
             "\"batch_ms\":%u,\"batch_send_ms\":%u,\"prepared_ms\":%u,\"ice_ms\":%d,"
+            "\"padded_ms\":%u,\"trimmed_ms\":%u,"
             "\"mic_peak\":%u,\"mic_rms\":%u,"
             "\"limited\":%u,\"first_packet_ms\":%d,\"first_play_ms\":%d}",
             m.sent,m.received,m.lost,m.late,m.reordered,m.concealed_ms,m.jitter_ms,
             m.queued_ms,m.peak_ms,m.skipped_ms,m.stalls,m.primed_ms,m.fifo_ms,
             m.fifo_empty,m.low_ms,m.longest_gap_ms,m.offer_ms,m.exchange_ms,m.track_ms,m.events_ms,
-            m.batch_ms,m.batch_send_ms,m.prepared_ms,m.ice_ms,m.mic_peak,m.mic_rms,
+            m.batch_ms,m.batch_send_ms,m.prepared_ms,m.ice_ms,
+            m.padded_ms,m.trimmed_ms,m.mic_peak,m.mic_rms,
             m.limited,m.first_packet_ms,m.first_play_ms);
         if (used<=0 || (size_t)used>=sizeof(media)) return -1;
     }

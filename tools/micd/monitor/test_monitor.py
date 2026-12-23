@@ -77,12 +77,15 @@ class Monitor(unittest.TestCase):
         self.assertEqual(saved[0]['write_errno'], 11)
         stats = {k: 0 for k in feed.MEDIA}
         stats.update(sent=10, ice_ms=770, prepared_ms=180, batch_ms=200, batch_send_ms=4,
+                     padded_ms=100, trimmed_ms=60,
                      unexpected='not part of the monitor contract')
         full = feed.conversation(dict(row, media=stats, fragments=3, dropped=0,
                                       capture_id='11234', emitted_sample=512))
         self.assertNotIn('unexpected', full['media'])
         self.assertEqual(full['media']['sent'], 10)
         self.assertEqual(full['media']['prepared_ms'], 180)
+        self.assertEqual(full['media']['padded_ms'], 100)
+        self.assertEqual(full['media']['trimmed_ms'], 60)
         self.assertEqual(full['media']['ice_ms'], 770)
         self.assertEqual(full['media']['batch_send_ms'], 4)
         self.assertNotIn('transcript', full)

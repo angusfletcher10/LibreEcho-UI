@@ -150,6 +150,35 @@ bool live::exchange(const char *, const char *offer, char *answer)
     return complete && rtcGetLocalDescription(peer,answer,SDP_SIZE)>0;
 }
 
+static void gap_recovery()
+{
+    SpeakerGap gap;
+    int16_t pcm[480];
+    for (auto &sample : pcm) sample = 9600;
+    assert(gap.render(pcm,480,false,WARM_BYTES,0));
+    assert(!gap.due(PERIOD_BYTES-1,100));
+    assert(!gap.due(1000,107));
+    // The next packet beats the deadline. It must remain uninterrupted.
+    assert(gap.render(pcm,480,false,1000,0));
+    for (auto sample : pcm) assert(sample==9600);
+    assert(!gap.due(512,115) && gap.due(512,123));
+    assert(gap.render(pcm,480,true,512,0));
+    for (int i=0;i<480;++i) assert(pcm[i]==(i<96 ? 9600-100*i : 0));
+    assert(gap.due(512,124) && !gap.due(PERIOD_BYTES,124));
+    assert(gap.render(pcm,480,true,512,480));
+    for (auto sample : pcm) assert(!sample);
+    for (auto &sample : pcm) sample = -4800;
+    assert(gap.render(pcm,480,false,1000,960));
+    for (int i=0;i<480;++i) assert(pcm[i]==(i<96 ? -50*i : -4800));
+    memset(pcm,0,sizeof(pcm));
+    assert(gap.render(pcm,480,false,WARM_BYTES-1,960));
+    assert(gap.render(pcm,480,false,WARM_BYTES,479));
+    assert(!gap.render(pcm,480,false,WARM_BYTES,480));
+    pcm[277] = 2;
+    assert(gap.render(pcm,480,false,WARM_BYTES,960) && pcm[277]==2);
+    assert(gap.due(0,125));
+}
+
 static void stalled_speaker(const char *path)
 {
     char fifo[LE_LIVE_AUDIO_OUT_PATH_MAX];
@@ -196,12 +225,27 @@ static void stalled_speaker(const char *path)
         if (n>0) last = pcm[n/2-1];
         else poll(&ready,1,10);
     }
+#ifdef __linux__
+    if (bytes>=2*2048*4) {
+        // Emulate the Dot's render loop through a ~220 ms RTP gap. Each
+        // read needs an entire 2048-frame stereo period or the amp closes.
+        int16_t period[2048*2];
+        for (int i=0;i<5;++i) {
+            poll(nullptr,0,43);
+            assert(read(fd,period,sizeof(period))==(ssize_t)sizeof(period));
+            // The first repair fades out. No old syllables may repeat.
+            if (i) for (auto sample : period) assert(!sample);
+        }
+        output.snapshot(stats,0);
+        assert(stats.padded_ms>=200 && !stats.trimmed_ms);
+    }
+#endif
     output.stop(true);
     assert(last>=2500 && !bus.write_errors);
     output.snapshot(stats,0);
     assert(stats.skipped_ms>0 && stats.peak_ms==320 && !stats.queued_ms);
     // At most 16 queued frames plus one already being written.
-    assert(bus.frames_written<=17*960);
+    assert(bus.frames_written<=17*960+stats.padded_ms*48);
     le_live_audio_out_close(&bus);
     close(fd);
     assert(!unlink(fifo));
@@ -265,6 +309,9 @@ static void *resume_call(void *arg)
     for (int i=0;i<150 && packets<BATCH+1;++i) poll(nullptr,0,5);
     assert(packets==BATCH+1);
 
+    // The echo crosses the peer asynchronously. The fifth packet must
+    // arrive while the reader is still blocked for a continuous burst.
+    poll(nullptr,0,50);
     while (test.padding) {
         char data[4096];
         size_t n = test.padding<sizeof(data) ? test.padding : sizeof(data);
@@ -289,6 +336,7 @@ int main(int argc,char **argv)
     alarm(10);
     assert(argc==2);
     packet_timing();
+    gap_recovery();
     stalled_speaker(argv[1]);
     int pair[2];
     assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
@@ -351,12 +399,12 @@ int main(int argc,char **argv)
     assert(report.first_packet_ms>=0 && report.first_play_ms>report.first_packet_ms);
     close(reports[0]);
     close(reports[1]);
-    // The resampler keeps a small tail for the next packet.
-    assert(call.bus.frames_written>=5*960-4 && call.bus.frames_written<=5*960);
-    if (test.bytes!=call.bus.frames_written*4)
-        fprintf(stderr,"read %zu bytes for %llu frames\n",test.bytes,
-                (unsigned long long)call.bus.frames_written);
-    assert(test.bytes==call.bus.frames_written*4);
+    // The resampler keeps a small tail for the next packet. Count each
+    // of the five media packets separately from underrun protection.
+    uint64_t speech = call.bus.frames_written-report.padded_ms*48;
+    assert(speech>=5*960-4 && speech<=5*960);
+    assert(test.bytes>=speech*4 && test.bytes<=sizeof(test.audio));
+    if (!report.padded_ms) assert(test.bytes==call.bus.frames_written*4);
     close(test.sink);
     assert(!unlink(fifo));
     int peak = 0;

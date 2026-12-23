@@ -63,7 +63,7 @@ def conversation(row):
         result['media'] = {k: media[k] for k in MEDIA}
         for key in ('primed_ms', 'fifo_ms', 'low_ms', 'fifo_empty', 'longest_gap_ms',
                     'offer_ms', 'exchange_ms', 'ice_ms', 'track_ms', 'events_ms',
-                    'prepared_ms', 'batch_ms', 'batch_send_ms'):
+                    'prepared_ms', 'batch_ms', 'batch_send_ms', 'padded_ms', 'trimmed_ms'):
             if key in media and type(media[key]) is int and -1 <= media[key] < 2**32:
                 result['media'][key] = media[key]
     return result

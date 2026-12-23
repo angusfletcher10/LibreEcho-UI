@@ -444,7 +444,16 @@ periods (about 43 ms each) in quick succession while starting up.
 The writer stays open through handoff. During
 priming only, the worker keeps one packet of decoded digital silence
 (within one least significant bit of zero) in addition to the FIFO.
-All audio after that plays normally, including quiet speech and pauses.
+During playback the writer watches the pipe when the queue is empty.
+When less than one render period remains, a nonempty pipe gets an 8 ms
+grace period for the next packet. If needed, the writer adds 10 ms at a
+time with a 2 ms fade at the gap boundaries. This keeps the Dot from shutting
+down the amplifier during a network delay. Once the pipe has recovered
+its 140 ms reserve, the worker can reclaim the added time from decoded
+digital silence only. `padded_ms` and `trimmed_ms` record
+the added and removed durations. This protection requires a FIFO with
+reliable queue depth and room for at least two periods.
+
 If the bus stalls, the worker keeps reading the microphone and retains
 the newest 320 ms of pending playback. `primed_ms` counts redundant
 startup silence. `skipped_ms` counts actual playback queue overflow.

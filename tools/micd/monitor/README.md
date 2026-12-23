@@ -59,6 +59,9 @@ the duration of the first batch. **Batch handoff** is how long it took
 to pass that audio to WebRTC after the track opened. Only the remote
 peer can confirm delivery. Compare incoming loss, jitter
 and packet gaps with the playback queue, speaker pipe and write retries.
+**Gap fill** measures silence added to prevent the amplifier closing
+when the speaker runs short. **Silence removed** shows how much of that
+extra time was later recovered from digital silence.
 An empty pipe before a write is a warning. The speaker can still have
 audio in its own buffers. Full-scale samples are counted before encoding.
 The stop reason and write error distinguish a full worker socket from a
