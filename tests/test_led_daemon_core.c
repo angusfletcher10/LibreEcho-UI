@@ -545,6 +545,64 @@ int main(void)
         unlink(scaled_file);
     }
 
+    /* Tracking colours on the Dot can cause speaker interference.
+       Check the actual PWM frame and a handover with identical RGB. */
+    {
+        char path[] = "/tmp/libreecho-ledd-tracking-XXXXXX";
+        char text[146];
+        struct led_rgb frame[RING_PIXELS];
+        unsigned int i, k, previous = 0U;
+        int fd = mkstemp(path);
+
+        require_condition(fd >= 0, "create tracking scaled_frame");
+        reset(&ctx);
+        ctx.hw.kind = HW_IS31FL3236;
+        snprintf(ctx.hw.is31_scaled_path, sizeof(ctx.hw.is31_scaled_path), "%s", path);
+        ctx.visualizer_enabled = 1;
+        for (i = 0U; i <= 255U * FINE_UNITS; i++) {
+            unsigned int code, scale, level;
+            if (!fine_level_reachable(&ctx.hw, i))
+                continue;
+            tracking_to_is31(i, &code, &scale);
+            require_condition(code <= 255U && scale <= 3U, "valid LED drive");
+            level = code * FINE_UNITS / (scale + 1U);
+            require_condition(level >= previous && level <= i && (!i || level),
+                              "tracking dimming must respect caps and preserve lit channels");
+            previous = level;
+        }
+        for (k = 0; k < 2; k++) {
+            for (i = 0; i < RING_PIXELS; i++)
+                frame[i] = k ? (struct led_rgb){255,255,0} : (struct led_rgb){107,152,179};
+            ctx.hw_next_write = 0;
+            require_condition(start_rgb(&ctx, frame, 70, "micd-ring-7", monotonic_seconds()),
+                              "accept blue idle and yellow call frames");
+            require_condition(pread(fd, text, 145, 0) == 145, "read tracking frame");
+            text[145] = 0;
+            for (i = 0; i < IS31_CHANNELS; i++) {
+                unsigned int c, s;
+                require_condition(sscanf(text + 2*i, "%2x", &c) == 1 &&
+                                  sscanf(text + 72 + 2*i, "%2x", &s) == 1,
+                                  "parse tracking frame");
+                require_condition(k && i % 3 == 2 ? c == 0 : c >= 248 && s > 0 && s <= 3,
+                                  "lit tracking channels should use nearly continuous current");
+            }
+        }
+        /* Same levels, different encoding. The write cache must let it through. */
+        ctx.hw_next_write = 0;
+        output_music_rgb(&ctx, frame, 70);
+        require_condition(pread(fd, text, 145, 0) == 145, "read music frame");
+        for (i = 0; i < IS31_CHANNELS; i++) {
+            unsigned int c = 0, s = 0;
+
+            require_condition(sscanf(text + 2*i, "%2x", &c) == 1 &&
+                              sscanf(text + 72 + 2*i, "%2x", &s) == 1 &&
+                              s == 0 && (i % 3 == 2 ? c == 0 : c == 178 || c == 179),
+                              "music resumes full-current dithering at 70 percent");
+        }
+        close(fd);
+        unlink(path);
+    }
+
     /* ---- 5d. Every gamma frame takes the smoothed route when the kernel
        has scaled_frame: a low-brightness pulse pattern moves through fine
        levels instead of whole codes, never exceeds the integer frame, and a

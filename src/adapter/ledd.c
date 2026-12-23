@@ -329,6 +329,8 @@ struct daemon_context {
        levels between codes, reached through the IS31 current scale. */
     struct pixel rendered_fine[RING_PIXELS];
     struct pixel hw_written[RING_PIXELS];
+    int rendered_tracking;
+    int hw_written_tracking;
     int hw_written_valid;
     int hw_pending;
     double hw_next_write;
@@ -548,18 +550,37 @@ static const unsigned char sleep_dither_order[RING_PIXELS] = {
     0, 6, 3, 9, 1, 7, 4, 10, 2, 8, 5, 11
 };
 
-static int write_is31_scaled(const struct hardware *hw,
-                             const struct pixel fine[RING_PIXELS])
+/* The Dot's synchronised LED pulses leak a ~3.13 kHz tone into speaker
+ * playback. For the tracking overlay, use the highest current that can
+ * run at >= 248/255 duty without exceeding the capped level. Below that
+ * range on the lowest current, retain dimming with quarter-current PWM. */
+static void tracking_to_is31(unsigned int fine, unsigned int *code,
+                             unsigned int *scale)
 {
+    unsigned int s = 0U;
+
+    while (s < IS31_SCALE_MAX && fine < 248U * (FINE_UNITS / (s + 1U)))
+        s++;
+    *code = fine / (FINE_UNITS / (s + 1U));
+    if (*code > 255U)
+        *code = 255U;
+    *scale = *code ? s : 0U;
+}
+
+static int write_is31_scaled(const struct hardware *hw,
+                             const struct pixel fine[RING_PIXELS], int tracking)
+{
+    void (*encode)(unsigned int, unsigned int *, unsigned int *) =
+        tracking ? tracking_to_is31 : fine_to_is31;
     unsigned int code[IS31_CHANNELS], scale[IS31_CHANNELS];
     char text[IS31_CHANNELS * 4 + 2];
     size_t i;
     int used = 0;
 
     for (i = 0; i < RING_PIXELS; i++) {
-        fine_to_is31(fine[i].r, &code[i * 3U], &scale[i * 3U]);
-        fine_to_is31(fine[i].g, &code[i * 3U + 1U], &scale[i * 3U + 1U]);
-        fine_to_is31(fine[i].b, &code[i * 3U + 2U], &scale[i * 3U + 2U]);
+        encode(fine[i].r, &code[i * 3U], &scale[i * 3U]);
+        encode(fine[i].g, &code[i * 3U + 1U], &scale[i * 3U + 1U]);
+        encode(fine[i].b, &code[i * 3U + 2U], &scale[i * 3U + 2U]);
     }
     for (i = 0; i < IS31_CHANNELS * 2U; i++) {
         unsigned int v = i < IS31_CHANNELS ? code[i] : scale[i - IS31_CHANNELS];
@@ -633,14 +654,14 @@ static int hardware_write_rgb(const struct hardware *hw, unsigned int r,
 }
 
 static int hardware_write_pixels(const struct hardware *hw,
-                                 const struct pixel fine[RING_PIXELS])
+                                 const struct pixel fine[RING_PIXELS], int tracking)
 {
     struct pixel pixels[RING_PIXELS];
     unsigned int r = 0, g = 0, b = 0;
     size_t i;
 
     if (hw->kind == HW_IS31FL3236 && hw->is31_scaled_path[0] != '\0')
-        return write_is31_scaled(hw, fine);
+        return write_is31_scaled(hw, fine, tracking);
     for (i = 0; i < RING_PIXELS; i++)
         pixels[i] = (struct pixel){fine_to_code(fine[i].r),
                                    fine_to_code(fine[i].g),
@@ -720,6 +741,7 @@ static int output_flush(struct daemon_context *ctx, double now, int force)
     if (!ctx->hw_pending)
         return 0;
     if (ctx->hw_written_valid &&
+        ctx->hw_written_tracking == ctx->rendered_tracking &&
         memcmp(ctx->hw_written, ctx->rendered_fine,
                sizeof(ctx->hw_written)) == 0) {
         ctx->hw_pending = 0;
@@ -728,11 +750,13 @@ static int output_flush(struct daemon_context *ctx, double now, int force)
     if (!force && now < ctx->hw_next_write)
         return 0;
     started = monotonic_seconds();
-    if (hardware_write_pixels(&ctx->hw, ctx->rendered_fine) != 0) {
+    if (hardware_write_pixels(&ctx->hw, ctx->rendered_fine,
+                              ctx->rendered_tracking) != 0) {
         le_log_warn("LED hardware write failed; retaining state in memory");
         ctx->hw_written_valid = 0;
     } else {
         memcpy(ctx->hw_written, ctx->rendered_fine, sizeof(ctx->hw_written));
+        ctx->hw_written_tracking = ctx->rendered_tracking;
         ctx->hw_written_valid = 1;
     }
     ctx->hw_pending = 0;
@@ -771,6 +795,7 @@ static void output_render_transfer(struct daemon_context *ctx,
     struct led_rgb out[RING_PIXELS];
     size_t i;
 
+    ctx->rendered_tracking = 0;
     led_output_process_transfer(led_output_default_calibration(),
                                 &ctx->output_state, logical, brightness,
                                 transfer, out, &ctx->output_diag);
@@ -952,7 +977,7 @@ static void output_commit(struct daemon_context *ctx,
 static void output_commit_transfer(struct daemon_context *ctx,
                                    const struct led_rgb logical[RING_PIXELS],
                                    unsigned int brightness,
-                                   enum led_output_transfer transfer)
+                                   enum led_output_transfer transfer, int tracking)
 {
     if (transfer == LE_OUTPUT_TRANSFER_GAMMA) {
         output_commit_level(ctx, logical, (double)brightness);
@@ -964,6 +989,7 @@ static void output_commit_transfer(struct daemon_context *ctx,
         brightness = 100U;
     output_render_transfer(ctx, logical, brightness, transfer);
     output_smooth_fine(ctx, logical, (double)brightness, transfer);
+    ctx->rendered_tracking = tracking;
     (void)output_flush(ctx, monotonic_seconds(), 0);
 }
 
@@ -1020,7 +1046,8 @@ static void hardware_apply(struct daemon_context *ctx, const struct colour *c)
 static void output_logical_rgb_transfer(struct daemon_context *ctx,
                                         const struct led_rgb logical[RING_PIXELS],
                                         unsigned int brightness,
-                                        enum led_output_transfer transfer)
+                                        enum led_output_transfer transfer,
+                                        int tracking)
 {
     struct pixel capped[RING_PIXELS];
     struct led_rgb frame[RING_PIXELS];
@@ -1031,7 +1058,7 @@ static void output_logical_rgb_transfer(struct daemon_context *ctx,
     night_cap_pixels(ctx, capped);
     for (i = 0; i < RING_PIXELS; i++)
         frame[i] = (struct led_rgb){capped[i].r, capped[i].g, capped[i].b};
-    output_commit_transfer(ctx, frame, brightness, transfer);
+    output_commit_transfer(ctx, frame, brightness, transfer, tracking);
 }
 
 static void output_logical_rgb(struct daemon_context *ctx,
@@ -1039,7 +1066,7 @@ static void output_logical_rgb(struct daemon_context *ctx,
                                unsigned int brightness)
 {
     output_logical_rgb_transfer(ctx, logical, brightness,
-                                LE_OUTPUT_TRANSFER_GAMMA);
+                                LE_OUTPUT_TRANSFER_GAMMA, 0);
 }
 
 /* Music frames: band levels are already perceptually shaped by the analyser,
@@ -1050,7 +1077,7 @@ static void output_music_rgb(struct daemon_context *ctx,
                              unsigned int brightness)
 {
     output_logical_rgb_transfer(ctx, logical, brightness,
-                                LE_OUTPUT_TRANSFER_LINEAR);
+                                LE_OUTPUT_TRANSFER_LINEAR, 0);
 }
 
 static void output_pixels(struct daemon_context *ctx,
@@ -2301,7 +2328,10 @@ static void apply_visualizer(struct daemon_context *ctx, double now)
 
     if (ctx->rgb_active) {
         /* Already shaped levels, with the normal night and load limits. */
-        output_music_rgb(ctx, ctx->rgb_frame, ctx->visualizer_brightness);
+        static const char prefix[] = "micd-ring-";
+        int tracking = !strncmp(ctx->visualizer_owner, prefix, sizeof(prefix) - 1U);
+        output_logical_rgb_transfer(ctx, ctx->rgb_frame, ctx->visualizer_brightness,
+                                    LE_OUTPUT_TRANSFER_LINEAR, tracking);
         return;
     }
     visualizer_decay(ctx, now);
