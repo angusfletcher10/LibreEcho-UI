@@ -75,8 +75,46 @@ class Monitor(unittest.TestCase):
         self.assertEqual(len(saved), 1)
         self.assertNotIn('transcript', saved[0])
         self.assertEqual(saved[0]['write_errno'], 11)
+        stats = {k: 0 for k in feed.MEDIA}
+        stats.update(sent=10, unexpected='not part of the monitor contract')
+        full = feed.conversation(dict(row, media=stats, fragments=3, dropped=0,
+                                      capture_id='11234', emitted_sample=512))
+        self.assertNotIn('unexpected', full['media'])
+        self.assertEqual(full['media']['sent'], 10)
+        self.assertNotIn('transcript', full)
+        with self.assertRaises(ValueError):
+            feed.conversation(dict(row, media=dict(stats, received=None)))
         with self.assertRaises(ValueError):
             feed.conversation(dict(row, reason='untrusted'))
+
+    def test_transcript_pages_are_scoped_to_one_call(self):
+        body = dict(started_ms=1234, capture_id=str(2**57+3), trigger_sample=256, cursor=6)
+        key = feed.transcript_key(body)
+        self.assertEqual(key['capture_id'], 2**57+3)
+        for bad in (dict(cursor=-1), dict(cursor=True), dict(cursor=1537), dict(cmd='listen'),
+                    dict(capture_id='0'), dict(capture_id=2**57+3), dict(capture_id='7'*20)):
+            with self.assertRaises(ValueError):
+                feed.transcript_key(dict(body, **bad))
+        def read(page):
+            def connect(stack, path, command, params):
+                self.assertEqual((path, command, params),
+                                 (feed.AGENT_SOCKET, 'conversation_transcript', key))
+                incoming, outgoing = socket.socketpair()
+                stack.enter_context(incoming)
+                stack.enter_context(outgoing)
+                outgoing.sendall(json.dumps(dict(ok=page is not None, data=page)).encode()+b'\n')
+                return incoming
+            with patch.object(feed, 'open_stream', connect):
+                return feed.transcript_page(key)
+        page = dict(body, count=9, next=8,
+                    deltas=[['U', 50, 60, 1000, ' hi\n👋'], ['A', -1, -1, 1050, ' <b>hi</b>']])
+        self.assertEqual(read(dict(page, unknown='discarded')), page)
+        self.assertIsNone(read(None))
+        for bad in (dict(capture_id='22'), dict(cursor=0), dict(next=9), dict(count=0),
+                    dict(deltas=[['U', 60, 50, 1000, 'a'], page['deltas'][1]]),
+                    dict(deltas=[['X', -1, -1, 1, 'b'], page['deltas'][1]])):
+            with self.assertRaises(ValueError):
+                read(dict(page, **bad))
 
     def test_conversation_replay(self):
         app = Path(__file__).with_name('monitor.js').read_text()
@@ -575,6 +613,9 @@ assert.equal(nodes.length,0);
                         ('POST', '/feed', {}, 403),
                         ('POST', '/conversation', {}, 403),
                         ('POST', '/conversations', {}, 403),
+                        ('POST', '/transcript', {}, 403),
+                        ('GET', '/transcript', {}, 404),
+                        ('POST', '/transcript', {'X-Dot-Monitor': '1', 'Origin': 'http://'+host}, 400),
                         ('POST', '/feed', {'X-Dot-Monitor': '1', 'Origin': 'https://elsewhere'}, 403),
                         ('POST', '/feed', {'X-Dot-Monitor': '1', 'Origin': 'http://'+host}, 200)):
                     conn = http.client.HTTPConnection(host, timeout=3)

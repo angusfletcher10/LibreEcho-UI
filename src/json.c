@@ -550,6 +550,13 @@ int json_get_text(const char *s, const char *k, char *out, size_t z)
     return p ? json_get_string_at(p, out, z, 1) : 0;
 }
 
+int json_get_text_top_level(const char *s, const char *k, char *out, size_t z)
+{
+    const char *p = find_top_level_key(s, k);
+
+    return p ? json_get_string_at(p, out, z, 1) : 0;
+}
+
 int json_get_string_top_level(const char *s, const char *k,
                               char *out, size_t z)
 {

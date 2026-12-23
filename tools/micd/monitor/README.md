@@ -50,6 +50,12 @@ the newest 20 summaries and up to 16 speaker changes per call. The summaries
 contain timing, trigger, direction, counters and status only. They persist
 across restarts and contain no audio, words, credentials or server IDs.
 
+The latest four calls can also supply text through a separate paged read
+over the private agent socket. This text exists in agent memory until
+eviction or service restart. The monitor requests pages by the exact call
+and capture clock. Responses use the same loopback and origin checks as
+the audio feed and are never cached by the HTTP server.
+
 ## Inspect the Dot’s wake detector
 
 The **waked** panel in Timeline displays the policy running on the Dot.

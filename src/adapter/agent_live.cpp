@@ -10,19 +10,33 @@ extern "C" {
 #include <unistd.h>
 
 namespace live {
-bool Standby::event(const char *json, int64_t now)
+bool Standby::event(const char *json, int64_t now, Delta *delta)
 {
     char type[80];
+    if (delta) *delta = {};
     if (!json_valid_object(json,strlen(json)) ||
         json_get_string_top_level(json,"type",type,sizeof(type))!=1) return false;
     if (!strcmp(type,"session.started")) started = true;
-    if (!strcmp(type,"session.input_transcript.delta")) speaker = 'U';
-    if (!strcmp(type,"session.output_transcript.delta")) speaker = 'A';
-    // A session may start active without sending an initial resume. Only
-    // inspect event types. RTP can carry silence for the entire session.
-    if (!strcmp(type,"session.resumed") ||
-        !strcmp(type,"session.input_transcript.delta") ||
-        !strcmp(type,"session.output_transcript.delta")) {
+    bool input = !strcmp(type,"session.input_transcript.delta");
+    bool output = !strcmp(type,"session.output_transcript.delta");
+    if (input || output) {
+        speaker = input ? 'U' : 'A';
+        if (delta) {
+            delta->role = speaker;
+            long long start, end;
+            if (json_get_int64_top_level(json,"start_ms",&start)==1 &&
+                json_get_int64_top_level(json,"end_ms",&end)==1 &&
+                start>=0 && start<=end && end<=INT32_MAX) {
+                delta->start_ms = (int32_t)start;
+                delta->end_ms = (int32_t)end;
+            }
+            if (json_get_text_top_level(json,"delta",delta->text,sizeof(delta->text))!=1)
+                delta->text[0] = 0; // Never forward a partial string.
+        }
+    }
+    // A session may start active without an initial resume. Event type
+    // alone drives standby, even when transcript details are unavailable.
+    if (!strcmp(type,"session.resumed") || input || output) {
         resumed = true;
         paused = 0;
     }

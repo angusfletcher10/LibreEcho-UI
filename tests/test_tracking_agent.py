@@ -143,6 +143,29 @@ def check_call_display(agent, wake, led, display, muted):
     assert current['peak_ms'] > 0 and current['sent_ms'] >= 20
     assert [s for _, s in current['speakers']] == ['U', 'A']
     assert current['azimuth_deg'] >= 0
+    assert current['emitted_sample'] >= current['trigger_sample']
+    assert current['fragments'] == 7 and current['dropped'] == 1
+    key = dict(started_ms=current['started_ms'], capture_id=int(current['capture_id']),
+               trigger_sample=current['trigger_sample'])
+    def page(cursor):
+        return call(wake.parent/'agent', 'conversation_transcript', **key, cursor=cursor)
+    rows = []
+    while len(rows) < current['fragments']:
+        p = page(len(rows))
+        assert p['cursor'] == len(rows) and p['next'] > len(rows)
+        assert p['count'] == current['fragments']
+        rows.extend(p['deltas'])
+        assert len(rows) == p['next']
+    assert page(0)['next'] < len(rows)  # No silent truncation at the socket limit.
+    assert page(len(rows))['deltas'] == []
+    assert rows[0][:3] == ['U', 0, 25] and rows[0][4] == ' private text\n💬'
+    assert ''.join(r[4] for r in rows[1:3]) == ' red red'
+    assert rows[-1][0] == 'A' and rows[-1][4] == '"'*900
+    for change in (dict(capture_id=key['capture_id']+1), dict(started_ms=1),
+                   dict(trigger_sample=-1), dict(cursor=999)):
+        with request(wake.parent/'agent', 'conversation_transcript',
+                     **(key | dict(cursor=0) | change)) as reply:
+            assert not json.loads(reply.readline())['ok']
     assert not select.select([led], [], [], 0)[0], 'cyan pattern obscures the call'
     assert call(wake, 'listen')['listening']
     expect(agent, 'idle reason=button')
@@ -151,6 +174,8 @@ def check_call_display(agent, wake, led, display, muted):
     history = root/'conversations.jsonl'
     wait_for(history.exists)
     first_record = history.read_text()
+    assert 'private text' not in first_record and 'deltas' not in first_record
+    assert page(0)['deltas'][0] == rows[0]
     assert json.loads(first_record) == snapshot_call()
     # Seed older rows to exercise the on-device bound on the next close.
     history.write_text(first_record*20)
@@ -161,6 +186,7 @@ def check_call_display(agent, wake, led, display, muted):
     snapshot(lambda count, call: call == 37)
     second = worker()
     assert snapshot_call()['azimuth_deg'] == -1
+    assert page(0)['deltas'][0] == rows[0]  # Read the preceding call by its own clock.
     muted.set()
     expect(agent, 'idle reason=capture-ended')
     stopped(second)
@@ -299,7 +325,7 @@ if __name__ == '__main__':
             (root/'key').touch(mode=0o600)
             transport = root/'rtc'
             transport.write_text(f"""#!{sys.executable}
-import os, socket, sys, time
+import os, socket, struct, sys, time
 from pathlib import Path
 root = Path(__file__).parent
 assert sys.argv[1:] == [str(root/'test-curl')]
@@ -310,6 +336,12 @@ time.sleep(.12)
 sock.sendall(b'R')
 audio = sock.makefile('rb').read(640)
 assert len(audio)==640 and any(audio)
+reports = socket.socket(fileno=int(os.environ['LE_AGENT_REPORTS']))
+reports.settimeout(1)
+for i, text in enumerate([' private text\\n💬', ' red', ' red']+['"'*900]*4):
+    packet = struct.pack('<IIii1008s', ord('U' if i<3 else 'A'), 1,
+                         25*i, 25*(i+1), text.encode())
+    assert reports.send(packet)==len(packet)
 sock.sendall(b'UA')
 (root/'started').write_text(str(os.getpid()))
 (root/'started').rename(root/'streaming')

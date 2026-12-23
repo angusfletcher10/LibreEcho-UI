@@ -10,10 +10,12 @@ extern "C" {
 #include <atomic>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -34,6 +36,9 @@ class Playback {
     static constexpr int BLOCK = OUTPUT_RATE/50, CAP = 16*BLOCK;
     int16_t samples[CAP]{};
     int head = 0, count = 0;
+    int peak = 0;
+    uint32_t skipped = 0, stalls = 0;
+    int64_t first_write = 0;
     bool closing = false, writing = false;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
@@ -80,7 +85,12 @@ class Playback {
             writing = n>0;
             pthread_mutex_unlock(&lock);
             if (!n) return;
-            if (le_live_audio_out_write(bus,pcm,n,OUTPUT_RATE)) {
+            int rc = le_live_audio_out_write(bus,pcm,n,OUTPUT_RATE);
+            pthread_mutex_lock(&lock);
+            stalls = bus->stalls;
+            if (!rc && !first_write) first_write = ring_now();
+            pthread_mutex_unlock(&lock);
+            if (rc) {
                 failed = true;
                 return;
             }
@@ -98,12 +108,23 @@ public:
         pthread_mutex_lock(&lock);
         // Prefer current speech to delayed audio after a speaker stall.
         if (count+n>CAP) {
+            skipped += count+n-CAP;
             head = (head+count+n-CAP)%CAP;
             count = CAP-n;
         }
         for (int i=0;i<n;++i) samples[(head+count+i)%CAP] = pcm[i];
         count += n;
+        if (count>peak) peak = count;
         pthread_cond_signal(&changed);
+        pthread_mutex_unlock(&lock);
+    }
+    void snapshot(Media &media, int64_t origin) {
+        pthread_mutex_lock(&lock);
+        media.queued_ms = count/(OUTPUT_RATE/1000);
+        media.peak_ms = peak/(OUTPUT_RATE/1000);
+        media.skipped_ms = skipped/(OUTPUT_RATE/1000);
+        media.stalls = stalls;
+        if (first_write) media.first_play_ms = (int32_t)(first_write-origin);
         pthread_mutex_unlock(&lock);
     }
     bool drained() {
@@ -136,8 +157,15 @@ struct Call {
     bool received = false;
     char reported = 0;
     uint16_t last = 0;
+    int reports = -1;
+    Media media;
+    int64_t origin = 0, next_report = 0, arrival = 0;
+    uint32_t stamp = 0;
+    uint64_t mic_energy = 0;
+    double jitter = 0;
 
     bool connect_peer(const char *curl_path);
+    void report(int64_t now, bool final = false);
     bool control();
     bool transmit();
     bool playback();
@@ -207,12 +235,27 @@ bool Call::control()
         int length = size<0 ? -size-1 : size;
         if (!length || memchr(event,0,(size_t)length)) return false;
         event[length] = 0;
-        if (!state.event(event,ring_now())) return false;
-        // Forward only speaker changes. A slow monitor cannot block media.
+        Delta delta;
+        if (!state.event(event,ring_now(),&delta)) return false;
+        if (reports>=0 && delta.role) {
+            delta.dropped = media.dropped;
+            if (!delta.text[0] || send(reports,&delta,sizeof(delta),MSG_DONTWAIT)!=(ssize_t)sizeof(delta))
+                ++media.dropped;
+        }
+        // The lifecycle socket still carries only single-byte status.
         if (state.first_deadline && state.speaker && state.speaker!=reported &&
             send(0,&state.speaker,1,MSG_DONTWAIT)==1) reported = state.speaker;
     }
     return true;
+}
+
+void Call::report(int64_t now, bool final)
+{
+    if (reports<0 || (!final && now<next_report)) return;
+    next_report = now+250;
+    output.snapshot(media,origin);
+    if (media.sent) media.mic_rms = (uint32_t)sqrt((double)mic_energy/(media.sent*FRAME));
+    (void)send(reports,&media,sizeof(media),MSG_DONTWAIT);
 }
 
 bool Call::transmit()
@@ -223,11 +266,17 @@ bool Call::transmit()
     used += (size_t)n;
     if (used<sizeof(mic)) return true;
     used = 0;
+    for (int sample : mic) {
+        mic_energy += sample*sample;
+        unsigned level = (unsigned)abs(sample);
+        if (level>media.mic_peak) media.mic_peak = level;
+    }
     unsigned char packet[1275];
     int bytes = opus_encode(encoder,mic,FRAME,packet,sizeof(packet));
     if (bytes<=0 || rtcSetTrackRtpTimestamp(track,timestamp)<0 ||
         rtcSendMessage(track,reinterpret_cast<char *>(packet),bytes)<0) return false;
     timestamp += CLOCK_RATE/50;
+    ++media.sent;
     return true;
 }
 
@@ -250,13 +299,27 @@ bool Call::playback()
     if (p[0]&32) size -= p[size-1];
     if (offset>=size) return false;
     uint16_t seq = (uint16_t)word(p+2);
-    if (received && (int16_t)(seq-last)<=0) return true;
+    int64_t now = ring_now();
+    uint32_t rtp = word(p+4)<<16 | word(p+6);
+    if (received) {
+        int distance = (int16_t)(seq-last);
+        if (distance<=0) {
+            ++media.late;
+            return true;
+        }
+        media.lost += distance-1;
+        double gap = (now-arrival)-(uint32_t)(rtp-stamp)/48.;
+        if (fabs(gap)<2000) jitter += (fabs(gap)-jitter)/16;
+        media.jitter_ms = (uint32_t)round(jitter);
+    } else media.first_packet_ms = (int32_t)(now-origin);
+    stamp = rtp;
+    arrival = now;
+    ++media.received;
     received = true;
     last = seq;
     int16_t pcm[OUTPUT_RATE*120/1000];
     int frames = opus_decode(decoder,p+offset,size-offset,pcm,OUTPUT_RATE*120/1000,0);
     if (frames<=0) return false;
-    int64_t now = ring_now();
     // Silent RTP can continue after standby. Consume it without extending
     // the drain. A resume event reopens playback on the next packet.
     if (state.expired(now,playback_until)) return true;
@@ -268,6 +331,7 @@ bool Call::playback()
 
 bool Call::run(const char *path, const char *curl_path)
 {
+    origin = ring_now();
     le_live_audio_out_init(&bus,path,48000);
     int error;
     encoder = opus_encoder_create(16000,1,OPUS_APPLICATION_VOIP,&error);
@@ -276,6 +340,7 @@ bool Call::run(const char *path, const char *curl_path)
         !output.start(&bus)) return false;
     bool idle = connect_peer(curl_path) && stream();
     output.stop(idle);
+    report(ring_now(),true);
     return idle && !failed && send(0,"I",1,0)==1;
 }
 
@@ -284,6 +349,7 @@ bool Call::stream()
     bool ready = false;
     while (!failed && !rtcIsClosed(channel) && !rtcIsClosed(track)) {
         if (!control()) return false;
+        report(ring_now());
         // Standby needs microphone audio to wake. Only application commands
         // would need to wait for session.started.
         if (!ready && rtcIsOpen(channel) && rtcIsOpen(track)) {
@@ -314,6 +380,9 @@ int main(int argc, char **argv)
     signal(SIGPIPE,SIG_IGN);
     rtcInitLogger(RTC_LOG_NONE,nullptr);
     static Call call;
+    const char *extra = getenv("LE_AGENT_REPORTS");
+    if (extra && !strcmp(extra,"3") && !fcntl(live::REPORT_FD,F_SETFD,FD_CLOEXEC))
+        call.reports = live::REPORT_FD;
     bool idle = call.run(nullptr,argv[1]);
     le_live_audio_out_cancel(&call.bus);
     if (call.pc>=0) rtcClosePeerConnection(call.pc);

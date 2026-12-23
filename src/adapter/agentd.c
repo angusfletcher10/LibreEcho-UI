@@ -2662,6 +2662,14 @@ static void handle_client(struct agent_state *state, int client_fd)
             (void)respond(client_fd, id, 0, "conversation unavailable");
         return;
     }
+    if (!strcmp(command, "conversation_transcript")) {
+        char page[LE_ADAPTER_MSG_MAX - 128];
+        if (le_agent_transcript(args, page, sizeof(page)) == 0)
+            (void)respond(client_fd, id, 1, page);
+        else
+            (void)respond(client_fd, id, 0, "transcript unavailable");
+        return;
+    }
     /* History only takes metrics_mutex. Do not make a read-only history poll
        wait behind an in-flight provider request holding control_mutex. */
     if (!strcmp(command, "history") || !strcmp(command, "history_clear")) {

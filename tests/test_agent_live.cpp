@@ -92,6 +92,26 @@ int main(int argc, char **argv)
     assert(conversation.event("{\"type\":\"session.paused\"}",45000));
     assert(!conversation.expired(46499,46500) && conversation.expired(46500,46520));
 
+    Delta delta;
+    assert(conversation.event(R"({"type":"session.input_transcript.delta","start_ms":120,)"
+        R"("end_ms":320,"nested":{"delta":"ignore"},"delta":"  hi\n\u2603 \ud83d\udcac"})",
+        47000,&delta));
+    assert(delta.role=='U' && delta.start_ms==120 && delta.end_ms==320);
+    assert(!strcmp(delta.text,"  hi\n☃ 💬"));
+    assert(conversation.event(R"({"type":"session.resumed","delta":"not speech"})",47001,&delta));
+    assert(!delta.role && !delta.text[0]);
+    assert(conversation.event(R"({"type":"session.output_transcript.delta","delta":" echo",)"
+        R"("start_ms":90,"end_ms":8})",47002,&delta));
+    assert(delta.role=='A' && !strcmp(delta.text," echo") &&
+           delta.start_ms==-1 && delta.end_ms==-1);
+    assert(conversation.event(R"({"type":"session.input_transcript.delta","obj":{"delta":"no"}})",
+                              47003,&delta));
+    assert(!delta.text[0]);
+    char too_long[1200];
+    snprintf(too_long,sizeof(too_long),
+             "{\"type\":\"session.output_transcript.delta\",\"delta\":\"%01100d\"}",1);
+    assert(conversation.event(too_long,47004,&delta) && !delta.text[0]);
+
     char path[] = "agent-key-XXXXXX", key[32];
     int fd = mkstemp(path);
     assert(fd>=0 && write(fd,"fixture\n",8)==8);

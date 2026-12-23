@@ -234,7 +234,7 @@ $(BUILD)/libreecho-sttd: $(STTD_OBJECTS)
 	$(CROSS_COMPILE)$(CC) $(CFLAGS) $(STTD_OBJECTS) $(LDFLAGS) -o $@
 
 # Keep C++ local to the conversation loop. No C++ runtime dependencies.
-$(BUILD)/adapter/agent_session.o: src/adapter/agent_session.cpp src/adapter/agent_session.h
+$(BUILD)/adapter/agent_session.o: src/adapter/agent_session.cpp src/adapter/agent_session.h src/adapter/agent_live.h
 	@mkdir -p $(@D)
 	$(CROSS_COMPILE)$(CXX) $(CPPFLAGS) $(filter-out -std=%,$(CFLAGS)) $(CXXFLAGS) \
 		-std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -MMD -MP -Isrc -c $< -o $@

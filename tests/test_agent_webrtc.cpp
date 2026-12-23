@@ -43,15 +43,15 @@ bool live::exchange(const char *, const char *offer, char *answer)
             if (++packets==1) {
                 emit("{\"type\":\"session.started\"}");
                 emit("{\"type\":\"session.resumed\"}");
-                emit("{\"type\":\"session.input_transcript.delta\"}");
-                emit("{\"type\":\"session.input_transcript.delta\"}");
+                emit(R"({"type":"session.input_transcript.delta","delta":"red","start_ms":0,"end_ms":80})");
+                emit(R"({"type":"session.input_transcript.delta","delta":" red","start_ms":80,"end_ms":110})");
             }
             if (packets==2) {
                 emit("{\"type\":\"session.paused\"}");
                 emit("{\"type\":\"session.resumed\"}");
             }
             if (packets==4) {
-                emit("{\"type\":\"session.output_transcript.delta\"}");
+                emit(R"({"type":"session.output_transcript.delta","delta":"Blue.","start_ms":120,"end_ms":240})",true);
                 emit("{\"type\":\"session.paused\"}",true);
             }
         });
@@ -172,6 +172,11 @@ int main(int argc,char **argv)
     assert(write(pair[1],audio,sizeof(audio))==(ssize_t)sizeof(audio));
     rtcInitLogger(RTC_LOG_NONE,nullptr);
     static Call call;
+    int reports[2];
+    assert(!socketpair(AF_UNIX,SOCK_DGRAM,0,reports));
+    int capacity = 65536;
+    assert(!setsockopt(reports[1],SOL_SOCKET,SO_RCVBUF,&capacity,sizeof(capacity)));
+    call.reports = reports[0];
     pthread_t sender;
     assert(!pthread_create(&sender,nullptr,resume_call,&test));
     assert(call.run(fifo,nullptr));
@@ -180,6 +185,28 @@ int main(int argc,char **argv)
     assert(read(pair[1],&status,1)==1 && status=='I');
     assert(packets==5 && call.state.started && call.state.resumed && call.state.paused);
     assert(call.bus.stalls>0 && !call.bus.write_errors);
+    const char *expected[] = {"red"," red","Blue."};
+    int fragments = 0;
+    Media report;
+    for (;;) {
+        Delta delta;
+        ssize_t n = recv(reports[1],&delta,sizeof(delta),MSG_DONTWAIT);
+        if (n<0) break;
+        if (n==(ssize_t)sizeof(report)) {
+            memcpy(&report,&delta,sizeof(report));
+            continue;
+        }
+        assert(n==(ssize_t)sizeof(delta) && fragments<3);
+        assert(delta.role==(fragments==2 ? 'A' : 'U'));
+        assert(!strcmp(delta.text,expected[fragments++]));
+        assert(delta.start_ms>=0 && delta.start_ms<delta.end_ms);
+    }
+    assert(fragments==3 && report.tag=='M' && report.dropped==1);
+    assert(report.sent==5 && report.received==5 && !report.lost);
+    assert(report.mic_peak==3000 && report.mic_rms>0 && report.stalls);
+    assert(report.first_packet_ms>=0 && report.first_play_ms>report.first_packet_ms);
+    close(reports[0]);
+    close(reports[1]);
     // The resampler keeps a small tail for the next packet.
     assert(call.bus.frames_written>=5*960-4 && call.bus.frames_written<=5*960);
     if (test.bytes!=call.bus.frames_written*4)

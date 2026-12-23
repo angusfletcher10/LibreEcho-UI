@@ -15,6 +15,27 @@ constexpr size_t SDP_SIZE = 16384;
 constexpr int FRAME = 320; // 20 ms at the capture rate
 constexpr int START_MS = 6000;
 
+// A private Unix datagram socket carries optional, lossy reports. Its
+// backpressure cannot interfere with PCM or the worker's lifecycle bytes.
+constexpr int REPORT_FD = 3;
+struct Delta {
+    uint32_t role = 0; // U or A
+    uint32_t dropped = 0;
+    int32_t start_ms = -1, end_ms = -1; // Live clock, not the Dot's clock
+    char text[1008]{};
+};
+static_assert(sizeof(Delta)==1024);
+
+struct Media {
+    uint32_t tag = 'M', dropped = 0;
+    uint32_t sent = 0, received = 0, lost = 0, late = 0, reordered = 0;
+    uint32_t concealed_ms = 0, jitter_ms = 0;
+    uint32_t queued_ms = 0, peak_ms = 0, skipped_ms = 0, stalls = 0;
+    uint32_t mic_peak = 0, mic_rms = 0, limited = 0;
+    int32_t first_packet_ms = -1, first_play_ms = -1;
+};
+static_assert(sizeof(Media)<sizeof(Delta));
+
 struct Standby {
     int64_t first_deadline = 0;
     int64_t paused = 0;
@@ -22,7 +43,7 @@ struct Standby {
     bool resumed = false;
     char speaker = 0;
 
-    bool event(const char *json, int64_t now);
+    bool event(const char *json, int64_t now, Delta *delta = nullptr);
     bool expired(int64_t now, int64_t playback_until) const {
         if (!resumed && now >= first_deadline) return true;
         // Media and control travel independently. Allow late audio and a

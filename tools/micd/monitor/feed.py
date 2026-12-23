@@ -17,6 +17,17 @@ AGENT = 24 + MONO
 RAW = HOP * 27
 WAKE = '/run/libreecho/wakeword.sock'
 AGENT_SOCKET = '/run/libreecho/agent.sock'
+MEDIA = ('sent', 'received', 'lost', 'late', 'reordered', 'concealed_ms',
+         'jitter_ms', 'queued_ms', 'peak_ms', 'skipped_ms', 'stalls', 'mic_peak',
+         'mic_rms', 'limited', 'first_packet_ms', 'first_play_ms')
+
+
+def capture_id(value):
+    # The monotonically increasing nanosecond ID can exceed JS Number precision.
+    if (not isinstance(value, str) or not re.fullmatch(r'[1-9][0-9]{0,18}', value)
+            or int(value) >= 2**63):
+        raise ValueError('Invalid capture clock')
+    return value
 
 
 def conversation(row):
@@ -37,7 +48,60 @@ def conversation(row):
             any(not isinstance(s, list) or len(s) != 2 or type(s[0]) is not int or
                 not 0 <= s[0] <= row['elapsed_ms'] or s[1] not in ('U', 'A') for s in speakers)):
         raise ValueError('Invalid speaker events')
-    return dict({k: row[k] for k in keys}, state=row['state'], reason=reason, speakers=speakers)
+    result = dict({k: row[k] for k in keys}, state=row['state'], reason=reason, speakers=speakers)
+    if 'capture_id' in row:
+        result['capture_id'] = capture_id(row['capture_id'])
+        for key, limit in (('fragments', 1536), ('dropped', 2**32-1), ('emitted_sample', 2**53-1)):
+            if type(row.get(key)) is not int or not 0 <= row[key] <= limit:
+                raise ValueError('Invalid conversation counter')
+            result[key] = row[key]
+    media = row.get('media')
+    if media is not None:
+        if not isinstance(media, dict) or any(type(media.get(k)) is not int or
+                not (-1 if k.startswith('first_') else 0) <= media[k] < 2**32 for k in MEDIA):
+            raise ValueError('Invalid media counters')
+        result['media'] = {k: media[k] for k in MEDIA}
+    return result
+
+
+def transcript_key(body):
+    if not isinstance(body, dict) or set(body) != {'started_ms', 'trigger_sample', 'capture_id', 'cursor'}:
+        raise ValueError('Invalid transcript request')
+    for name in ('started_ms', 'trigger_sample', 'cursor'):
+        if type(body[name]) is not int or not 0 <= body[name] < 2**53:
+            raise ValueError('Invalid transcript cursor')
+    if not body['started_ms'] or body['cursor'] > 1536:
+        raise ValueError('Invalid transcript position')
+    return dict(body, capture_id=int(capture_id(body['capture_id'])))
+
+
+def transcript_page(key):
+    # Calls have independent timelines. An expired ID must never read the
+    # current call, even when the client is still paging an earlier call.
+    with ExitStack() as stack:
+        sock = open_stream(stack, AGENT_SOCKET, 'conversation_transcript', key)
+        sock.settimeout(.6)
+        reply = json.loads(stack.enter_context(sock.makefile('rb')).readline(4096))
+    if not reply['ok']:
+        return None
+    page = reply['data']
+    identity = dict(key, capture_id=str(key['capture_id']))
+    if any(page.get(k) != v for k, v in identity.items()):
+        raise ValueError('Transcript clock mismatch')
+    count, end, rows = page.get('count'), page.get('next'), page.get('deltas')
+    if (type(count) is not int or type(end) is not int or
+            not key['cursor'] <= end <= count <= 1536 or
+            not isinstance(rows, list) or len(rows) != end-key['cursor'] or
+            len(rows)>48 or (not rows and end<count)):
+        raise ValueError('Invalid transcript page')
+    for row in rows:
+        if (not isinstance(row, list) or len(row) != 5 or row[0] not in ('U', 'A') or
+                any(type(t) is not int for t in row[1:4]) or
+                not (0 <= row[1] <= row[2] < 2**31 or row[1] == row[2] == -1) or
+                not 0 <= row[3] <= 125000 or not isinstance(row[4], str) or
+                not 0 < len(row[4].encode('utf-8')) <= 1007):
+            raise ValueError('Invalid transcript fragment')
+    return dict(identity, next=end, count=count, deltas=rows)
 
 
 def current_conversation():
@@ -97,11 +161,12 @@ def adb_command(sock, command):
         raise ConnectionError('USB service unavailable')
 
 
-def open_stream(stack, path, command):
+def open_stream(stack, path, command, args=None):
     sock = stack.enter_context(socket.create_connection(('127.0.0.1', 5037), timeout=2))
     adb_command(sock, 'host:transport-usb')
     adb_command(sock, 'localfilesystem:'+path)
-    sock.sendall(('{"v":1,"id":1,"cmd":"'+command+'","args":{}}\n').encode('ascii'))
+    request = dict(v=1, id=1, cmd=command, args=args or {})
+    sock.sendall(json.dumps(request, separators=(',', ':')).encode('ascii')+b'\n')
     return sock
 
 

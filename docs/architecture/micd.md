@@ -422,13 +422,36 @@ The `oai-events` channel receives lifecycle and transcript delta events. GPT-Liv
 [speech standby](https://developers.openai.com/api/docs/guides/live-conversations#managing-idle-sessions)
 handles turn-taking. Allow 20 seconds for the first resume or input or
 output transcript delta. An active call can begin without a resume event.
-Only the event type is used. The worker does not log or save transcript text.
+Only the event type drives standby. A separate nonblocking Unix datagram
+socket sends transcript fragments and media counters to the parent. A slow
+reader cannot backpressure the microphone or lifecycle messages.
 After a 20-second server idle timeout, `session.paused` starts a drain
 window. A resume or new speech cancels the pending close, even while a
 speaker write is blocked. The worker accepts late audio for up to 1.5
 seconds, then discards continuing silence while the remaining playback
 drains. It keeps processing microphone and control events throughout. There is no per-turn
 commit, local speech gate, tool dispatch or WebSocket fallback.
+
+#### Call diagnostics
+
+The private agent socket accepts `conversation` for the latest summary.
+The last 20 ended summaries persist in `conversations.jsonl` (mode 0600).
+They include the local capture clock, trigger and emission samples, setup
+and queue timings, speaker changes, media counters and stop reason.
+The file has no words, audio, credentials or remote IDs. Worker telemetry
+is sampled every 250 ms and may lag an abrupt stop by one sample interval.
+
+`conversation_transcript` reads a separate RAM-only store for four calls,
+each limited to 1536 fragments or 60 KiB of encoded rows. Request
+`started_ms`, `capture_id`, `trigger_sample` and a zero-based `cursor` as
+integers. Replies use a decimal string for the capture ID to preserve
+precision in browsers. Follow `next` up to `count`. Each row is
+`[U or A, start_ms, end_ms, received_ms, text]`. The first two times
+are positions on the [Live session timeline](https://developers.openai.com/api/reference/resources/live/sideband-websocket)
+or −1 if unavailable. Receipt uses the Dot's call clock. Neither is a
+measurement of when sound leaves the speaker. Missing, oversized or
+undeliverable text increments a drop counter. Restarting the agent clears
+the text store. No REST endpoint exposes it.
 
 Keep a single raw device key in `/data/libreecho/agentd/openai.key`
 under a service-private directory. The file must be owned by the service
