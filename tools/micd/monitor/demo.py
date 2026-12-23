@@ -81,8 +81,10 @@ class Examples:
                       [430, 'webrtc.preparing', -1], [801, 'webrtc.connected', -1],
                       [842, 'session.started', -1], [890, 'session.resumed', -1]]
             if i:
-                events.extend([[1810, 'delegation.requested', 1], [2010, 'decision.started', 1],
-                               [2430, 'timer.read', 1], [2560, 'delegation.completed', 1]])
+                events.extend([[1810, 'delegation.created', 1], [2010, 'decision.started', 1],
+                               [2410, 'decision.completed', 1], [2430, 'timer.read', 1],
+                               [2450, 'tool.verified', 1], [2560, 'delegation.submitted', 1],
+                               [2700, 'delegation.acknowledged', 1]])
             else:
                 events.extend([[1900, 'mic.follow', 70], [4600, 'mic.follow', 60]])
             duration = 4800 if i else 8800

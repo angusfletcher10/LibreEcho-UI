@@ -47,7 +47,7 @@ struct Conversation {
 };
 pthread_mutex_t snapshot_lock = PTHREAD_MUTEX_INITIALIZER;
 Conversation latest;
-char owner_env[3][288]{};
+char owner_env[5][512]{};
 
 // Keep the last four calls in RAM. Store immutable, already escaped rows
 // and byte offsets so even a long conversation takes one bounded copy per
@@ -106,6 +106,23 @@ static const char *event_name(live::Signal code)
     case Signal::Paused: return "session.paused";
     case Signal::Closed: return "session.closed";
     case Signal::Error: return "error";
+    case Signal::Intent: return "action.proposed";
+    case Signal::BadArguments: return "action.needs_clarification";
+    case Signal::Waiting: return "action.waiting";
+    case Signal::Recorded: return "action.recorded";
+    case Signal::Dispatched: return "action.dispatched";
+    case Signal::Reconciled: return "action.reconciled";
+    case Signal::Uncertain: return "action.uncertain";
+    case Signal::Replay: return "action.duplicate";
+    case Signal::StartTimer: return "timer.start";
+    case Signal::CancelTimer: return "timer.cancel";
+    case Signal::StartAlarm: return "alarm.set";
+    case Signal::CancelAlarm: return "alarm.cancel";
+    case Signal::PauseRadio: return "radio.pause";
+    case Signal::ResumeRadio: return "radio.resume";
+    case Signal::StopRadio: return "radio.stop";
+    case Signal::LightOn: return "home.light_on";
+    case Signal::LightOff: return "home.light_off";
     case Signal::Deciding: return "decision.started";
     case Signal::Decided: return "decision.completed";
     case Signal::Undecided: return "decision.unresolved";
@@ -270,7 +287,8 @@ public:
         fd = pair[0];
         queue = static_cast<int16_t *>(calloc(CAP,sizeof(int16_t)));
         long limit = sysconf(_SC_OPEN_MAX);
-        char ca[1024]{};
+        char ca[1024]{}, call[104];
+        snprintf(call,sizeof(call),"LE_AGENT_CALL=%lld-%lld-%lld",info.started_ms,info.capture,info.trigger);
         const char *bundle = getenv("LE_AGENT_CA_BUNDLE");
         if (bundle && snprintf(ca,sizeof(ca),"LE_AGENT_CA_BUNDLE=%s",bundle)>=(int)sizeof(ca)) {
             close(pair[1]);
@@ -298,8 +316,9 @@ public:
                 char *argv[] = {app,const_cast<char *>(curl_path),nullptr};
                 char extra[] = "LE_AGENT_REPORTS=3";
                 char prepare[] = "LE_AGENT_PREPARE=1";
-                char *env[7]{};
+                char *env[10]{};
                 int count = 0;
+                env[count++] = call;
                 for (auto &entry : owner_env) if (*entry) env[count++] = entry;
                 if (diagnostic) {
                     env[count++] = extra;
@@ -724,11 +743,20 @@ int le_agent_transcript(const char *args, char *out, size_t size)
     return n>0 && (size_t)n<size ? 0 : -1;
 }
 
-void le_agent_owners(const char *timer, const char *audio, const char *radio)
+void le_agent_owners(const char *timer, const char *audio, const char *radio,
+                     const char *zone, const char *zone_config)
 {
     snprintf(owner_env[0],sizeof(owner_env[0]),"LE_AGENT_TIMER=%s",timer);
     snprintf(owner_env[1],sizeof(owner_env[1]),"LE_AGENT_AUDIO=%s",audio);
     snprintf(owner_env[2],sizeof(owner_env[2]),"LE_AGENT_RADIO=%s",radio);
+    int n = snprintf(owner_env[3],sizeof(owner_env[3]),"LE_TIMEZONE_CONFIG=%s",zone_config);
+    if (n<0 || n>=(int)sizeof(owner_env[3])) {
+        // Fail closed on unrepresentable paths. A truncated path must
+        // never select a different file or fall back to an unrelated zone.
+        strcpy(owner_env[3],"LE_TIMEZONE_CONFIG=/dev/null");
+        return;
+    }
+    if (zone) snprintf(owner_env[4],sizeof(owner_env[4]),"TZ=%s",zone);
 }
 
 void le_agent_session(int events, const char *tracking, const char *led,

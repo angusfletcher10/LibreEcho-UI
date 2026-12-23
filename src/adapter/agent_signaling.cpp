@@ -20,7 +20,7 @@ static bool request_api(const char *curl_path, le_llm_http_request &request,
     memcpy(request.authorization,prefix,sizeof(prefix));
     auto stopped = [](void *p)->int { return static_cast<Task *>(p)->cancelled.load(); };
     bool ok = read_key(LE_AGENT_KEY,request.authorization+sizeof(prefix)-1,key_limit) &&
-        le_llm_http_post_cancelable(curl_path,&request,task ? +stopped : nullptr,task,&reply)==0 &&
+        le_llm_http_request_cancelable(curl_path,&request,task ? +stopped : nullptr,task,&reply)==0 &&
         reply.status>=200 && reply.status<300;
     volatile char *auth = request.authorization;
     for (size_t i=0;i<sizeof(request.authorization);++i) auth[i] = 0;

@@ -39,7 +39,10 @@ enum class Signal : uint32_t {
     Delegation, Superseded, Duplicate, Rejected, Submitted, SubmitFailed,
     ModelStarted, ModelFinished, ModelFailed, Acknowledged,
     Deciding, Decided, Undecided, Denied, ReadTimers, ReadAlarms, ReadVolume,
-    ReadRadio, Verified, Unavailable
+    ReadRadio, Verified, Unavailable,
+    Intent, BadArguments, Waiting, Recorded, Dispatched, Reconciled,
+    Uncertain, Replay, StartTimer, CancelTimer, StartAlarm, CancelAlarm,
+    PauseRadio, ResumeRadio, StopRadio, LightOn, LightOff
 };
 struct Notice {
     uint32_t tag = 'E';
@@ -88,6 +91,7 @@ struct Standby {
 
 bool request_body(const char *offer, char *out, size_t capacity);
 bool read_answer(const char *body, size_t length, char *sdp);
+bool read_private_file(const char *path, char *buffer, size_t capacity);
 bool read_key(const char *path, char *key, size_t capacity);
 bool exchange(const char *curl_path, const char *offer, char *answer);
 } // namespace live

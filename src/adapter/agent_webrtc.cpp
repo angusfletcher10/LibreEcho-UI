@@ -5,6 +5,9 @@
 #include "tracking/ring.h"
 extern "C" {
 #include "live_audio_out.h"
+#ifndef LE_AGENT_TEST_PEER
+#include "timezone.h"
+#endif
 }
 #include <opus/opus.h>
 #include <rtc/rtc.h>
@@ -737,6 +740,8 @@ int main(int argc, char **argv)
 {
     if (argc!=2 || !*argv[1]) return 2;
     signal(SIGPIPE,SIG_IGN);
+    // Snapshot timerd's local time zone before any worker thread starts.
+    le_timezone_follow(nullptr);
     rtcInitLogger(RTC_LOG_NONE,nullptr);
     static Call call;
     const char *extra = getenv("LE_AGENT_REPORTS");

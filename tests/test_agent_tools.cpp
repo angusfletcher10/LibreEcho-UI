@@ -126,6 +126,7 @@ int main()
     question.end_ms = 700;
     strcpy(question.text,"How many timers are running?");
     task.history.append(question);
+    task.request = task.history.turns[0];
     policy("timers.read");
     run(task);
     assert(decisions==1 && !strcmp(task.answer,"You have 2 timers running. The next timer has 88 seconds left."));

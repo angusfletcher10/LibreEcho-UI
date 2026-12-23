@@ -416,12 +416,12 @@ int le_llm_http_execute(const char *curl_path,
     return execute(curl_path, request, event_fn, event_context, NULL, response);
 }
 
-int le_llm_http_post_cancelable(const char *curl_path,
+int le_llm_http_request_cancelable(const char *curl_path,
                                 const struct le_llm_http_request *request,
                                 le_llm_http_cancel_fn cancelled, void *context,
                                 struct le_llm_http_response *response)
 {
-    if (!request || request->accept_sse || strcmp(request->method, "POST"))
+    if (!request || request->accept_sse)
         return -1;
     return execute(curl_path, request, NULL, context, cancelled, response);
 }

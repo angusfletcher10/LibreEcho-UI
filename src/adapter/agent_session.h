@@ -6,8 +6,9 @@ extern "C" {
 #endif
 
 struct le_voice_pipeline;
-/* Initialise once before the capture thread starts. */
-void le_agent_owners(const char *timer, const char *audio, const char *radio);
+/* Snapshot the device defaults before agentd installs its own time zone. */
+void le_agent_owners(const char *timer, const char *audio, const char *radio,
+                     const char *zone, const char *zone_config);
 /* Latest tracking session only. Caller owns the output buffer. */
 int le_agent_conversation(char *out, size_t size);
 /* Page recent call events or text without waiting on the archive. */

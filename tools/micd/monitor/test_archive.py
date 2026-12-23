@@ -239,7 +239,7 @@ assert.equal(clipFor({id:0,role:'user',receivedMs:4400,lastReceivedMs:5400},9000
 const call=n=>({id:String(n),started_ms:n});
 assert.deepEqual(mergeIndex([call(4),call(2),call(1)],[call(5),call(4),call(3)],5).map(c=>c.id),
   ['5','4','3','2','1']);
-const item={summary:{reason:'button'},events:[[0,'call.started',35],[225,'delegation.requested',2],
+const item={summary:{reason:'button'},events:[[0,'call.started',35],[225,'delegation.created',2],
   [620,'timer.read',2],[960,'call.ended',-1]],deltas:[['U',0,50,210,'When?'],['A',550,610,845,'Soon.']]};
 assert.deepEqual(timeline(item,500).map(x=>x.at),[0,210,225]);
 assert.deepEqual(timeline(item).filter(x=>x.type==='tools').map(x=>x.at),[225,620]);
@@ -247,6 +247,12 @@ assert.equal(timeline(item).at(-1).detail,'Stopped by button');
 const read=timeline(item).find(e=>e.name==='timer.read');
 assert.equal(read.detail,'Request 2');
 assert.equal(read.label,'Checking active timers');
+const writes=['timer.start','action.proposed','action.waiting','action.recorded',
+  'action.dispatched','action.reconciled','action.uncertain','action.duplicate'];
+const actions=timeline({...item,deltas:[],events:writes.map((name,i)=>[300+i*15,name,3])});
+assert.ok(actions.every(e=>e.type==='tools' && e.label && e.detail==='Request 3'));
+assert.match(actions[5].label,/Confirmed/);
+assert.match(actions[6].label,/Could not confirm/);
 let created=0,started=0,stopped=0;
 globalThis.AudioContext=class {
   constructor(){created++;this.state='running';this.currentTime=3}
