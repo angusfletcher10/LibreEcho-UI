@@ -122,6 +122,27 @@ section{min-width:0;border-radius:17px;border:1px solid var(--line);overflow:hid
 .nosource{display:flex;justify-content:center;align-items:center;flex:1;color:#94a1ab;padding:16px;text-align:center;line-height:1.55;font-size:13px}
 .timeline,footer{grid-column:1/-1}
 .conversation{grid-column:1/-1}
+#callDebug{grid-column:1/-1;border:1px solid var(--line);border-radius:13px;background:var(--panel);padding:0 21px}
+#callDebug summary{display:flex;align-items:center;gap:11px;font-size:13px;cursor:pointer;min-height:47px;color:#bac6cf;list-style:none}
+#callDebug summary::-webkit-details-marker{display:none}
+#callDebug summary:after{content:"";height:6px;width:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg);margin-top:-3px}
+#callDebug[open] summary:after{transform:rotate(225deg);margin-top:4px}
+#beamNow{color:#77d6ff;font-variant-numeric:tabular-nums}
+.debugBody{border-top:1px solid var(--line);padding:15px 0 19px;display:grid;grid-template-columns:minmax(0,1fr);gap:20px;font-size:14px}
+.debugBody fieldset{margin:0;padding:0;min-width:0;border:0;display:grid;gap:6px}
+.debugBody legend{margin-bottom:8px;padding:0;font-weight:590;line-height:1.4}
+.debugBody label{display:grid;grid-template-columns:20px minmax(0,1fr);gap:4px 10px;padding:11px 13px;border:1px solid #2e353c;background:#171d22;border-radius:10px;cursor:pointer}
+.debugBody fieldset:enabled label:hover{background:#20282d}
+.debugBody fieldset:disabled label{cursor:default}
+.debugBody label:has(:checked){background:#102322;border-color:#235449}
+.debugBody input{margin:1px 0;accent-color:var(--accent);width:16px;height:16px}
+.debugBody span{line-height:1.35;font-weight:520}
+.debugBody b{color:var(--accent);font-size:11px;padding:2px 6px;margin-left:5px;border:1px solid #33695d;border-radius:5px}
+.debugBody small,.debugBody p{grid-column:2;margin:0;font-size:13px;line-height:1.5;color:#acb8c3;max-width:98ch}
+.debugBody p{grid-column:1}
+.debugActions{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
+.debugBody output{font-size:13px;line-height:1.5;color:var(--accent)}
+@media(max-width:590px){#callDebug{padding:0 13px}.debugBody label{padding:10px}}
 .conversation .heading{min-height:54px;gap:10px}
 #callState{font-size:13px;color:var(--muted);overflow-wrap:anywhere}
 #callState[data-kind=active]{color:var(--accent)}

@@ -4,10 +4,12 @@
 #include <time.h>
 
 constexpr int LIMIT = RATE*3, RING = LIMIT+16;
+constexpr int DISCOVERY_SAMPLES = (LIMIT/HOP)*HOP;
 static_assert(HOP == LISTENER_HOP && TRACKS <= SOURCES, "listener dimensions");
 
 Ears::Ears(const Mic *array, int count)
-    : raw((size_t)RING*STRIDE), clean((size_t)RING*count), mics(), count(count), discovery(array,count)
+    : raw((size_t)RING*STRIDE), clean((size_t)RING*count), discovered(DISCOVERY_SAMPLES),
+      mics(), count(count), discovery(array,count)
 {
     /* A mute or capture restart invalidates every prior sample index. */
     timespec now;
@@ -38,6 +40,16 @@ int Ears::center_history(uint64_t first, uint8_t *out) const
     return 0;
 }
 
+int Ears::discovery_history(uint64_t first, uint8_t *out) const
+{
+    if (first%HOP || first>next || next-first>DISCOVERY_SAMPLES) return -1;
+    for (uint64_t at = first; at+HOP<next; at+=HOP) {
+        memcpy(out,&discovered[at%DISCOVERY_SAMPLES],HOP*sizeof(int16_t));
+        out += HOP*sizeof(int16_t);
+    }
+    return 0;
+}
+
 void Ears::push(const uint8_t *hop, const Frame *frame, const Audio *audio, Listener *p,
                 const uint8_t *original)
 {
@@ -54,6 +66,8 @@ void Ears::push(const uint8_t *hop, const Frame *frame, const Audio *audio, List
         p->center[i] = clip(clean[at*count+center]*middle.gain);
     }
     p->bearing = discovery.process(hop, p->discovery);
+    if (p->sample>=HOP)
+        memcpy(&discovered[(p->sample-HOP)%DISCOVERY_SAMPLES],p->discovery,sizeof(p->discovery));
     discovery.growth(p->growth);
     for (int s = 0; frame && s < TRACKS; s++) {
         if (frame->bearing[s] < 0) continue;

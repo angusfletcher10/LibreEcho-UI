@@ -1,6 +1,6 @@
 import {Conversation, callId, displayTranscript, matchesCall, voiceGain} from './conversation.mjs';
 
-// The only audio history lives here. An ID never follows a reused track slot.
+// Live rolling buffer. An ID never follows a reused track slot.
 const $ = id => document.getElementById(id);
 const rate=16000, hop=256, step=hop/rate, capacity=3750;
 const colors=['#ffba75','#b297ff','#71bbff','#fe8ba8','#bae683'];
@@ -17,7 +17,7 @@ const fixed={
   center:{name:'Center mic',sub:'Calibrated input',color:'#a4bed5',icon:'mic'},
   uplink:{name:'Call mic',sub:'Before Opus encoding',color:'#77d6ff',icon:'mic'},
   speaker:{name:'Dot speaker',sub:'System playback mix',color:'#ffcb7a',icon:'volume'},
-  agent:{name:'Legacy feed',sub:'Wake service audio',color:'#8bdecf',icon:'agent'}
+  agent:{name:'Wake feed',sub:'Separate from call mic',color:'#8bdecf',icon:'agent'}
 };
 const micAngles=[150,210,270,330,30,90,null];
 const micKeys=micAngles.map((angle,i)=>{
@@ -337,7 +337,9 @@ function updateTextScroll() {
 function messageCue(c,m) {
   if (!c?.capture_id || !Number.isSafeInteger(c.emitted_sample)) return null;
   const input=m.role==='user', key=input?'uplink':'speaker';
-  const ms=Math.max(0,m.receivedMs-(input?2500:150));
+  const batch=Math.max(c.ready_ms??0,c.media?.batch_ms??0);
+  const ms=input && m.id===0 && m.receivedMs<=batch+2500 ? 0 :
+    Math.max(0,m.receivedMs-(input?2500:150));
   const target=Math.floor((c.emitted_sample+ms*16-first)/hop);
   if (target<oldest()) return null;
   // The call flag trails the wake emission by a few hops. The mixer can
@@ -621,6 +623,11 @@ function showCall(n,frame) {
   const stale=inCall && (n-frame.observed)*step>1.5;
   const status=$('callState');
   $('callPanel').hidden=!c && !inCall;
+  if ($('liveEvents')?.open && typeof window!=='undefined' && window.dispatchEvent) {
+    const item=conversations.get(callId(owner));
+    window.dispatchEvent(new CustomEvent('dot:call',{detail:{summary:c,rows:item?.rows??[],
+      through:following?elapsed:Infinity}}));
+  }
   const failed=c?.reason && !['button','standby','stop','timeout'].includes(c.reason);
   status.dataset.kind=failed?'error':inCall?'active':'';
   if (!inCall && !c) {
@@ -732,6 +739,8 @@ function ingest(meta, samples) {
     $('playAudio').disabled=false;
     $('capture').hidden=false;
     status(casting?'Demo input':'USB connected',casting?'demo':'ready');
+    if (casting) controlState(false,'Demo · No device controls');
+    else if (connection) sendControls(true);
   }
   if (end>=180) retryCount=0;
 }
@@ -747,7 +756,82 @@ function notice(text,detail,busy) {
   $('notice').querySelector('.spinner').hidden=!busy;
   $('retry').hidden=busy;
 }
+export function callInput(frame) {
+  if (!frame?.call) return 'Idle';
+  if (frame.call===37) return 'Center mic';
+  const mode=['Directional','Following','Holding','Center','Discovery'][frame.call_mode??0];
+  return deg((frame.call-1)*10)+' · '+mode;
+}
+
+let controlRequest, renewControls, changeQueued=false;
+const micOption=id=>Number($(id).querySelector('input:checked').value);
+function selectDefaults() {
+  for (const id of ['wakeMic','actionMic']) $(id).querySelector('input[value="0"]').checked=true;
+}
+function controlState(enabled, label) {
+  if (typeof document==='undefined' || !$('wakeMic')) return;
+  $('actionMic').disabled=$('wakeMic').disabled=!enabled;
+  $('micReset').disabled=!enabled || !micOption('actionMic') && !micOption('wakeMic');
+  $('debugState').textContent=label;
+}
+function clearControls() {
+  clearTimeout(renewControls);
+  controlRequest?.abort();
+  controlRequest=null;
+  changeQueued=false;
+  if (typeof document==='undefined' || !$('wakeMic')) return;
+  selectDefaults();
+  controlState(false,'Waiting for USB');
+}
+async function sendControls(read=false,renew=false) {
+  if (casting || !connection || !end || stopped) return;
+  const check=read===true;
+  clearTimeout(renewControls);
+  if (controlRequest) {
+    if (!check) changeQueued=true;
+    return;
+  }
+  const wake=micOption('wakeMic'), action=micOption('actionMic');
+  if (!check) controlState(true,'Applying…');
+  const req=controlRequest=new AbortController();
+  const guard=setTimeout(()=>req.abort(),7000);
+  try {
+    const res=await fetch(check?'/settings':renew?'/renew':'/debug',{method:'POST',signal:req.signal,
+      headers:{...callHeaders,'Content-Type':'application/json'},
+      body:check?undefined:JSON.stringify({wake,action})});
+    if (!res.ok) throw Error();
+    const applied=await res.json();
+    if (controlRequest!==req || changeQueued) return;
+    // A reset or a newer choice in another tab ends our renewal.
+    const observe=check || (renew && (wake!==applied.wake || action!==applied.action));
+    if (observe) {
+      if (![0,1,2].includes(applied.wake)||![0,1].includes(applied.action)) throw Error();
+      $('wakeMic').querySelector('input[value="'+applied.wake+'"]').checked=true;
+      $('actionMic').querySelector('input[value="'+applied.action+'"]').checked=true;
+    } else if (wake!==applied.wake || action!==applied.action) throw Error();
+    if (applied.wake || applied.action) {
+      controlState(true,observe?'Temporary override on Dot':'Live override');
+      // A newly opened tab may observe another tab's settings, but
+      // cannot keep that tab's override alive.
+      renewControls=setTimeout(()=>sendControls(observe,!observe),4000);
+    } else controlState(true,'Using defaults');
+  } catch {
+    if (controlRequest!==req || changeQueued) return;
+    controlState(!check,'Settings unavailable · Checking again…');
+    renewControls=setTimeout(()=>sendControls(true),5000);
+  } finally {
+    clearTimeout(guard);
+    if (controlRequest===req) {
+      controlRequest=null;
+      if (changeQueued) {
+        changeQueued=false;
+        sendControls();
+      }
+    }
+  }
+}
 function unsubscribe() {
+  clearControls();
   clearTimeout(sessionTimer);
   clearTimeout(retryTimer);
   retryTimer=null;
@@ -797,6 +881,7 @@ function reset() {
   $('messages').activeCue=null;
   $('callPanel').hidden=true;
   $('callNote').textContent='';
+  if (typeof window!=='undefined' && window.dispatchEvent) window.dispatchEvent(new Event('dot:reset'));
   fillPicker();
   live=true;
   if (typeof active==='number') active='discovery';
@@ -817,6 +902,7 @@ function disconnect() {
   notice('Monitor disconnected','Audio history cleared. The Dot continues running.',false);
 }
 async function connect() {
+  window.removeEventListener('hashchange',startLive);
   reset();
   const request=new AbortController();
   connection=request;
@@ -836,7 +922,7 @@ async function connect() {
     casting=response.headers.get('X-Input')==='demo';
     $('refreshCalls').disabled=casting;
     if (!casting) refreshCalls();
-    $('device').textContent=casting?'Synthetic room':'Echo Dot  ·  2nd gen';
+    $('status').title=casting?'Synthetic room':'Echo Dot · 2nd gen';
     const reader=response.body.getReader();
     const decoder=new TextDecoder();
     let tail=new Uint8Array(0);
@@ -1286,6 +1372,11 @@ function bindControls() {
   $('back100').onclick=()=>stepBy(-1);
   $('next5').onclick=()=>skip(5);
   $('back5').onclick=()=>skip(-5);
+  $('wakeMic').onchange=$('actionMic').onchange=sendControls;
+  $('micReset').onclick=()=>{
+    selectDefaults();
+    sendControls();
+  };
   $('powerButton').onclick=()=>{if(stopped||connection||retryTimer)disconnect();else{retryCount=0;connect()}};
   $('retry').onclick=()=>{retryCount=0;connect()};
   $('about').onclick=()=>$('info').showModal();
@@ -1310,7 +1401,7 @@ function bindControls() {
   $('mixes').onclick=()=>{tab='mixes';draw()};
   $('mics').onclick=()=>{tab='mics';draw()};
   window.addEventListener('keydown',e=>{
-    if (gesture || $('info').open || $('replace').open || ['INPUT','SELECT','SUMMARY'].includes(e.target.tagName) ||
+    if ($('liveView').hidden || e.target.closest?.('#views,#callDebug') || gesture || $('info').open || $('replace').open || ['INPUT','SELECT','SUMMARY'].includes(e.target.tagName) ||
         e.target.closest?.('#callPanel') || e.ctrlKey||e.metaKey||e.altKey) return;
     if(e.code==='Space') {if(!e.repeat) togglePlay()}
     else if(e.code==='ArrowLeft') e.shiftKey?skip(-5):stepBy(-1);
@@ -1325,6 +1416,12 @@ function bindControls() {
     else if(e.code==='End') seek(end);
     else return;
     e.preventDefault();
+  });
+  window.addEventListener('dot:library',()=>{
+    if (listening && !live) pauseAt(playhead());
+    else { listening=false; updatePlay(); }
+    playRequest++;
+    stopAudio();
   });
   window.addEventListener('pagehide',disconnect);
 }
@@ -1622,15 +1719,15 @@ function showMap(n,frame,angle) {
     let button=pointNodes.get(key);
     if (!button) {
       button=document.createElement('button');button.className='point';
-      button.innerHTML='<i></i><em>#'+key+'<span> → Legacy</span></em>';
+      button.innerHTML='<i></i><em>#'+key+'<span> → Wake</span></em>';
       button.onclick=()=>choose(key);
       $('points').append(button);pointNodes.set(key,button);
     }
-    const matchesLegacy=frame.route.key===key;
+    const matchesLegacy=!frame.call && frame.route.key===key;
     button.querySelector('em span').hidden=!matchesLegacy;
     button.classList.toggle('wakeSource',wakeId===key);
     button.setAttribute('aria-label','Select source '+key+' at '+a+' degrees'+
-      (wakeId===key?', wake source':'')+(matchesLegacy?', matches the legacy feed':''));
+      (wakeId===key?', wake source':'')+(matchesLegacy?', matches the wake feed':''));
     button.title=button.getAttribute('aria-label');
     button.classList.toggle('left',Math.abs(p[0])+button.lastElementChild.offsetWidth+25>w/2 ? p[0]>0 : p[0]<0);
     button.classList.toggle('selected',key===active);
@@ -1643,6 +1740,15 @@ function showMap(n,frame,angle) {
     c.beginPath();c.moveTo(r+5,0);c.lineTo(r-9,-6);c.lineTo(r-6,0);c.lineTo(r-9,6);
     c.closePath();c.lineWidth=2;c.strokeStyle='#0e191a';c.stroke();c.fillStyle=mint;c.fill();c.restore();
   }
+  if (frame?.call && frame.call!==37) {
+    const a=10*(frame.call-1);
+    const color=fixed.uplink.color;
+    line(c,[0,0],polar(a,r+5),color,3);
+    c.save();c.rotate(rad(a));
+    c.beginPath();c.arc(r+5,0,5,0,Math.PI*2);
+    c.fillStyle=color;c.fill();c.strokeStyle='#0c1219';c.lineWidth=2;c.stroke();c.restore();
+  }
+  $('beamNow').textContent=callInput(frame);
   const recent=lastWake(n);
   const pulse=recent && n-recent.n<85 && recent.angle>=0;
   dot(c,clamp(r*.248,29,54),pulse?recent.angle:bearing,pulse);
@@ -1684,7 +1790,7 @@ function showList(n,frame) {
       button.style.setProperty('--color',col);
       button.innerHTML='<span class="badgeIcon">'+icon(info?.icon||'target')+
         '</span><span class="track"><span class="channelTitle"><strong></strong>'+
-        '<span class="wakeBadge" hidden>Wake</span><span class="agentBadge" hidden>→ Legacy</span>'+
+        '<span class="wakeBadge" hidden>Wake</span><span class="agentBadge" hidden>→ Wake</span>'+
         '</span><small></small></span><canvas aria-hidden="true"></canvas><span class="level"></span>';
       button.onclick=()=>choose(key);
       button.querySelector('strong').textContent=title(key);
@@ -1692,21 +1798,22 @@ function showList(n,frame) {
     }
     if (list.children[index]!==button) list.insertBefore(button,list.children[index]||null);
     const available=!!channel(frame,key);
-    const matchesLegacy=frame?.route.key===key;
+    const matchesLegacy=!frame?.call && frame?.route.key===key;
     button.querySelector('.agentBadge').hidden=!matchesLegacy;
     button.querySelector('.wakeBadge').hidden=key!==wakeId;
     button.classList.toggle('gone',!available);
     button.setAttribute('aria-pressed',String(active===key));
     let sub=info?.sub || 'Out of track';
-    if (key==='agent' && frame) sub=frame.route.label;
+    if (key==='agent' && frame) sub=frame.call?'Separate from call mic':frame.route.label;
+    else if (key==='uplink' && frame?.call) sub=callInput(frame);
     else if (source) {
       sub=deg(source.angle);
       if (source.snr!=null) sub+=' · '+source.snr.toFixed(1)+' dB SNR';
       if (source.held) sub+=' · Held';
     } else if(frame && !available) sub=info?'Unavailable':'Source ended';
     button.querySelector('small').textContent=sub;
-    button.title=(key==='agent'?'Legacy audio from the wake service':title(key))+' · '+sub+
-      (matchesLegacy?' · Matches the legacy feed exactly':'')+
+    button.title=(key==='agent'?'Wake service audio':title(key))+' · '+sub+
+      (matchesLegacy?' · Matches the wake feed exactly':'')+
       (wakeId===key?' · Assigned to the last Alexa wake':'');
     const amp=dbfs(level(frame,key));
     button.querySelector('.level').textContent=Number.isFinite(amp)?amp.toFixed(1):'—';
@@ -2016,6 +2123,7 @@ function showHistory(head) {
 function draw() {
   const head=playhead(), n=Math.min(end-1,Math.floor(head)), frame=at(n);
   let angle=active==='discovery'?frame?.bearing:fixed[active]?.angle;
+  if (active==='uplink' && frame?.call && frame.call!==37) angle=10*(frame.call-1);
   const input=active==='agent'?frame?.route.key:active;
   if(typeof input==='number')angle=frame?.sources.find(s=>s.id===input)?.angle;
   if(angle<0 || !frame)angle=null;
@@ -2029,13 +2137,24 @@ function draw() {
 }
 let lastDraw=0;
 function paint(ms) {
-  if (ms-lastDraw>(listening&&(loop||zoomSpan)?32:65)) {draw();lastDraw=ms}
+  if (!$('liveView').hidden && ms-lastDraw>(listening&&(loop||zoomSpan)?32:65)) {draw();lastDraw=ms}
   requestAnimationFrame(paint);
+}
+// A link to a saved call must not open the raw microphone feed. Subscribe
+// once on the first live view, or when the user explicitly connects.
+function startLive() {
+  if (location.hash==='#conversations') {
+    window.addEventListener('hashchange',startLive);
+    return;
+  }
+  window.removeEventListener('hashchange',startLive);
+  connect();
 }
 if (typeof document!=='undefined') {
   bindControls();
   gain();
-  connect();
+  if (location.hash==='#conversations') disconnect();
+  startLive();
   setInterval(pumpAudio,25);
   setInterval(pollCall,350);
   requestAnimationFrame(paint);

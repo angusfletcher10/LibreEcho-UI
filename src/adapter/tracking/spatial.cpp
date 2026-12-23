@@ -29,7 +29,7 @@ struct Spatial::State {
     Mic mics[MICS];
     int count;
     uint64_t tick;
-    int locked, fixed, candidate, matches;
+    int locked, fixed, candidate, matches, rendered;
 };
 
 using State = Spatial::State;
@@ -266,6 +266,7 @@ static int process(State *s, const Channel &input, int16_t *output,
         }
         best = s->locked;
     }
+    s->rendered = 10*best;
     synthesis(s, input, s->mix.overlap, best, output);
     if (shadow) {
         analysis(s, &s->ref, nullptr, shadow);
@@ -278,8 +279,15 @@ static int process(State *s, const Channel &input, int16_t *output,
 Spatial::Spatial(const Mic *mics, int count) : state(create(mics,count)) {}
 Spatial::Spatial(const Spatial &other) : state(std::make_unique<State>(*other.state)) {}
 Spatial::~Spatial() = default;
+int Spatial::rendered_angle() const { return state->rendered; }
 void Spatial::fixed(int angle) { ::fixed(state.get(),angle); }
 void Spatial::lock(int angle) { ::lock(state.get(),angle); }
+void Spatial::follow(bool enabled)
+{
+    if (state->fixed == !enabled) return;
+    state->fixed = !enabled;
+    state->matches = 0;
+}
 void Spatial::growth(uint8_t ranked[3]) const { ::growth(state.get(),ranked); }
 
 int Spatial::process(const uint8_t *raw, int16_t *output, const int16_t *shadow,

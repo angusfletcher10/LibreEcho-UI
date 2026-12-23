@@ -8,6 +8,10 @@ c++ -D_DARWIN_C_SOURCE -std=c++17 -Wall -Wextra -Werror -Isrc -Isrc/adapter test
     '-DLE_AGENT_KEY="fixture.key"' src/adapter/agent_live.cpp src/adapter/agent_signaling.cpp \
     "$work/json.o" "$work/http.o" -o "$work/check"
 (cd "$work" && ./check)
+c++ -D_DARWIN_C_SOURCE -std=c++17 -Wall -Wextra -Werror -Isrc -Isrc/adapter \
+    '-DLE_AGENT_CONVERSATIONS="./timeline"' tests/test_agent_archive.cpp \
+    src/adapter/agent_archive.cpp -o "$work/archive"
+(cd "$work" && ./archive)
 
 # Use two public system roots. No network or signing keys are needed.
 export LE_AGENT_CA_BUNDLE="$work/roots.pem"

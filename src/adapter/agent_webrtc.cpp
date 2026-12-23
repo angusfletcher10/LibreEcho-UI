@@ -344,6 +344,7 @@ struct Call {
 
     bool connect_peer(const char *curl_path);
     void report(int64_t now, bool final = false);
+    void notice(Signal signal, int value = -1);
     bool control();
     bool encode(bool hold);
     bool transmit(const Encoded &packet);
@@ -415,6 +416,13 @@ bool Call::connect_peer(const char *curl_path)
     return rtcSetRemoteDescription(pc,answer,"answer")==0;
 }
 
+void Call::notice(Signal signal, int value)
+{
+    if (reports<0 || signal==Signal::None) return;
+    Notice n{'E',signal,value,media.events_dropped};
+    if (send(reports,&n,sizeof(n),MSG_DONTWAIT)!=(ssize_t)sizeof(n)) ++media.events_dropped;
+}
+
 bool Call::control()
 {
     static char event[EVENT_MAX+1];
@@ -429,7 +437,9 @@ bool Call::control()
         if (!length || memchr(event,0,(size_t)length)) return false;
         event[length] = 0;
         Delta delta;
-        if (!state.event(event,ring_now(),&delta)) return false;
+        bool open = state.event(event,ring_now(),&delta);
+        notice(state.signal);
+        if (!open) return false;
         if (reports>=0 && delta.role) {
             delta.dropped = media.dropped;
             if (!delta.text[0] || send(reports,&delta,sizeof(delta),MSG_DONTWAIT)!=(ssize_t)sizeof(delta))

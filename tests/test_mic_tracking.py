@@ -98,6 +98,81 @@ def check_steering(tracker, stream, pipe, capture, end):
         assert 0 in angles[-20:], angles[-20:]
 
 
+def check_call_controls(tracker, stream, pipe, capture, end):
+    """Output time stays continuous while switching to and from the centre."""
+    import numpy as np
+    from tools.micd import scene
+
+    n = 256
+    rng = np.random.default_rng(15)
+    voice = rng.normal(0, .005, 48*n)
+    blocks = scene.pack(scene.project([(voice, 0)], noise=.0001))
+    for params in (dict(wake=3, action=1), dict(wake=1, action=2),
+                   dict(wake=True, action=0), dict(wake=2, action=1, extra=1)):
+        with request(tracker, 'call_debug', **params) as reply:
+            assert reply.read(1) == b''
+    changed = False
+    for button in (False, True):
+        trigger = dict(button=True) if button else dict(azimuth=350)
+        # Set the override before the wake. Compare the buffered samples
+        # against the matching live lanes, including Discovery's lookahead.
+        with request(tracker, 'call_debug', wake=2, action=1) as reply:
+            assert reply.read() == bytes([1])
+        recent = []
+        for j in range(4):
+            pipe.sendall(blocks[j*n*27:(j+1)*n*27])
+            recent.append(stream.read(3128))
+            end += n
+        start = end-3*n
+        buffered = (b''.join(row[568:1080] for row in recent[2:]) if button else
+                    b''.join(row[56:568] for row in recent[1:]))
+        assert any(buffered)
+        with request(tracker, 'subscribe_turn', capture_id=capture, first=start,
+                     **trigger, call=True) as prior:
+            assert prior.read(len(buffered)) == buffered
+            for j in range(2):
+                pipe.sendall(blocks[j*n*27:(j+1)*n*27])
+                packet = stream.read(3128)
+                if button or j:
+                    assert prior.read(2*n) == (packet[568:1080] if button else recent[-1][56:568])
+                recent.append(packet)
+                end += n
+        with request(tracker, 'call_debug', wake=0, action=0) as reply:
+            assert reply.read() == bytes([1])
+        with request(tracker, 'subscribe_turn', capture_id=capture, first=end-n,
+                     **trigger, call=True) as turn:
+            assert len(turn.read(2*n)) == 2*n
+            with request(tracker, 'subscribe_render', capture_id=capture, first=end-n) as render:
+                for i in range(48):
+                    if i in (0, 8, 40):
+                        wake, action = {0:(1, 0), 8:(2, 1), 40:(0, 0)}[i]
+                        with request(tracker, 'call_debug', wake=wake, action=action) as reply:
+                            assert reply.read() == bytes([1])
+                        with request(tracker, 'call_settings') as reply:
+                            assert reply.read() == bytes([wake, action])
+                    if button and i==12:
+                        blocks = scene.pack(scene.project([(voice*8, 170)], noise=.0001))
+                    pipe.sendall(blocks[i*n*27:(i+1)*n*27])
+                    packet = stream.read(3128)
+                    sample, cid, magic, beam, mode, ref = struct.unpack_from('<QQIBBB', render.read(536))
+                    assert (sample, cid, magic, beam) == (end, capture, 0x3152454c, packet[55])
+                    assert mode == ((4 if action else 3) if button else (1, 2, 3)[wake])
+                    if mode == 2:
+                        assert beam == 36
+                    if i:
+                        audio = turn.read(2*n)
+                        if mode == 3:
+                            assert beam == 37 and audio == previous
+                        if mode == 4:
+                            assert beam != 37 and audio == packet[568:1080]
+                            stable = struct.unpack_from('<i', packet, 48)[0]
+                            if 150 <= 10*(beam-1) <= 190 and abs(stable-170)>40:
+                                changed = True
+                    previous = packet[56:568]
+                    end += n
+    assert changed, 'Discovery call did not show the fast beam change'
+
+
 def check_render_shift(stream, pipe, render, reference):
     """Playback latency can change without losing a reference packet."""
     import numpy as np
@@ -214,6 +289,10 @@ def check_echo(root, mic, tracker, muted):
                                                capture_id=capture, first=(i-8)*n,
                                                azimuth=90, call=True))
                     steered = np.frombuffer(turn.read(8*2*n), '<i2').astype(float)
+                    archive = stack.enter_context(request(tracker, 'subscribe_render',
+                                                  capture_id=capture, first=(i-8)*n))
+                    with request(tracker, 'get_history', samples=n) as history:
+                        assert len(history.read()) == n*27
                     assert np.mean(steered**2) < 300**2
                 if i >= 352:
                     live.append(np.frombuffer(turn.read(2*n), '<i2'))
@@ -228,6 +307,12 @@ def check_echo(root, mic, tracker, muted):
                     if i >= 352:
                         assert 1 <= beam <= 36
                         assert block[6752:7264] == live[-1].tobytes()
+                    if i >= 351:
+                        copy = archive.read(536)
+                        assert struct.unpack_from('<QQIBBB', copy) == (
+                            (i-1)*n, capture, 0x3152454c, packet[55], 1, ref)
+                        assert copy[24:] == block[7264:]
+                        assert block[3164] == 1
                     if i == 399:
                         assert ref and 9*n < delay < 11*n, (ref, delay)
                         assert any(block[7264:])
@@ -258,6 +343,8 @@ def check_echo(root, mic, tracker, muted):
             turn.close()
             monitor.close()
             check_steering(tracker, stream, pipe, capture, (hops-1)*n)
+            assert archive.read(1) == b''
+            check_call_controls(tracker, stream, pipe, capture, (hops-1+280)*n)
             check_render_shift(stream, pipe, render, reference)
             muted.set()
             pipe.sendall(raw[0].tobytes())
@@ -311,6 +398,10 @@ for _ in range(500):
             wait_for(lambda: mic.is_socket() and tracker.is_socket())
             assert not call(mic, 'status')['capture']['active']
             with request(tracker, 'subscribe_monitor') as idle:
+                assert not idle.read(1)
+            with request(tracker, 'subscribe_render', capture_id=1, first=0) as idle:
+                assert not idle.read(1)
+            with request(tracker, 'call_debug', wake=1, action=0) as idle:
                 assert not idle.read(1)
             assert not (root / 'opens').exists()
             call(mic, 'set_mix', mode='single')

@@ -124,7 +124,7 @@ BTD_OBJECTS = $(BTD_SOURCES:src/%.c=$(BUILD)/%.o)
 AIRPLAYD_OBJECTS = $(AIRPLAYD_SOURCES:src/%.c=$(BUILD)/%.o)
 TTSD_OBJECTS = $(TTSD_SOURCES:src/%.c=$(BUILD)/%.o)
 STTD_OBJECTS = $(STTD_SOURCES:src/%.c=$(BUILD)/%.o)
-AGENTD_OBJECTS = $(AGENTD_SOURCES:src/%.c=$(BUILD)/%.o) $(BUILD)/adapter/agent_session.o
+AGENTD_OBJECTS = $(AGENTD_SOURCES:src/%.c=$(BUILD)/%.o) $(BUILD)/adapter/agent_session.o $(BUILD)/adapter/agent_archive.o
 ESPHOMED_OBJECTS = $(ESPHOMED_SOURCES:src/%.c=$(BUILD)/%.o)
 LIVED_OBJECTS = $(LIVED_SOURCES:src/%.c=$(BUILD)/%.o)
 LOGD_OBJECTS = $(LOGD_SOURCES:src/%.c=$(BUILD)/%.o)
@@ -234,7 +234,7 @@ $(BUILD)/libreecho-sttd: $(STTD_OBJECTS)
 	$(CROSS_COMPILE)$(CC) $(CFLAGS) $(STTD_OBJECTS) $(LDFLAGS) -o $@
 
 # Keep C++ local to the conversation loop. No C++ runtime dependencies.
-$(BUILD)/adapter/agent_session.o: src/adapter/agent_session.cpp src/adapter/agent_session.h src/adapter/agent_live.h
+$(BUILD)/adapter/agent_session.o $(BUILD)/adapter/agent_archive.o: $(BUILD)/adapter/%.o: src/adapter/%.cpp src/adapter/agent_session.h src/adapter/agent_live.h src/adapter/agent_archive.h
 	@mkdir -p $(@D)
 	$(CROSS_COMPILE)$(CXX) $(CPPFLAGS) $(filter-out -std=%,$(CFLAGS)) $(CXXFLAGS) \
 		-std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -MMD -MP -Isrc -c $< -o $@

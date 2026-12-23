@@ -503,7 +503,7 @@ track open, including the wait for the parent. It cannot confirm remote
 delivery. The longest observed pause between incoming packets is
 `longest_gap_ms`.
 
-`conversation_transcript` reads a separate RAM-only store for four calls,
+`conversation_transcript` reads an in-memory cache of four calls,
 each limited to 1536 fragments or 60 KiB of encoded rows. Request
 `started_ms`, `capture_id`, `trigger_sample` and a zero-based `cursor` as
 integers. Replies use a decimal string for the capture ID to preserve
@@ -513,7 +513,26 @@ are positions on the [Live session timeline](https://developers.openai.com/api/r
 or −1 if unavailable. Receipt uses the Dot's call clock. Neither is a
 measurement of when sound leaves the speaker. Missing, oversized or
 undeliverable text increments a drop counter. Restarting the agent clears
-the text store. No REST endpoint exposes it.
+the cache. Set `events:true` on the same request for an independent cursor
+of [milliseconds, event type, value] rows, with the same bounds. Raw
+network event bodies, credentials and remote IDs stay out of diagnostics.
+
+On a completed marked call, agentd writes a separate private JSON file under
+`conversations.jsonl.d/`, together with a stereo PCM16 WAV for a connected
+call. The WAV begins at the emission sample. The left channel is the call
+mic. The right channel comes from the passive `subscribe_render` mixer tap
+bound to the same capture ID and start sample. Missing reference periods
+stay silent. Mute or capture loss discards the audio. Files are committed
+after stream teardown. The private USB monitor verifies the Mac copy before
+removing only the corresponding WAV. See the [archive and retention
+rules](../../tools/micd/monitor/README.md#conversations-and-usb-transfer).
+
+The private `call_debug` request accepts only `wake` (0 follow nearby, 1
+hold, 2 center) and `action` (0 center, 1 discovery) during existing capture.
+The default is zero for both. A 12-second monotonic lease covers non-default
+choices. Only the marked turn is affected. Every mode uses one hop of
+lookahead to prevent gaps on a switch. Byte 3164 in LEM1 distinguishes
+legacy timing (0), follow (1), hold (2), center (3) and discovery (4).
 
 Keep a single raw device key in `/data/libreecho/agentd/openai.key`
 under a service-private directory. The file must be owned by the service

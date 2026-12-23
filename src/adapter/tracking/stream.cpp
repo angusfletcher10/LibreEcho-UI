@@ -65,7 +65,12 @@ int stream_listen(const char *path)
 static int16_t calibrated[HOP];
 #endif
 
-enum Mode { REQUEST, HISTORY, LEGACY, RAW, LISTENER, SOURCE, DIRECTION, MONO, TURN, BUTTON, MONITOR };
+enum Mode { REQUEST, HISTORY, LEGACY, RAW, LISTENER, SOURCE, DIRECTION, MONO, TURN, BUTTON, MONITOR, RENDER };
+
+struct CallSettings {
+    uint8_t wake = CALL_FOLLOW, action = CALL_MIDDLE;
+    int64_t expires = 0;
+};
 
 // Optional, read-only USB lab subscription. One sample clock for all
 // seven raw lanes, the actual live turn and the pre-delay speaker mix.
@@ -77,7 +82,7 @@ struct Monitor {
     int16_t delay_samples;
     uint8_t turn, render;
     float snr_db[SOURCES];
-    uint8_t held[SOURCES], reserved[4];
+    uint8_t held[SOURCES], mode, reserved[3];
     int16_t raw[MICS][HOP], mic[HOP], speaker[HOP];
 };
 static_assert(offsetof(Monitor,raw) == 3168 && sizeof(Monitor) == 7776);
@@ -91,6 +96,8 @@ struct Peer {
     size_t sent = 0, used = 0;
     std::unique_ptr<Spatial> focus;
     uint8_t call = CALL_IDLE;
+    uint64_t first = 0;
+    bool primed = false;
     int source = 0;
     /* Legacy clients have connection-relative clocks and lifecycle events. */
     uint64_t sample = 0;
@@ -179,7 +186,7 @@ static int source_slot(const Listener *block, int id)
 
 /* Queue [first,end) and live audio on one connection. A delayed wake
  * cannot open capture or claim samples on a replacement sample clock. */
-static int turn(Peer *p, const Ears &ears, const char *args)
+static int turn(Peer *p, const Ears &ears, const char *args, const CallSettings &settings)
 {
     uint64_t capture, first, angle = 0, end = ears.end();
     if (!end || !take(&args,"\"capture_id\":") || !number(&args,&capture) ||
@@ -192,23 +199,32 @@ static int turn(Peer *p, const Ears &ears, const char *args)
     /* A history inspection or monitor subscription must not light the ring. */
     bool call = take(&args,",\"call\":true");
     if (strcmp(args,"}}\n")) return -1;
+    p->first = first;
     int count = (int)(end-first);
     p->used = count*sizeof(int16_t);
     p->data.resize(p->used + QUEUE_HOPS*HOP*sizeof(int16_t));
     if (button) {
         p->mode = BUTTON;
         if (call) p->call = CALL_CENTER;
+        if (call && settings.action==CALL_DISCOVERY && count) {
+            // The last buffered hop is the next live Discovery output.
+            p->used -= HOP*sizeof(int16_t);
+            p->primed = true;
+            return ears.discovery_history(first,p->data.data());
+        }
         return ears.center_history(first,p->data.data());
     }
-    if (count && ears.history(end,count,(int)angle,p->data.data()) != count) return -1;
     p->focus = ears.focus((int)angle,true);
     if (!p->focus) return -1;
     if (call) p->call = 1 + ((angle+5)/10)%36;
     p->mode = TURN;
+    if (call && settings.wake==CALL_MIDDLE) return ears.center_history(first,p->data.data());
+    if (count && ears.history(end,count,(int)angle,p->data.data()) != count) return -1;
     return 0;
 }
 
-static int handshake(Peer *p, const Ears &ears, const Listener *latest, Beam &beam)
+static int handshake(Peer *p, const Ears &ears, const Listener *latest, Beam &beam,
+                     CallSettings &settings)
 {
     size_t left = sizeof(p->request)-1-p->received;
     ssize_t got = read(p->fd,p->request+p->received,left);
@@ -232,7 +248,8 @@ static int handshake(Peer *p, const Ears &ears, const Listener *latest, Beam &be
         p->mode = MONO;
 #endif
     } else if (take(&s,"subscribe_turn\",\"args\":{")) {
-        return turn(p,ears,s);
+        if (settings.expires && now_ms()>=settings.expires) settings = {};
+        return turn(p,ears,s,settings);
     } else if (take(&s,"subscribe_detector\",\"args\":{")) {
         if (!ears.capture_id()) return -1;
         p->mode = LISTENER;
@@ -245,6 +262,32 @@ static int handshake(Peer *p, const Ears &ears, const Listener *latest, Beam &be
         if (!ears.end()) return -1; // Never start capture for diagnostics.
         p->mode = MONITOR;
         bytes = sizeof(Monitor);
+    } else if (take(&s,"subscribe_render\",\"args\":{\"capture_id\":")) {
+        if (!ears.end() || !number(&s,&value) || value != ears.capture_id() ||
+            !take(&s,",\"first\":") || !number(&s,&p->first) ||
+            p->first > ears.end() || p->first%HOP) return -1;
+        p->mode = RENDER;
+        bytes = sizeof(CallRender);
+    } else if (take(&s,"call_settings\",\"args\":{")) {
+        if (!ears.end() || strcmp(s,"}}\n")) return -1;
+        if (settings.expires && now_ms()>=settings.expires) settings = {};
+        p->mode = HISTORY;
+        p->data = {uint8_t(settings.wake-CALL_FOLLOW),uint8_t(settings.action-CALL_MIDDLE)};
+        p->used = 2;
+        return 0;
+    } else if (take(&s,"call_debug\",\"args\":{\"wake\":")) {
+        uint64_t action;
+        if (!ears.end() || !number(&s,&value) || value>2 ||
+            !take(&s,",\"action\":") || !number(&s,&action) || action>1 ||
+            strcmp(s,"}}\n")) return -1;
+        // Renewed over USB. Browser, server or cable loss restores normal DSP.
+        settings.wake = value==2 ? CALL_MIDDLE : value==1 ? CALL_HOLD : CALL_FOLLOW;
+        settings.action = action ? CALL_DISCOVERY : CALL_MIDDLE;
+        settings.expires = value || action ? now_ms()+12000 : 0;
+        p->mode = HISTORY;
+        p->data.assign(1,1);
+        p->used = 1;
+        return 0;
     } else if (take(&s,"subscribe_source\",\"args\":{\"id\":")) {
         if (!number(&s,&value) || !value || value > INT32_MAX ||
             source_slot(latest,(int)value) < 0) return -1;
@@ -373,14 +416,42 @@ static int legacy(Peer *out, const uint8_t *raw, const Frame *frame, const Audio
     return 0;
 }
 
+// Every mode, including the centre microphone, uses the same sample clock.
+// Keep the following beam warm during a comparison. A switch must neither
+// repeat nor lose the 16 ms of lookahead used by the array.
+static uint8_t call_audio(Peer &p, const Ears &ears, const Listener &listener,
+                          const CallSettings &settings, const int16_t *previous_center,
+                          int16_t *mono)
+{
+    bool button = p.mode == BUTTON;
+    uint8_t mode = button ? settings.action : settings.wake;
+    if (button) {
+        p.call = 1 + ears.discovery_angle()/10;
+        memcpy(mono,listener.discovery,sizeof(listener.discovery));
+    } else {
+        p.focus->follow(mode != CALL_HOLD);
+        p.call = 1 + ears.render(*p.focus,mono)/10;
+    }
+    if (mode == CALL_MIDDLE) {
+        p.call = CALL_CENTER;
+        memcpy(mono,previous_center,sizeof(listener.center));
+    }
+    return mode;
+}
+
 static int publish(Peer *p, const uint8_t *raw, const Ears &ears,
                    const Frame *frame, const Audio *audio,
-                   const Listener *listener, Monitor *monitor)
+                   const Listener *listener, const int16_t *call_pcm = nullptr,
+                   const Monitor *monitor = nullptr, const CallRender *render = nullptr)
 {
     if (p->sent) {
         p->used -= p->sent;
         memmove(p->data.data(),p->data.data()+p->sent,p->used);
         p->sent = 0;
+    }
+    if (call_pcm) {
+        if (!p->primed) { p->primed = true; return 0; }
+        return append(p,call_pcm,sizeof(listener->center));
     }
     switch (p->mode) {
     case LEGACY:
@@ -395,11 +466,9 @@ static int publish(Peer *p, const uint8_t *raw, const Ears &ears,
         return append(p,listener,sizeof(*listener));
     case MONITOR:
         return append(p,monitor,sizeof(*monitor));
+    case RENDER:
+        return append(p,render,sizeof(*render));
     case BUTTON:
-        if (monitor) {
-            monitor->turn = CALL_CENTER;
-            memcpy(monitor->mic,listener->center,sizeof(monitor->mic));
-        }
         return append(p,listener->center,sizeof(listener->center));
     case SOURCE: {
         int slot = source_slot(listener,p->source);
@@ -414,10 +483,6 @@ static int publish(Peer *p, const uint8_t *raw, const Ears &ears,
         /* Spatial output lags input by one hop. The first output is
          * already in history, and still contains discovery overlap. */
         if (p->mode == TURN) { p->mode = DIRECTION; return 0; }
-        if (monitor) {
-            monitor->turn = p->call;
-            memcpy(monitor->mic,mono,sizeof(mono));
-        }
         return append(p,mono,sizeof(mono));
     }
     default:
@@ -429,7 +494,7 @@ static bool subscribed(const Peer *peers)
 {
     for (int i = 0; i < PEERS; i++)
         if (peers[i].mode != REQUEST && peers[i].mode != HISTORY &&
-            peers[i].mode != MONITOR) return true;
+            peers[i].mode != MONITOR && peers[i].mode != RENDER) return true;
     return false;
 }
 
@@ -448,6 +513,7 @@ int stream_one(int listener, const Mic *mics, int count, const char *binary,
     }
     Capture cap;
     Listener latest = {};
+    CallSettings settings;
     uint8_t raw[RAW_BYTES], previous[RAW_BYTES];
 #ifdef LE_MIC_TRACKING
     Echo echo;
@@ -499,7 +565,7 @@ int stream_one(int listener, const Mic *mics, int count, const char *binary,
         for (int i = 0; i < PEERS; i++) {
             Peer *p = &peers[i];
             short re = fds[i+2].revents;
-            if (p->fd >= 0 && (re & POLLIN) && handshake(p,*ears,&latest,*beam)) disconnect_peer(p);
+            if (p->fd >= 0 && (re & POLLIN) && handshake(p,*ears,&latest,*beam,settings)) disconnect_peer(p);
             if (p->fd >= 0 && (re & POLLOUT) && flush(p)) disconnect_peer(p);
             if (p->fd < 0) available = p;
         }
@@ -542,19 +608,30 @@ int stream_one(int listener, const Mic *mics, int count, const char *binary,
 #ifdef LE_MIC_TRACKING
             mic_tracking_samples(previous_clean,HOP,calibrated,previous_aec);
 #endif
+            if (settings.expires && now >= settings.expires) settings = {};
+            int16_t previous_center[HOP], mono[HOP];
+            memcpy(previous_center,latest.center,sizeof(previous_center));
             ears->push(previous_clean,&frame,&audio,&latest,previous);
-            /* Snapshot the last rendered beam before publishing to any peer.
-             * Closing the agent stream clears the indication on the next hop. */
+            /* Publish the same selected beam to the turn, ring and monitor. */
             Peer *call = nullptr;
             Monitor block, *monitor = nullptr;
             for (Peer &p : peers) {
                 if (p.call && !call) call = &p;
                 if (p.mode == MONITOR) monitor = &block;
             }
-            if (call) latest.call = call->call;
+            uint8_t mode = 0;
+            if (call) {
+                mode = call_audio(*call,*ears,latest,settings,previous_center,mono);
+                latest.call = call->call;
+            }
             if (monitor) {
                 block = {};
                 block.listener = latest;
+                block.mode = mode;
+                if (call && call->primed) {
+                    block.turn = call->call;
+                    memcpy(block.mic,mono,sizeof(mono));
+                }
                 block.capture = ears->capture_id();
                 block.magic = 0x314d454c; // LEM1, little endian
                 block.delay_samples = -1;
@@ -576,16 +653,31 @@ int stream_one(int listener, const Mic *mics, int count, const char *binary,
             }
             for (int i = 0; i < PEERS; i++) {
                 Peer *p = &peers[i];
-                if (p->mode == REQUEST || p->mode == HISTORY || p->mode == MONITOR) continue;
-                if (publish(p,previous,*ears,&frame,&audio,&latest,p==call ? monitor : nullptr) ||
+                if (p->mode == REQUEST || p->mode == HISTORY) continue;
+                CallRender render;
+                if (p->mode == RENDER) {
+                    if (!call || p->first != call->first) {
+                        disconnect_peer(p);
+                        continue;
+                    }
+                    render = {};
+                    render.magic = CALL_RENDER_MAGIC;
+                    render.capture = ears->capture_id();
+                    render.sample = latest.sample;
+                    render.call = call->call;
+                    render.mode = mode;
+#ifdef LE_MIC_TRACKING
+                    if (previous_aec) {
+                        render.render = 1;
+                        memcpy(render.speaker,previous_render,sizeof(render.speaker));
+                    }
+#endif
+                }
+                if (publish(p,previous,*ears,&frame,&audio,&latest,p==call ? mono : nullptr,
+                            monitor,&render) ||
                     (p->used && flush(p)))
                     disconnect_peer(p);
             }
-            // The selected beam must have rendered before its monitor copy.
-            if (monitor) for (Peer &p : peers)
-                if (p.mode == MONITOR && (publish(&p,previous,*ears,&frame,&audio,
-                                                  &latest,monitor) || flush(&p)))
-                    disconnect_peer(&p);
             if (!subscribed(peers)) break;
         }
 #ifdef LE_MIC_TRACKING

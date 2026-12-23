@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "agent_session.h"
 #include "agent_live.h"
+#include "agent_archive.h"
 #include "tracking/ring.h"
 extern "C" {
 #include "voice_pipeline.h"
@@ -23,9 +24,6 @@ extern "C" {
 #include <unistd.h>
 
 namespace {
-#ifndef LE_AGENT_CONVERSATIONS
-#define LE_AGENT_CONVERSATIONS "/data/libreecho/agentd/conversations.jsonl"
-#endif
 constexpr int PREROLL = 10*LISTENER_HOP;
 constexpr int GAP_MS = 1200, LIMIT_MS = 120000;
 
@@ -39,7 +37,7 @@ struct Conversation {
     const char *state = "idle", *reason = "";
     struct Change { int ms; char speaker; } changes[16]{};
     unsigned total = 0;
-    unsigned fragments = 0, dropped = 0;
+    unsigned fragments = 0, dropped = 0, events = 0, event_drops = 0;
     bool measured = false;
     live::Media media;
 
@@ -53,8 +51,7 @@ Conversation latest;
 // Keep the last four calls in RAM. Store immutable, already escaped rows
 // and byte offsets so even a long conversation takes one bounded copy per
 // page. The private JSONL history contains counters only.
-struct Transcript {
-    long long started, capture, trigger;
+struct Page {
     static constexpr unsigned LIMIT = 1536;
     uint16_t offsets[LIMIT+1];
     unsigned count;
@@ -68,6 +65,11 @@ struct Transcript {
         offsets[++count] = (uint16_t)(at+bytes);
         return true;
     }
+};
+struct Transcript {
+    long long started, capture, trigger;
+    Page deltas, events;
+    unsigned dropped;
 };
 Transcript transcripts[4]{};
 unsigned current = 0;
@@ -84,6 +86,29 @@ static void start_transcript(const Conversation &c)
     pthread_mutex_unlock(&snapshot_lock);
 }
 
+static void mark(int elapsed, const char *name, int value = -1)
+{
+    char row[96];
+    int n = snprintf(row,sizeof(row),"[%d,\"%s\",%d],",elapsed,name,value);
+    pthread_mutex_lock(&snapshot_lock);
+    auto &t = transcripts[current];
+    if (n<=0 || (size_t)n>=sizeof(row) || !t.events.append(row,(size_t)n)) ++t.dropped;
+    pthread_mutex_unlock(&snapshot_lock);
+}
+
+static const char *event_name(live::Signal code)
+{
+    using live::Signal;
+    switch (code) {
+    case Signal::Started: return "session.started";
+    case Signal::Resumed: return "session.resumed";
+    case Signal::Paused: return "session.paused";
+    case Signal::Closed: return "session.closed";
+    case Signal::Error: return "error";
+    default: return nullptr;
+    }
+}
+
 static bool append_delta(const live::Delta &delta, int elapsed)
 {
     if ((delta.role!='U' && delta.role!='A') || !delta.text[0] ||
@@ -98,7 +123,7 @@ static bool append_delta(const live::Delta &delta, int elapsed)
         (char)delta.role,delta.start_ms,delta.end_ms,elapsed,escaped);
     if (bytes<=0 || (size_t)bytes>=sizeof(row)) return false;
     pthread_mutex_lock(&snapshot_lock);
-    bool ok = transcripts[current].append(row,(size_t)bytes);
+    bool ok = transcripts[current].deltas.append(row,(size_t)bytes);
     pthread_mutex_unlock(&snapshot_lock);
     return ok;
 }
@@ -145,7 +170,7 @@ class Uplink {
     size_t head = 0, count = 0;
     int fd = -1;
     int reports = -1;
-    unsigned refused = 0;
+    unsigned refused = 0, missed = 0;
     pid_t pid = -1;
     int64_t next = 0, blocked_since = 0;
     size_t sent_bytes = 0;
@@ -173,6 +198,7 @@ public:
             if (n<=0) break;
             // Older workers sent the same fixed prefix.
             if (n==(ssize_t)sizeof(live::Media) ||
+                n==(ssize_t)offsetof(live::Media,events_dropped) ||
                 n==(ssize_t)offsetof(live::Media,padded_ms) ||
                 n==(ssize_t)offsetof(live::Media,prepared_ms)) {
                 live::Media m;
@@ -181,6 +207,13 @@ public:
                 info.media = m;
                 info.measured = true;
                 info.dropped = m.dropped+refused;
+                missed = m.events_dropped;
+            } else if (n==(ssize_t)sizeof(live::Notice)) {
+                live::Notice e;
+                memcpy(&e,packet,sizeof(e));
+                if (e.tag!='E') continue;
+                missed = e.dropped;
+                if (auto name = event_name(e.type)) mark(elapsed,name,e.value);
             } else if (n==(ssize_t)sizeof(live::Delta)) {
                 live::Delta delta;
                 memcpy(&delta,packet,sizeof(delta));
@@ -196,6 +229,8 @@ public:
         info.queue = (int)count/16;
         if (info.queue>info.peak) info.peak = info.queue;
         pthread_mutex_lock(&snapshot_lock);
+        info.events = transcripts[current].events.count;
+        info.event_drops = transcripts[current].dropped+missed;
         latest = info;
         pthread_mutex_unlock(&snapshot_lock);
     }
@@ -301,6 +336,7 @@ public:
                 // The answer arrived. Encode locally in parallel with ICE
                 // and DTLS, keeping the original setup deadline in force.
                 next = now;
+                mark((int)(now-started),"webrtc.preparing");
             } else if (status=='R' && info.ready<0) {
                 // A preparing worker requires a second, explicit go-ahead.
                 // Older workers just send R and wait for their first PCM.
@@ -312,8 +348,10 @@ public:
                 next = now;
                 info.ready = (int)(now-started);
                 info.state = "connected";
+                mark(info.ready,"webrtc.connected");
             } else if (info.ready>=0 && (status=='U' || status=='A')) {
                 info.speaker((int)(now-started),status);
+                mark((int)(now-started),status=='U' ? "speaker.user" : "speaker.dot");
             } else return "transport-error";
         }
         size_t frames = writable_frames();
@@ -380,6 +418,7 @@ public:
 
 private:
     Uplink uplink;
+    archive::Recording recording;
     const char *tracking;
     const char *led;
     const char *curl_path;
@@ -430,10 +469,18 @@ static void feedback(const char *path, int active)
 void Session::finish(const char *reason)
 {
     if (fd<0) return;
-    uplink.collect((int)(ring_now()-started));
+    // An Action stop can share a poll cycle with a privacy disconnect.
+    // Check the capture socket before committing either outcome. Never
+    // drain its pending bytes just to find the end of the stream.
+    pollfd check{fd,POLLIN,0};
+    if (poll(&check,1,0)<0 || check.revents&(POLLHUP|POLLERR|POLLNVAL))
+        reason = "capture-ended";
+    int elapsed = (int)(ring_now()-started);
+    uplink.collect(elapsed);
+    mark(elapsed,"call.ended");
     uplink.info.state = "ended";
     uplink.info.reason = reason;
-    uplink.publish(ring_now()-started);
+    uplink.publish(elapsed);
     uplink.stop();
     close(fd);
     fd = -1;
@@ -444,6 +491,21 @@ void Session::finish(const char *reason)
         le_voice_session_audio(pipeline,0);
         if (!call_ring) feedback(led,0);
     }
+    // Save only a marked call. Mute or a broken capture discards the
+    // entire recording. Neither case drains pending microphone bytes.
+    const auto &t = transcripts[current];
+    if (call_ring && latest.started_ms>0) {
+        bool interrupted = !le_voice_session_running(pipeline) || !strcmp(reason,"gap") ||
+            !strcmp(reason,"capture-ended") || !strcmp(reason,"wake-disconnected");
+        const char *omit = interrupted ? "interrupted" : latest.ready<0 ? "unconnected" : nullptr;
+        char summary[2048];
+        unsigned d = t.deltas.offsets[t.deltas.count], e = t.events.offsets[t.events.count];
+        if (le_agent_conversation(summary,sizeof(summary)) ||
+            !archive::save({t.started,t.capture,t.trigger,summary,t.deltas.rows,t.events.rows,
+                            d ? d-1 : 0,e ? e-1 : 0,latest.event_drops,omit},recording))
+            fputs("agentd: could not save call archive\n",stderr);
+    }
+    recording.stop();
     printf("idle reason=%s samples=%" PRIu64 "\n",reason,samples);
     if (!save_conversation() && errno!=ENOENT)
         fputs("agentd: could not save conversation diagnostics\n",stderr);
@@ -501,6 +563,7 @@ int Session::wake(const char *line)
     uplink.info.source = (int)source;
     uplink.info.state = "connecting";
     start_transcript(uplink.info);
+    mark(0,"call.started",uplink.info.angle);
     uplink.publish(0);
     printf("connecting first=%lld trigger=%lld source=%lld angle=%lld\n",first,sample,source,angle);
     return 0;
@@ -521,11 +584,20 @@ int Session::audio()
         le_voice_session_audio(pipeline,1);
         if (!call_ring) feedback(led,1);
         printf("active first=%lld\n",first);
+        mark((int)(last_frame-started),"mic.started");
         if (!uplink.start(call_ring,curl_path)) {
             finish("transport-unavailable");
             return 0;
         }
+        if (call_ring && uplink.socket_fd()>=0) {
+            char cmd[160];
+            snprintf(cmd,sizeof(cmd),"{\"v\":1,\"id\":1,\"cmd\":\"subscribe_render\","
+                "\"args\":{\"capture_id\":%lld,\"first\":%lld}}\n",uplink.info.capture,first);
+            recording.start(request(tracking,cmd),uplink.info.capture,uplink.info.emitted);
+        }
     }
+    recording.mic(first+samples-LISTENER_HOP,pcm);
+    recording.receive(mark);
     if (!uplink.push(pcm)) finish("startup-overflow");
     memset(pcm,0,sizeof(pcm));
     used = 0;
@@ -577,10 +649,11 @@ int le_agent_conversation(char *out, size_t size)
     int n = snprintf(out,size,
         "{\"state\":\"%s\",\"started_ms\":%lld,\"trigger_sample\":%lld,\"source_id\":%d,\"azimuth_deg\":%d,"
         "\"capture_id\":\"%lld\",\"emitted_sample\":%lld,\"fragments\":%u,\"dropped\":%u,\"media\":%s,"
+        "\"events\":%u,\"events_dropped\":%u,"
         "\"elapsed_ms\":%d,\"ready_ms\":%d,\"queue_ms\":%d,\"peak_ms\":%d,"
         "\"sent_ms\":%d,\"write_errno\":%d,\"reason\":\"%s\",\"changes\":%u,\"speakers\":[",
         c.state,c.started_ms,c.trigger,c.source,c.angle,c.capture,c.emitted,c.fragments,c.dropped,media,
-        c.elapsed,c.ready,c.queue,c.peak,
+        c.events,c.event_drops,c.elapsed,c.ready,c.queue,c.peak,
         c.sent,c.write_error,c.reason,c.total);
     if (n<0 || (size_t)n>=size) return -1;
     unsigned first = c.total>16 ? c.total-16 : 0;
@@ -599,17 +672,19 @@ int le_agent_conversation(char *out, size_t size)
 int le_agent_transcript(const char *args, char *out, size_t size)
 {
     long long started, capture, trigger, cursor;
+    int events = 0;
     if (!args || json_get_int64_top_level(args,"started_ms",&started)!=1 || started<=0 ||
         json_get_int64_top_level(args,"capture_id",&capture)!=1 || capture<=0 ||
         json_get_int64_top_level(args,"trigger_sample",&trigger)!=1 || trigger<0 ||
         json_get_int64_top_level(args,"cursor",&cursor)!=1 || cursor<0 ||
-        cursor>Transcript::LIMIT) return -1;
+        cursor>Page::LIMIT || json_get_top_level_bool(args,strlen(args),"events",&events)<0) return -1;
     char rows[3584]{};
     unsigned next = (unsigned)cursor, total = 0;
     bool found = false;
     pthread_mutex_lock(&snapshot_lock);
-    for (const auto &t : transcripts) {
-        if (t.started!=started || t.capture!=capture || t.trigger!=trigger || next>t.count) continue;
+    for (const auto &item : transcripts) {
+        const Page &t = events ? item.events : item.deltas;
+        if (item.started!=started || item.capture!=capture || item.trigger!=trigger || next>t.count) continue;
         size_t base = t.offsets[next];
         total = t.count;
         while (next<total && next-cursor<48 && t.offsets[next+1]-base<=sizeof(rows)) ++next;
@@ -622,8 +697,8 @@ int le_agent_transcript(const char *args, char *out, size_t size)
     if (!found) return -1;
     int n = snprintf(out,size,
         "{\"started_ms\":%lld,\"capture_id\":\"%lld\",\"trigger_sample\":%lld,"
-        "\"cursor\":%lld,\"next\":%u,\"count\":%u,\"deltas\":[%s]}",
-        started,capture,trigger,cursor,next,total,rows);
+        "\"cursor\":%lld,\"next\":%u,\"count\":%u,\"%s\":[%s]}",
+        started,capture,trigger,cursor,next,total,events ? "events" : "deltas",rows);
     return n>0 && (size_t)n<size ? 0 : -1;
 }
 
@@ -632,6 +707,7 @@ void le_agent_session(int events, const char *tracking, const char *led,
 {
     char line[512];
     size_t used = 0;
+    archive::recover();
     Session session(tracking,led,curl_path,pipeline);
     if (fcntl(events,F_SETFL,O_NONBLOCK)) return;
     puts("idle");

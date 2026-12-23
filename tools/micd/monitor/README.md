@@ -4,7 +4,7 @@ A Mac browser console for the [hybrid Dot listener](../README.md#run-as-the-dot-
 It attaches over USB to the existing audio session and leaves wake detection running.
 The monitor connects to the private `ears.sock` from tracking-enabled
 `libreecho-micd` for sources and raw audio, and to `wakeword.sock` for
-events, detector scores and the legacy feed. It does not open another capture device or
+events, detector scores and the wake feed. It does not open another capture device or
 change the mix on `mic.sock`.
 
 ## Start
@@ -28,6 +28,56 @@ moving test sources without a device, run
 ```sh
 python3 -B monitor --demo --port 0 --open
 ```
+
+## Conversations and USB transfer
+
+Open **Conversations** to review completed calls without a live microphone.
+Select a call on the left. Blue marks your mic and amber marks the speaker
+mix. Choose either track or both. Only pressing Play starts audio. Select
+a time on the waveform to seek silently. A call without a recording shows
+transcript intervals in place of the waveform. **Show events** includes
+individual text fragments, stream changes, turn and session events, plus
+any delegation and tool activity. Filter to one category or hide the list.
+The event times use the Dot clock. Transcript intervals use the Live clock,
+so a playback cue may include a little of the preceding or following speech.
+
+The monitor server automatically copies completed calls over USB to
+`~/Library/Application Support/LibreEcho/Conversations/` on macOS.
+On Linux it uses `$XDG_DATA_HOME/LibreEcho/Conversations/`, defaulting to
+`~/.local/share/LibreEcho/Conversations/`. Each private call folder contains
+`conversation.json`, SHA-256 checksums and, when available, `audio.wav`.
+The 16 kHz stereo file puts the selected call mic on the left and the Dot's
+speaker mix on the right. The recording starts at wake emission, so setup
+audio is retained and pre-wake history is excluded. A missing speaker
+reference is silent. Mute or capture loss discards the recording.
+
+The Dot holds at most 20 pending recordings or 64 MiB, leaving at least
+128 MiB free at admission. When space is low it skips new audio. It retains
+the newest 20 call records plus records with audio awaiting transfer.
+The Mac validates filenames, permissions, checksums, clocks and WAV format.
+It syncs both files, atomically publishes the folder, reopens the results
+and checks both device digests again before removing the Dot's WAV. A
+failed check leaves the Dot copy in place. A completed import can be
+verified again after a cable disconnect. Mac copies stay until you remove
+them. Keep this folder private. Stop the server to stop transfers.
+`--demo` only uses generated examples and never opens this folder.
+
+## Debug the call microphone
+
+Open **Debug** during a USB connection. The blue line and **Call mic** label
+show the input the call actually uses. By default an Alexa wake starts at
+the detected bearing and follows nearby speech. **Hold current angle**
+freezes steering. **Center mic** uses a single calibrated input. Action
+starts with the center mic by default because it has no wake angle.
+**Discovery beam** can move across the whole array. An override selected
+before a call also applies to the buffered beginning. Live changes use
+a shared sample clock and expire within 12 seconds of the last renewal.
+**Restore defaults** resets both immediately. A background tab cannot
+renew a setting another tab has changed or reset.
+
+Opening a link directly to **Conversations** leaves live capture disconnected.
+Switch to **Live** or **Debug** to start the live feed. An existing live
+session keeps running when you switch to saved calls and stops playback.
 
 ## Inspect a conversation
 
@@ -93,14 +143,13 @@ the newest 20 summaries and up to 16 speaker changes per call. The summaries
 contain timing, trigger, direction, counters and status only. They persist
 across restarts and contain no audio, words, credentials or server IDs.
 
-The latest four calls can also supply text through a separate paged read
-over the private agent socket. This text exists in agent memory until
-eviction or service restart. The monitor requests pages by the exact call
-and capture clock. Responses use the same loopback and origin checks as
-the audio feed and are never cached by the HTTP server. This tab keeps at
-most four transcripts in memory. Stop capture holds received words for
-replay. Disconnect or start a fresh capture to clear them. Older firmware
-can display just speaker changes or the gold microphone band.
+The live panel pages the last four calls from memory over the private agent
+socket. Each request names the exact call and capture clock. Older calls can
+load from the Mac archive. Browser requests for saved entries, events and
+recordings use the same loopback and origin checks as the audio feed and
+disable HTTP caching. The live tab retains four transcripts. Stopping capture
+holds received words for replay. Disconnecting clears its rolling buffer.
+Older firmware may provide only speaker changes or the microphone band.
 
 ### How the transcript works
 
@@ -194,7 +243,7 @@ worker’s counts. Gaps restart its classifier. A missed block can cost a wake.
    The gain slider adjusts the local monitor only.
 2. Click a point on the map or a row in **Streams**. Discovery is the
    background-suppressed beam. Center mic is the calibrated reference.
-   Legacy feed is the indexed mono audio from the wake service. Numbered
+   Wake feed is the indexed mono audio from the wake service. Numbered
    sources are isolated tracks, not identified people. RMS is the current
    level in dBFS. SNR is the Dot's estimate.
    During calls, **Call mic** follows the actual pre-Opus microphone feed.
@@ -259,11 +308,11 @@ separate call summaries.
    speed while live rewinds up to five seconds. **Go live** clears the
    loop and returns to 1×. Capture always runs at the original rate.
 
-## Legacy feed and assistant audio
+## Wake feed and assistant audio
 
-**Legacy feed** comes from `stream_audio` on `wakeword.sock`. A
+**Wake feed** comes from `stream_audio` on `wakeword.sock`. A
 conversation-aware `agentd` gets a separate beam through `subscribe_turn`
-on the microphone service. It may differ from the legacy feed. Changing
+on the microphone service. It may differ from the wake feed. Changing
 the monitor selection affects only your headphones.
 
 - **Call mic** lets you hear the live signal supplied to the agent before
@@ -273,7 +322,7 @@ the monitor selection affects only your headphones.
   include other sounds and can lead physical playback by the output queue
   delay. Missing reference blocks are silent. Both taps require a Dot
   with `subscribe_monitor` support.
-- **→ Legacy** follows the stream whose 256 samples match the legacy feed
+- **→ Wake** outside a call follows the stream whose 256 samples match the wake feed
   exactly at the same time. Each 16 ms comparison checks the center and
   every current source. No badge appears for a missing, unmatched, silent
   or ambiguous feed. The normal input is the center mic.
@@ -282,7 +331,7 @@ the monitor selection affects only your headphones.
   its ID directly. Discovery assigns an ID only when exactly one track is
   within 20° of the detected bearing. The listener can still wake without
   an ID. A TV can trigger it too.
-- The legacy feed can follow the track for five seconds after the decision.
+- The wake feed can follow the track for five seconds after the decision.
   A missing ID means the center mic takes over. A hold helps keep the ID
   alive through pauses but cannot prove which audio the agent receives.
 
@@ -318,14 +367,14 @@ directly measured by these curves.
 
 The Mac binds only to 127.0.0.1. The server opens the audio subscriptions on
 demand and uses the standard local ADB server on port 5037. No TCP forward,
-device uploads, cloud calls or recording files are used. Other users or
-programs on the Mac with access to the local server are trusted. Close all
-tabs, disconnect using the power icon, or stop the server when finished.
-Disconnecting clears that tab's history. A gap, hardware mute or USB loss
+device uploads or cloud calls are required by the monitor. Other users or
+programs on the Mac with access to the local server are trusted. The power
+icon disconnects this tab's live feed. The server continues private imports
+until it stops. A gap, hardware mute or USB loss
 ends the current stream. The page retries briefly with playback off.
 
 The 16 kHz PCM16 streams share a 256-sample clock. The monitor accounts for
-one extra hop of lookahead in discovery and directional calls. Current
+one extra hop of lookahead in discovery and marked calls. Current
 firmware sends raw lanes and call audio together on that same clock.
 On older firmware the monitor aligns the raw subscription using matching
 PCM. A missing feed stays unavailable. Older raw taps may take

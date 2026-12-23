@@ -7,7 +7,9 @@
 <title>Dot Monitor</title>
 <link rel="icon" href="icon.svg">
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="archive.css">
 <script type="module" src="monitor.js"></script>
+<script type="module" src="archive.mjs"></script>
 </head>
 <body>
 <svg width="0" height="0" class="defs" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -34,7 +36,11 @@
 </svg>
 <header><div class="wrap bar">
   <div class="brand"><img src="icon.svg" width="34" height="34" alt=""><h1>Dot Monitor</h1></div>
-  <span id="device">Echo Dot <span> / </span> 2nd gen</span>
+  <nav id="views" aria-label="Dot Monitor views">
+    <a href="#live" id="liveTab" aria-current="page">Live</a>
+    <a href="#conversations" id="libraryTab">Conversations</a>
+    <a href="#debug" id="debugTab">Debug</a>
+  </nav>
   <div class="actions">
     <span id="status" role="status"><i></i><span>Connecting</span></span>
     <button id="capture" hidden title="Stop receiving audio in this tab and keep its history"><svg><use href="#stop"/></svg><span>Stop capture</span></button>
@@ -42,7 +48,7 @@
     <button class="icon" id="powerButton" title="Disconnect and clear history" aria-label="Disconnect and clear history"><svg><use href="#power"/></svg></button>
   </div>
 </div></header>
-<main class="wrap">
+<main class="wrap" id="liveView">
   <section class="conversation" aria-label="Conversation diagnostics">
     <div class="heading">
       <h2>Conversation</h2>
@@ -90,9 +96,49 @@
         </dl>
       </details>
       <div id="callInfo"></div>
+      <details id="liveEvents" class="eventLog">
+        <summary>Events <span id="liveEventCount"></span></summary>
+        <div id="liveEventRows"></div>
+      </details>
     </div>
     <div id="callNote"></div>
   </section>
+  <details id="callDebug">
+    <summary><strong>Call mic</strong><output id="beamNow">Idle</output><span class="spacer"></span><span>Debug</span></summary>
+    <div class="debugBody">
+      <p id="micInfo">The blue line shows where the call mic is pointing. Changes apply to live calls. The Dot restores both defaults within 12 seconds of losing the monitor.</p>
+      <fieldset id="wakeMic" aria-describedby="micInfo" disabled>
+        <legend>Calls started with “Alexa”</legend>
+        <label><input type="radio" name="wakeMic" value="0" aria-describedby="followInfo" checked>
+          <span>Follow nearby speech <b>Default</b></span>
+          <small id="followInfo">Start at the wake angle and follow the speaker in steps of up to 30°. Use this as you move around.</small>
+        </label>
+        <label><input type="radio" name="wakeMic" value="1" aria-describedby="holdInfo">
+          <span>Hold current angle</span>
+          <small id="holdInfo">Keep the beam pointed in one direction. Try this from a fixed seat if the mic starts following another voice.</small>
+        </label>
+        <label><input type="radio" name="wakeMic" value="2" aria-describedby="wakeCenterInfo">
+          <span>Center mic</span>
+          <small id="wakeCenterInfo">Listen in all directions with a single mic. Compare it with the beam to check whether steering is cutting out words.</small>
+        </label>
+      </fieldset>
+      <fieldset id="actionMic" aria-describedby="micInfo" disabled>
+        <legend>Calls started with the Action button</legend>
+        <label><input type="radio" name="actionMic" value="0" aria-describedby="actionCenterInfo" checked>
+          <span>Center mic <b>Default</b></span>
+          <small id="actionCenterInfo">Use one mic with no target angle. This works when you press the button before speaking.</small>
+        </label>
+        <label><input type="radio" name="actionMic" value="1" aria-describedby="discoverInfo">
+          <span>Discovery beam</span>
+          <small id="discoverInfo">Use all seven mics to follow new sound anywhere in the room. A TV or another speaker can pull the beam away.</small>
+        </label>
+      </fieldset>
+      <div class="debugActions">
+        <button class="step" id="micReset" disabled>Restore defaults</button>
+        <output id="debugState" role="status">Waiting for USB</output>
+      </div>
+    </div>
+  </details>
   <section class="field">
     <div class="heading">
       <h2>Sound field</h2><span id="count" class="badge">0 sources</span>
@@ -192,6 +238,59 @@
   </section>
   <footer><span id="foot">16 kHz · Mono PCM</span><span id="historyState">60 seconds of audio in memory</span></footer>
 </main>
+<main class="wrap" id="archiveView" hidden>
+  <section class="library" aria-label="Saved conversations">
+    <div class="libraryHead">
+      <h2>Conversations</h2><span id="entryTotal"></span>
+      <button id="reloadLibrary" class="icon" aria-label="Refresh conversations" title="Refresh conversations"><svg><use href="#repeat"/></svg></button>
+    </div>
+    <div id="syncStatus" role="status"></div>
+    <div id="entryList"></div>
+    <button id="moreEntries" class="step" hidden>Load older calls</button>
+  </section>
+  <section class="review" aria-label="Conversation detail">
+    <div id="reviewNotice" role="status">Loading saved calls…</div>
+    <article id="reviewBody" hidden>
+      <div class="reviewHead">
+        <div><h2 id="reviewDate"></h2><div id="reviewMeta"></div></div>
+        <span id="recordingKind"></span>
+      </div>
+      <div class="soundStrip">
+        <div id="player" hidden>
+          <button id="archivePlay" disabled><svg><use href="#play"/></svg><span>Play</span></button>
+          <output id="archiveClock" aria-label="Playback time"></output>
+          <span class="spacer"></span>
+          <select id="archiveMix" aria-label="Audio track">
+            <option value="both">Both voices</option><option value="user">Call mic</option><option value="assistant">Dot speaker</option>
+          </select>
+          <label><input type="checkbox" id="archiveLevel" checked>Level voices</label>
+        </div>
+        <div class="archiveTracks">
+          <div class="trackNames"><b>You</b><b>Dot</b></div>
+          <div id="tracks">
+            <canvas id="archiveWave" aria-label="Two lanes showing you and the Dot over time"></canvas>
+            <i id="archiveCursor" hidden></i>
+            <input id="archiveSeek" type="range" aria-label="Seek recording" step="10" min="0" value="0" hidden>
+          </div>
+        </div>
+        <div id="trackHint" role="status"></div>
+      </div>
+      <div class="reading">
+        <div class="readingHead">
+          <h3>Transcript</h3><span id="reviewCount"></span>
+          <button id="showEvents" aria-expanded="false" aria-controls="savedEvents">Show events</button>
+        </div>
+        <div id="savedEvents" class="eventLog" hidden></div>
+        <ol id="reviewMessages"></ol>
+        <p id="reviewTextNote"></p>
+      </div>
+      <details id="reviewDetails">
+        <summary>Call details</summary>
+        <dl id="reviewStats"></dl>
+      </details>
+    </article>
+  </section>
+</main>
 <dialog id="replace">
   <h2>Start a new capture?</h2>
   <p>This clears the audio and events held in this tab and starts listening to the Dot again.</p>
@@ -202,12 +301,12 @@
   <h2>Listening to your Dot</h2>
   <p><b>Conversation</b> follows the gold microphone band. Choose a saved call for the full transcript. Play a message to hear its mic or speaker track, or choose Play both for the exchange. Level voices balances quiet and loud clips for replay only. Select a time to inspect the original track. Times mark when text arrived. Overlap marks simultaneous transcript intervals.</p>
   <p>Replay uses this tab’s last 60 seconds. Use headphones to keep the Dot from hearing the replay. Stop capture holds the audio you have.</p>
-  <p>The Dot keeps 20 summaries without words or audio. The four most recent transcripts stay in its memory until replaced or restarted. Disconnect to clear this tab’s history.</p>
+  <p>Conversations saves completed calls on this Mac over USB while the monitor server runs. The Dot keeps the last 20 call records and any recordings awaiting transfer. It removes audio only after verifying the Mac copy. A hardware mute discards that call’s recording. Disconnect clears the live buffer only.</p>
   <p>Select your headphones in <b>Mac Control Center → Sound</b>, then press Listen. Keep the volume low to start. The monitor uses your system output and never requests your Mac microphone.</p>
   <p><b>Direction</b> is measured clockwise in the Dot’s coordinate system. Distance from the center is for display only. Dots are estimated directions, not speaker identities. Trails cover the preceding two seconds.</p>
-  <p><b>Legacy feed</b> is mono audio from the wake service. The <span class="agentBadge">→ Legacy</span> tag marks an exact sample match. A conversation-aware assistant opens a separate microphone stream that can follow a different beam. Selecting a row changes only your headphones.</p>
+  <p><b>Wake feed</b> is mono audio from the wake service. The <span class="agentBadge">→ Wake</span> tag marks an exact sample match outside calls. Follow the blue Call mic line to see where the assistant is listening. Selecting a stream changes only your headphones. Use Debug to change the call input.</p>
   <p><span class="wakeBadge">Wake</span> marks the source the Dot associated with “Alexa” for five seconds. The Dot can detect the word in an isolated stream. When Discovery detects it, the Dot assigns an ID only if exactly one tracked source is within 20° of that direction. Even a TV can trigger a wake.</p>
-  <p>The legacy feed normally carries the center microphone. After a wake, it follows the assigned source for up to five seconds while that ID is available. If the source disappears, the center mic takes over. Silence, identical streams or a missing feed can leave the routing unclear.</p>
+  <p>The wake feed normally carries the center microphone. After a wake, it follows the assigned source for up to five seconds while that ID is available. If the source disappears, the center mic takes over. Silence, identical streams or a missing feed can leave the routing unclear.</p>
   <p><b>Discovery</b> suppresses background noise. <b>Center mic</b> is the calibrated center channel. SNR is an estimate. Held means a track is being kept through pauses.</p>
   <p>The mint arrow always shows the reported <b>Discovery</b> bearing. The wedge is a direction cue. Turn on <b>Beam patterns</b> to estimate each beam’s sensitivity by frequency. Larger radii mean higher gain. Point at the map for dB relative to each beam’s intended direction.</p>
   <p>The browser models the seven-mic geometry and uses recent raw audio to estimate Discovery’s background suppression. The Dot does not send its exact weights. While the estimate warms up, Discovery shows a delay-and-sum reference. Individual mics have no beam pattern.</p>

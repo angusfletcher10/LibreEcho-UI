@@ -32,6 +32,19 @@ struct Delta {
 };
 static_assert(sizeof(Delta)==1024);
 
+// Fixed, content-free markers. Only these codes can cross from the
+// network worker into diagnostics. Never forward arbitrary event payloads.
+enum class Signal : uint32_t {
+    None, Started, Resumed, Paused, Closed, Error
+};
+struct Notice {
+    uint32_t tag = 'E';
+    Signal type = Signal::None;
+    int32_t value = -1;
+    uint32_t dropped = 0;
+};
+static_assert(sizeof(Notice)==16);
+
 struct Media {
     uint32_t tag = 'M', dropped = 0;
     uint32_t sent = 0, received = 0, lost = 0, late = 0, reordered = 0;
@@ -46,6 +59,7 @@ struct Media {
     uint32_t prepared_ms = 0;
     int32_t ice_ms = -1;
     uint32_t padded_ms = 0, trimmed_ms = 0;
+    uint32_t events_dropped = 0;
 };
 static_assert(sizeof(Media)<sizeof(Delta));
 
@@ -55,6 +69,7 @@ struct Standby {
     bool started = false;
     bool resumed = false;
     char speaker = 0;
+    Signal signal = Signal::None;
 
     bool event(const char *json, int64_t now, Delta *delta = nullptr);
     bool expired(int64_t now, int64_t playback_until) const {

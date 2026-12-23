@@ -9,11 +9,15 @@ import threading
 import time
 import webbrowser
 
-from demo import generate
+from archive import Library, call_id, entry_id
+from demo import generate, Examples
+from feed import debug_settings, read_debug, set_debug
 from feed import live, current_conversation, saved_conversations, transcript_key, transcript_page
 
 HERE = Path(__file__).resolve().parent
 FILES = {'/': ('index.html', 'text/html'), '/style.css': ('style.css', 'text/css'),
+         '/archive.mjs': ('archive.mjs', 'text/javascript'),
+         '/archive.css': ('archive.css', 'text/css'),
          '/conversation.mjs': ('conversation.mjs', 'text/javascript'),
          '/monitor.js': ('monitor.js', 'text/javascript'), '/icon.svg': ('icon.svg', 'image/svg+xml')}
 
@@ -24,6 +28,7 @@ class Hub:
     def __init__(self, demo):
         self.demo = demo
         self.lock = threading.Lock()
+        self.control_lock = threading.Lock()
         self.clients = set()
         self.running = False
         self.done = False
@@ -82,6 +87,43 @@ class Hub:
             self.clients.clear()
 
 
+def recent_page(library, key, events):
+    # Live or recent RAM window first. A service restart can expire it while
+    # the corresponding private archive is already available on the Mac.
+    try:
+        page = transcript_page(key, events)
+        if page is not None:
+            return page
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    try:
+        item = library.get(entry_id(key))
+    except FileNotFoundError:
+        return None
+    field = 'events' if events else 'deltas'
+    rows = item[field]
+    cursor = key['cursor']
+    if cursor>len(rows):
+        return None
+    return dict(key, capture_id=str(key['capture_id']), next=min(cursor+48, len(rows)),
+                count=len(rows), **{field: rows[cursor:cursor+48]})
+
+
+def input_key(path, body):
+    if path in ('/debug', '/renew'):
+        return debug_settings(body)
+    if path in ('/events', '/transcript'):
+        return transcript_key(body)
+    if path == '/archive':
+        if (not isinstance(body, dict) or set(body) != {'offset'} or
+                type(body['offset']) is not int or not 0 <= body['offset'] <= 10**7):
+            raise ValueError('Invalid page')
+        return body['offset']
+    if not isinstance(body, dict) or set(body) != {'id'}:
+        raise ValueError('Invalid archive request')
+    return call_id(body['id'])
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 4
 
@@ -114,29 +156,58 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         origin = 'http://'+self.server.host
-        if (self.path not in ('/feed', '/conversation', '/conversations', '/transcript') or
+        payloads = ('/events', '/transcript', '/debug', '/renew', '/archive', '/entry', '/recording')
+        if (self.path not in ('/feed', '/conversation', '/conversations', '/settings', *payloads) or
                 self.headers.get('Host') != self.server.host or
                 self.headers.get('Origin') != origin or self.headers.get('X-Dot-Monitor') != '1'):
             return self.send_error(403)
         hub = self.server.hub
-        if self.path == '/transcript':
+        library = self.server.library
+        if self.path in payloads:
             try:
                 length = int(self.headers.get('Content-Length', '0'))
                 if (self.headers.get('Transfer-Encoding') or not 0 < length <= 256 or
                         self.headers.get_content_type() != 'application/json'):
                     return self.send_error(400)
-                key = transcript_key(json.loads(self.rfile.read(length)))
+                key = input_key(self.path, json.loads(self.rfile.read(length)))
             except (ValueError, TypeError, RecursionError):
                 return self.send_error(400)
         if self.path != '/feed':
             try:
-                if self.path == '/conversation':
+                if self.path == '/archive':
+                    result = library.index(key)
+                elif self.path == '/entry':
+                    result = library.get(key)
+                elif self.path == '/recording':
+                    if not self.server.audio_limit.acquire(blocking=False):
+                        return self.send_error(429)
+                    try:
+                        body = library.get(key, audio=True)
+                        self.headers_for('audio/wav', len(body))
+                        try:
+                            self.wfile.write(body)
+                        except OSError:
+                            pass
+                    finally:
+                        self.server.audio_limit.release()
+                    return
+                elif self.path in ('/debug', '/renew', '/settings'):
+                    # Cancelling a fetch cannot retract a USB write. Serialize
+                    # lookup and send so a delayed change cannot beat a reset.
+                    with hub.control_lock:
+                        if hub.demo or not hub.clients:
+                            return self.send_error(409)
+                        result = (read_debug() if self.path == '/settings' else
+                                  set_debug(key, renew=self.path == '/renew'))
+                elif self.path == '/conversation':
                     result = None if hub.demo else current_conversation()
-                elif self.path == '/transcript':
-                    result = None if hub.demo else transcript_page(key)
+                elif self.path in ('/transcript', '/events'):
+                    result = None if hub.demo else recent_page(library, key, self.path == '/events')
                 else:
                     result = [] if hub.demo else saved_conversations()
                 body = json.dumps(result).encode()
+            except FileNotFoundError:
+                return self.send_error(404)
             except (OSError, ValueError, KeyError, TypeError, AttributeError,
                     RecursionError, subprocess.SubprocessError):
                 return self.send_error(503)
@@ -167,6 +238,10 @@ def main():
         cli.error('choose a duration between 1 and 1440 minutes')
     with ThreadingHTTPServer(('127.0.0.1', args.port), Handler) as server:
         server.hub = Hub(args.demo)
+        server.audio_limit = threading.BoundedSemaphore(2)
+        server.library = Examples() if args.demo else Library()
+        if not args.demo:
+            server.library.start()
         server.host = '127.0.0.1:'+str(server.server_port)
         server.timeout = .5
         url = 'http://'+server.host+'/'
@@ -181,6 +256,8 @@ def main():
             pass
         finally:
             server.hub.close()
+            if not args.demo:
+                server.library.close()
 
 
 if __name__ == '__main__':

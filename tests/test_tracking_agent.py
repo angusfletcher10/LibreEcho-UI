@@ -195,6 +195,28 @@ def check_call_display(agent, wake, led, display, muted):
     assert 'private text' not in first_record and 'deltas' not in first_record
     assert page(0)['deltas'][0] == rows[0]
     assert json.loads(first_record) == snapshot_call()
+    folder = root/'conversations.jsonl.d'
+    assert folder.stat().st_mode & 0o777 == 0o700
+    stem = '{started_ms}-{capture_id}-{trigger_sample}'.format(**current)
+    archived = folder/(stem+'.json')
+    audio = folder/(stem+'.wav')
+    assert archived.stat().st_mode & 0o777 == audio.stat().st_mode & 0o777 == 0o600
+    entry = json.loads(archived.read_text())
+    assert entry['summary'] == snapshot_call() and entry['deltas'] == rows
+    events = entry['events']
+    assert events[0][1]=='call.started' and events[-1][1]=='call.ended'
+    markers = {name for _,name,_ in events}
+    assert {'mic.follow', 'session.started', 'webrtc.connected', 'speaker.user', 'speaker.dot'} <= markers
+    assert len(events)==entry['summary']['events']
+    assert entry['events_dropped']==1
+    saved = call(wake.parent/'agent', 'conversation_transcript', **key, events=True, cursor=0)
+    assert saved['events']==events[:saved['next']] and saved['count']==len(events)
+    assert entry['audio_status']=='mic' and not entry['rendered_frames']
+    import wave
+    with wave.open(str(audio)) as wav:
+        assert wav.getparams()[:4]==(2, 2, 16000, entry['audio_frames'])
+        stereo=wav.readframes(wav.getnframes())
+        assert any(stereo[::4]) and not any(stereo[2::4]) and not any(stereo[3::4])
     # Queue an Action stop and R in the same poll cycle. The worker has
     # encoded pre-roll locally but must not get permission to transmit.
     race = root/'race'
@@ -220,6 +242,8 @@ def check_call_display(agent, wake, led, display, muted):
     assert snapshot_call()['ready_ms'] == -1
     wait_for(lambda: json.loads(history.read_text().splitlines()[0])['started_ms']
              == in_setup['started_ms'])
+    skipped = json.loads((folder/('{started_ms}-{capture_id}-{trigger_sample}.json'.format(**in_setup))).read_text())
+    assert skipped['audio_status']=='unconnected' and not skipped['audio_frames']
     # Seed older rows to exercise the on-device bound on the next close.
     history.write_text(first_record*20)
     snapshot(lambda count, call: count >= 0 and call == 0)
@@ -230,7 +254,16 @@ def check_call_display(agent, wake, led, display, muted):
     second = worker()
     assert snapshot_call()['azimuth_deg'] == -1
     assert page(0)['deltas'][0] == rows[0]  # Read the preceding call by its own clock.
-    muted.set()
+    # Mute and the button stop reach the parent together. A privacy close
+    # must still discard the recording when Action wins the poll cycle.
+    os.kill(agent.pid, signal.SIGSTOP)
+    try:
+        wait_for(lambda: os.waitpid(agent.pid, os.WNOHANG | os.WUNTRACED)[0] == agent.pid)
+        assert call(wake, 'listen')['listening']
+        muted.set()
+        wait_for(lambda: not call(wake, 'status')['capture_active'])
+    finally:
+        os.kill(agent.pid, signal.SIGCONT)
     expect(agent, 'idle reason=capture-ended')
     stopped(second)
     wait_for(lambda: json.loads(history.read_text().splitlines()[0])['reason'] == 'capture-ended')
@@ -238,6 +271,9 @@ def check_call_display(agent, wake, led, display, muted):
     assert len(records) == 20 and all(r['reason'] == 'button' for r in records[1:])
     assert records[0] == snapshot_call() and records[1]['started_ms'] == current['started_ms']
     assert history.stat().st_mode & 0o777 == 0o600
+    muted_entry = json.loads((folder/('{started_ms}-{capture_id}-{trigger_sample}.json'.format(**records[0]))).read_text())
+    assert muted_entry['audio_status']=='interrupted' and not muted_entry['audio_frames']
+    assert list(folder.glob('*.wav')) == [audio]
     snapshot(lambda count, call: count == -1 and call == 0)
     assert not select.select([led], [], [], 0)[0]
 
@@ -412,6 +448,7 @@ if not legacy:
     grant,frames=struct.unpack('=II',reports.recv(9))
     assert grant==ord('G') and 150<=frames<=300
     read_frames(frames-128)
+reports.send(struct.pack('<IIiI',ord('E'),1,-1,1))
 for i, text in enumerate([' private text\\n💬', ' red', ' red']+['"'*900]*4):
     packet = struct.pack('<IIii1008s', ord('U' if i<3 else 'A'), 1,
                          25*i, 25*(i+1), text.encode())

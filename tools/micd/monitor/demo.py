@@ -65,6 +65,60 @@ SCRIPT = [
 ]
 
 
+class Examples:
+    """A completely separate, deterministic archive. Never open real files."""
+
+    def __init__(self):
+        from archive import entry_id, index_row
+        self.rows = {}
+        self.entries = []
+        started = int(time.time())*1000-18000
+        for i, deltas in enumerate((SCRIPT, [
+                ('U', 560, 1590, 1710, 'How many timers are running?'),
+                ('A', 2800, 3930, 4000, 'There are two running timers.')])):
+            events = [[0, 'call.started', 60 if not i else -1],
+                      [16, 'mic.center', -1] if i else [16, 'mic.follow', 60],
+                      [430, 'webrtc.preparing', -1], [801, 'webrtc.connected', -1],
+                      [842, 'session.started', -1], [890, 'session.resumed', -1]]
+            if i:
+                events.extend([[1810, 'delegation.requested', 1], [2010, 'decision.started', 1],
+                               [2430, 'timer.read', 1], [2560, 'delegation.completed', 1]])
+            else:
+                events.extend([[1900, 'mic.follow', 70], [4600, 'mic.follow', 60]])
+            duration = 4800 if i else 8800
+            events.extend([[duration-300, 'session.paused', -1], [duration, 'call.ended', -1]])
+            summary = dict(state='ended', started_ms=started-i*400000, capture_id='54321',
+                           trigger_sample=256, emitted_sample=512, source_id=0 if i else 1,
+                           elapsed_ms=duration, azimuth_deg=-1 if i else 60, ready_ms=801,
+                           fragments=len(deltas), events=len(events), events_dropped=0,
+                           reason='standby', dropped=0, media=None)
+            key = entry_id(summary)
+            item = dict(id=key, summary=summary, deltas=deltas, events=events, events_dropped=0,
+                        audio=i==0, audio_status='earlier' if i else 'stereo',
+                        audio_frames=0 if i else duration*16, rendered_frames=0 if i else 38400)
+            self.rows[key] = item
+            self.entries.append(index_row(item))
+
+    def index(self, offset):
+        return dict(status='demo', total=len(self.rows), entries=self.entries[offset:], problems=0)
+
+    def get(self, key, audio=False):
+        item = self.rows.get(key)
+        if not item or audio and not item['audio']:
+            raise FileNotFoundError
+        if not audio:
+            return item
+        size = 4*item['audio_frames']
+        pcm = bytearray(size)
+        for who, start, end, _, _ in SCRIPT:
+            freq = 220 if who=='U' else 330
+            for t in range(start*16, end*16):
+                sample = round(640*sin(2*pi*freq*t/16000)*sin(pi*(t-start*16)/(16*(end-start))))
+                struct.pack_into('<h', pcm, 4*t+(2 if who=='A' else 0), sample)
+        return struct.pack('<4sI8sIHHIIHH4sI', b'RIFF', 36+size, b'WAVEfmt ', 16, 1, 2,
+                           16000, 64000, 4, 16, b'data', size)+pcm
+
+
 def generate(cancelled):
     start = time.monotonic()
     wall = round(time.time()*1000)
