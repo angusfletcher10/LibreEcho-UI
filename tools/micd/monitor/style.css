@@ -128,24 +128,68 @@ section{min-width:0;border-radius:17px;border:1px solid var(--line);overflow:hid
 #callState[data-kind=error]{color:#ff968f}
 #callPicker{background:#1a2026;border:1px solid #343d46;border-radius:7px;padding:6px 8px;max-width:48%;font:12px var(--mono)}
 #callPanel{padding:0 22px 15px}
-.conversation dl{margin:0;display:grid;grid-template-columns:1.4fr repeat(4,1fr) 1.25fr;gap:14px;border-top:1px solid var(--line);padding:14px 0}
-.conversation dt,#callNote,#callInfo{font-size:12px;color:#aebbc6}
-.conversation dd{margin:5px 0 0;font:14px var(--mono);font-variant-numeric:tabular-nums}
+.callBody{display:grid;grid-template-columns:minmax(0,1.85fr) minmax(320px,1fr);gap:24px;border-top:1px solid var(--line);padding-top:14px}
+.callSummary{border-left:1px solid var(--line);padding:4px 0 0 24px;display:flex;flex-direction:column;gap:16px;justify-content:space-between}
+.conversation dl{margin:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px}
+.conversation dt,#callNote,#callInfo,#textNote{font-size:12px;color:#aebbc6}
+.conversation dd{margin:4px 0 0;font:13px var(--mono);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+#mediaHealth{font-size:12px;color:#90d7c6;line-height:1.5}
+#mediaHealth:before{display:inline-block;content:"";background:currentColor;width:6px;height:6px;border-radius:50%;vertical-align:2px;margin-right:7px}
+#mediaHealth[data-issue=true],#textNote[data-alert=true]{color:var(--gold)}
+#mediaDetails{border-top:1px solid var(--line);padding-top:11px;margin-top:15px}
+#mediaDetails summary{cursor:pointer;color:#bbc7d0;font-size:13px;font-weight:500;width:fit-content}
+#mediaDetails summary::marker{color:#95a5b3}
+#mediaMetrics{grid-template-columns:repeat(6,minmax(0,1fr));margin:16px 0 4px;row-gap:17px}
+.transcript{display:flex;flex-direction:column;min-width:0;gap:7px}
+.transcriptHead{display:flex;align-items:center;gap:10px;min-height:25px}
+.transcript h3{font-size:14px;letter-spacing:-.2px;font-weight:570;margin:0}
+#messageCount{color:var(--muted);font-size:12px}
+.transcriptHead button{font-size:12px;color:var(--accent);font-weight:550;padding:4px 8px;border-radius:6px;background:#1b302c}
+.transcriptHead button:hover{background:#25443e}
+#messages{list-style:none;margin:0;padding:0 4px 0 0;max-height:clamp(156px,24vh,294px);overflow:auto;overscroll-behavior:contain;scrollbar-color:#35404b transparent;scrollbar-width:thin}
+#messages:empty{display:none}
+#messages li{display:grid;grid-template-columns:62px 63px minmax(0,1fr) auto;align-items:baseline;column-gap:10px;line-height:1.55;padding:8px 3px;border-bottom:1px solid #ffffff0d;--role:#78d6ff}
+#messages li:last-child{border-bottom:none}
+#messages .assistant{--role:#ffc77b}
+#messages .cued{background:#1c262d;border-radius:6px}
+#messages strong{color:var(--role);font-size:13px;font-weight:590}
+#messages li span{white-space:pre-wrap;overflow-wrap:anywhere;unicode-bidi:plaintext;font-size:15px;color:#e3ebf1}
+#messages small{border:1px solid #454459;color:#cbc2ed;padding:0 5px;border-radius:5px;font-size:11px}
+#messages button{font:12px var(--mono);font-variant-numeric:tabular-nums;color:#c7d4e0;background:#202a31;padding:4px;border-radius:5px}
+#messages button:hover:not(:disabled),#messages .cued button{color:var(--role);background:#293b45}
+#messages button:disabled{opacity:1;color:#8a98a5;background:none}
+#textNote{line-height:1.5;margin-top:auto}
+#messages:empty+#textNote{margin-top:0}
 #callEvents{display:flex;flex-wrap:wrap;gap:6px}
-#callEvents span{background:#202b30;color:var(--accent);padding:5px 8px;border-radius:5px;font:12px var(--mono)}
-#callEvents span.reply{color:#cdb9ff;background:#282438}
+#callEvents:empty{display:none}
+#callEvents span{background:#202b30;color:#77d6ff;padding:5px 8px;border-radius:5px;font:12px var(--mono)}
+#callEvents span.reply{color:#ffcb7a;background:#322b22}
 #callInfo:not(:empty){margin-top:9px;line-height:1.5}
 #callNote:not(:empty){padding:0 22px 14px}
-@media(max-width:900px){.conversation dl{grid-template-columns:repeat(3,1fr)}}
+@media(max-width:990px){
+ .callBody{grid-template-columns:minmax(0,1.5fr) minmax(258px,1fr);gap:16px}
+ .callSummary{padding-left:16px}
+ #mediaMetrics{grid-template-columns:repeat(4,minmax(0,1fr))}
+ .conversation dd{font-size:12px}
+}
+@media(max-width:810px){
+ .callBody{grid-template-columns:minmax(0,1fr)}
+ .callSummary{border:none;border-top:1px solid var(--line);padding:14px 0 0}
+ .callSummary dl,#mediaMetrics{grid-template-columns:repeat(3,minmax(0,1fr))}
+}
 @media(max-width:680px){
  .conversation .heading{flex-wrap:wrap;padding-block:10px;gap:6px}
- .conversation .spacer{display:none}
- .conversation dl{grid-template-columns:repeat(2,minmax(0,1fr))}
- .conversation dd{font-size:12px;overflow-wrap:anywhere}
+ .conversation .heading .spacer{display:none}
+ .conversation dl,#mediaMetrics{grid-template-columns:repeat(2,minmax(0,1fr))}
  #callState{flex:1;text-align:right}
  #callPicker{flex:1 1 80%;min-width:0;max-width:100%}
  #callPanel,#callNote:not(:empty){padding-inline:14px}
+ #messages li{grid-template-columns:56px 1fr auto;gap:2px 8px}
+ #messages li span{grid-row:2;grid-column:1/-1}
+ #messages li small{grid-column:3;grid-row:1}
+ .transcriptHead{gap:6px;flex-wrap:wrap}
 }
+
 .timeline .heading{min-height:56px}
 #time{font:14px var(--mono);color:#e3ebf1;letter-spacing:.2px}
 #offset{font:12px var(--mono);color:var(--muted)}

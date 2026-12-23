@@ -38,9 +38,28 @@ and current and peak queue depth come from a read-only agent socket snapshot
 every 350 ms during a call. Queue depth excludes the kernel socket buffer.
 An older agent may provide only the microphone indicator.
 
-Speaker times mark changes between input and output transcript events. They
-are approximate and do not measure speaker playback. The stop reason and
-write error distinguish a full worker socket from a closed socket.
+**Follow timeline** reveals words as the Dot received them. Pause or step
+back to inspect a partial sentence. Select a saved call for the full text
+still available. Each row has a speaker, a timestamp and the original
+text. **Overlap** marks overlapping transcript intervals of at least
+400 ms. The two roles can speak at once. A marker alone cannot establish
+that one speaker cut the other off.
+
+Select a timestamp to pause at the matching **Call mic** or **Dot speaker**
+track. Then choose **Play mic** or **Play speaker** to hear that section.
+The clock shows when the first text arrived. A cue includes up to 2.5 s
+of lead-in for transcription or 150 ms for the speaker, and stops within
+that call. Audio outside this tab’s rolling history has a disabled time.
+Headphones prevent the Mac from playing the test back to the Dot.
+
+**Audio & connection details** separates local offer preparation, HTTPS,
+track open and data channel open. The initial batch shows how much audio
+was ready and how quickly it went out. Compare incoming loss, jitter
+and packet gaps with the playback queue, speaker pipe and write retries.
+An empty pipe before a write is a warning. The speaker can still have
+audio in its own buffers. Full-scale samples are counted before encoding.
+The stop reason and write error distinguish a full worker socket from a
+closed socket.
 
 Use the call picker for saved summaries or the refresh button to reload them
 over USB, even when capture is off. Choose **Follow timeline** to return to
@@ -54,7 +73,34 @@ The latest four calls can also supply text through a separate paged read
 over the private agent socket. This text exists in agent memory until
 eviction or service restart. The monitor requests pages by the exact call
 and capture clock. Responses use the same loopback and origin checks as
-the audio feed and are never cached by the HTTP server.
+the audio feed and are never cached by the HTTP server. This tab keeps at
+most four transcripts in memory. Stop capture holds received words for
+replay. Disconnect or start a fresh capture to clear them. Older firmware
+can display just speaker changes or the gold microphone band.
+
+### How the transcript works
+
+The browser's `Conversation` object keeps its summary, immutable fragment
+rows and a message view at the current playhead. The call ID combines
+wall-clock start, capture ID and trigger sample. The capture ID remains
+a decimal string so a 64-bit ID never loses precision. A final read
+reconciles each observed call with the saved summary even when a shorter
+call ends between polls. Only the matching call can extend its cursor.
+
+[GPT-Live events](https://developers.openai.com/api/reference/resources/live/sideband-websocket)
+carry input and output deltas. The viewer joins each side in delivery
+order, preserving punctuation, whitespace, repeated words and Unicode.
+A pause over 1.5 s or an intervening complete reply starts another
+message. Briefly interleaved chunks can continue their own speaker's
+sentence. These boundaries are estimates. The grouping is reversible
+because the original fragments stay separate.
+
+[LiveKit's chat context](https://docs.livekit.io/agents/logic/chat-context/)
+and [session reports](https://docs.livekit.io/testing/observability/data/)
+informed the separation of messages from transport metrics.
+[Pipecat's handling of spoken text](https://docs.pipecat.ai/pipecat/learn/text-to-speech)
+also informed the distinction between transcript time and playout.
+The viewer runs locally without either framework.
 
 ## Inspect the Dot’s wake detector
 
@@ -127,6 +173,9 @@ worker’s counts. Gaps restart its classifier. A missed block can cost a wake.
    Legacy feed is the indexed mono audio from the wake service. Numbered
    sources are isolated tracks, not identified people. RMS is the current
    level in dBFS. SNR is the Dot's estimate.
+   During calls, **Call mic** follows the actual pre-Opus microphone feed.
+   **Dot speaker** is the 16 kHz reference from the system playback mix,
+   which can also include other audio on the Dot.
 3. Choose **Raw mics** for the six outer microphones and the center mic
    before calibration. UI mic 1 corresponds to lane 0. Bearings increase
    clockwise from the configured array zero. Radius doesn't measure distance.

@@ -14,6 +14,7 @@ from feed import live, current_conversation, saved_conversations, transcript_key
 
 HERE = Path(__file__).resolve().parent
 FILES = {'/': ('index.html', 'text/html'), '/style.css': ('style.css', 'text/css'),
+         '/conversation.mjs': ('conversation.mjs', 'text/javascript'),
          '/monitor.js': ('monitor.js', 'text/javascript'), '/icon.svg': ('icon.svg', 'image/svg+xml')}
 
 

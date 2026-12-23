@@ -116,8 +116,284 @@ class Monitor(unittest.TestCase):
             with self.assertRaises(ValueError):
                 read(dict(page, **bad))
 
-    def test_conversation_replay(self):
+    @staticmethod
+    def run_monitor(checks):
         app = Path(__file__).with_name('monitor.js').read_text()
+        subprocess.run(['node', '--input-type=module'], input=app+checks, text=True,
+                       cwd=Path(__file__).parent, check=True, timeout=10)
+
+    def test_interleaved_transcript_and_replay(self):
+        self.run_monitor(r"""
+import assert from 'node:assert/strict';
+const c={started_ms:5000,capture_id:'36028797018963971',trigger_sample:1000,
+  elapsed_ms:8000,fragments:12,state:'connected'};
+const item=new Conversation(c);
+const rows=[
+  ['U',0,200,720,' Say red'],['U',200,400,940,' red.'],
+  ['A',900,1100,1510,'Red'],['A',1400,1600,2250,' red'],
+  ['U',2100,2300,2700,'Stop'],['A',2000,2200,2710,'!'],
+  ['U',2300,2500,2850,'. What'],['A',2400,2600,2930,'\n🚤'],
+  ['U',2600,2800,3200,' colour'],['A',4500,4700,5120,'Blue'],
+  ['U',2800,3000,5140,'?'],['A',4700,4900,5200,'.']
+];
+const page={...item.key,next:5,count:12,deltas:rows.slice(0,5)};
+item.append(page);
+assert.throws(()=>item.append(page));
+assert.throws(()=>item.update({...c,capture_id:'36028797018963972'}));
+assert.throws(()=>item.append({...item.key,trigger_sample:2000,deltas:[]}));
+item.append({...item.key,next:12,count:12,deltas:rows.slice(5)});
+const display=ms=>item.messages(ms).map(m=>[m.role,m.text,m.overlap]);
+assert.deepEqual(display(),[['user',' Say red red.',false],
+  ['assistant','Red red!\n🚤',true],['user','Stop. What colour?',true],['assistant','Blue.',false]]);
+assert.deepEqual(display(0),[]);
+assert.deepEqual(display(720),[['user',' Say red',false]]);
+assert.deepEqual(display(2700),[['user',' Say red red.',false],
+  ['assistant','Red red',false],['user','Stop',false]]);
+assert.equal(item.messages().at(-1).id,9);
+assert.equal(display(5130)[2][1],'Stop. What colour');
+assert.equal(display(5130)[3][1],'Blue');
+assert.equal(cueClock(59990),'1:00.0');
+const untimed=new Conversation({...c,fragments:5});
+untimed.append({...untimed.key,count:5,next:5,deltas:[
+ ['U',-1,-1,500,'<b>'],['U',-1,-1,1100,'hello</b>'],
+ ['A',-1,-1,1700,'Hello'],['U',-1,-1,1800,'again'],
+ ['U',-1,-1,6000,'after a pause']]});
+assert.deepEqual(untimed.messages().map(m=>m.text),['<b>hello</b>','Hello','again','after a pause']);
+assert(untimed.messages().every(m=>m.startMs===null && !m.overlap));
+const brief=new Conversation({...c,fragments:3});
+brief.append({...brief.key,count:3,next:3,deltas:[
+  ['U',0,200,250,'Stop.'],['A',200,700,850,'Okay.'],['U',700,900,970,' Resume.']]});
+assert.deepEqual(brief.messages().map(m=>m.text),['Stop.','Okay.',' Resume.']);
+assert(brief.messages().every(m=>!m.overlap));
+""")
+
+    def test_pending_transcript_finishes_only_its_own_call(self):
+        self.run_monitor(r"""
+import assert from 'node:assert/strict';
+const c={started_ms:4000,capture_id:'36028797018963971',trigger_sample:256,
+  emitted_sample:768,elapsed_ms:1000,fragments:1,state:'connected'};
+const ended={...c,state:'ended',elapsed_ms:3150,fragments:3};
+const other={...ended,capture_id:'36028797018963972'};
+const rows=[['U',0,100,350,'red'],['A',200,300,1300,'Blue'],['A',300,400,1450,'.']];
+let resume, requests=[];
+globalThis.fetch=async(path,options)=>{
+  assert.equal(path,'/transcript');
+  assert.equal(options.method,'POST');
+  assert.equal(options.cache,'no-store');
+  assert.equal(options.headers['X-Dot-Monitor'],'1');
+  const key=JSON.parse(options.body);
+  assert.equal(callId(key),callId(c));
+  requests.push(key.cursor);
+  if (key.cursor===0) await new Promise(done=>{resume=done});
+  const count=key.cursor===0?1:3;
+  return {ok:true,async json(){return {...key,count,next:count,deltas:rows.slice(key.cursor,count)}}};
+};
+const loading=loadText(c);
+lastEnded=4;
+endings.set(lastEnded,{sample:51000,callStart:lastEnded,capture_id:c.capture_id,
+                       call:37,diagnostics:c});
+reconcileEnded([other]);
+assert.equal(lastCall,null);
+reconcileEnded([other,ended]);
+assert.equal(callId(lastCall),callId(ended));
+assert.equal(endings.size,0);
+resume();
+await loading;
+assert.deepEqual(requests,[0,1]);
+const item=getConversation(c);
+assert.equal(item.summary.state,'ended');
+assert.equal(item.messages()[1].text,'Blue.');
+assert.equal(item.state,'ready');
+globalThis.fetch=async()=>({ok:true,async json(){return null}});
+await loadText(other);
+assert.equal(getConversation(other).state,'expired');
+assert.equal(getConversation(other).messages().length,0);
+assert.equal(item.messages().length,2);
+// A temporary USB failure must preserve the completed page. Refresh
+// resumes at its cursor and cannot duplicate the first word.
+const partial={...ended,started_ms:5000};
+const retry=getConversation(partial);
+retry.append({...retry.key,count:3,next:1,deltas:rows.slice(0,1)});
+globalThis.fetch=async()=>({ok:false});
+await loadText(partial);
+assert.equal(retry.state,'offline');
+assert.equal(retry.messages()[0].text,'red');
+globalThis.fetch=async(_,options)=>{
+  const key=JSON.parse(options.body);
+  assert.equal(key.cursor,1);
+  return {ok:true,async json(){return {...key,count:3,next:3,deltas:rows.slice(1)}}};
+};
+await loadText(partial,true);
+assert.equal(retry.state,'ready');
+assert.deepEqual(retry.messages().map(m=>m.text),['red','Blue.']);
+globalThis.fetch=async()=>({ok:true,async json(){return null}});
+// Selecting expired archive rows must not evict the last live transcript.
+for (let n=0;n<8;n++) {
+  selectedCall={...other,started_ms:100+n};
+  await loadText(selectedCall);
+}
+selectedCall=null;
+assert.equal(conversations.get(callId(lastCall)),item);
+// Stop or a capture reset can race even with a completed HTTP request.
+const next={...c,started_ms:6000};
+globalThis.fetch=async()=>new Promise(ok=>{resume=ok});
+const waiting=loadText(next);
+const held=getConversation(next);
+unsubscribe();
+resume({ok:true,async json(){return {...held.key,count:1,next:1,deltas:rows.slice(0,1)}}});
+await waiting;
+assert.equal(held.rows.length,0);
+selectedCall=ended;
+for(let i=0;i<8;i++) getConversation({...c,started_ms:10000+i});
+assert.equal(conversations.size,4);
+assert.equal(conversations.get(callId(c)),item);
+""")
+
+    def test_transcript_cues_stay_in_one_audio_interval(self):
+        self.run_monitor(r"""
+import assert from 'node:assert/strict';
+running=true;
+const c={started_ms:4000,capture_id:'36028797018963971',trigger_sample:20*hop,
+  emitted_sample:20*hop,elapsed_ms:2600,fragments:2,state:'connected'};
+function frame(call,id=c.capture_id) {
+  const channels=call?4:2;
+  ingest({sample:end*hop,sources:[],wakes:[],call,capture_id:id,
+          uplink:!!call,speaker:!!call},new Int16Array(channels*hop));
+}
+for(let i=0;i<22;i++) frame(0);
+for(let i=0;i<160;i++) frame(37);
+frame(0);
+for(let i=0;i<120;i++) frame(37);
+const user={role:'user',receivedMs:2000,lastReceivedMs:2100};
+const reply={role:'assistant',receivedMs:2300,lastReceivedMs:2510};
+const point=messageCue(c,reply);
+assert.deepEqual(messageCue(c,user),{key:'uplink',start:22,tick:22});
+assert.equal(point.key,'speaker');
+assert.equal(point.tick,154);
+assert.equal(cueEnd(c,reply,point),182); // Later call is already in memory.
+assert.equal(messageCue({...c,capture_id:'36028797018963972'},reply),null);
+assert.equal(messageCue(c,{...reply,receivedMs:2900}),null);
+assert(matchesCall({...c,state:'ended'},at(181),0,181*hop));
+assert(!matchesCall({...c,state:'ended'},at(190),0,190*hop));
+at(154).pcm.delete('speaker');
+assert.equal(messageCue(c,reply).tick,155);
+end=capacity+156;
+assert.equal(messageCue(c,user),null);
+assert.equal(messageCue(c,reply),null);
+""")
+
+    def test_message_preview_is_finite_even_when_tab_is_asleep(self):
+        self.run_monitor(r"""
+import assert from 'node:assert/strict';
+globalThis.document={getElementById:()=>({})};
+draw=()=>{};
+running=true;
+const played=[];
+ctx={currentTime:0,async resume(){},
+  createBuffer(_,size){
+    const data=new Float32Array(size);
+    return {getChannelData:()=>data};
+  },
+  createBufferSource(){
+    return {playbackRate:{},connect(){},disconnect(){},stop(){},
+            start(){played.push(this)}};
+  }
+};
+const c={started_ms:5100,capture_id:'36028797018963971',trigger_sample:0,
+  emitted_sample:0,elapsed_ms:1600,fragments:2,state:'ended'};
+const item=getConversation(c);
+savedCalls=[c];
+item.append({...item.key,count:2,next:2,deltas:[
+  ['U',0,200,400,'Hi'],['A',600,1000,1200,'Hello']]});
+for(let i=0;i<160;i++) {
+  const call=i!==100;
+  const data=new Int16Array((call?4:2)*hop);
+  if (call) {
+    data.fill(i<100?41:-1,2*hop,3*hop);
+    data.fill(i<100?42:-1,3*hop);
+  }
+  ingest({sample:i*hop,sources:[],wakes:[],call:call?37:0,capture_id:c.capture_id,
+          uplink:call,speaker:call},data);
+}
+for (const [i,m] of item.messages().entries()) {
+  jumpToMessage(c,m);
+  assert.equal(active,i?'speaker':'uplink');
+  const start=cursor;
+  playMessage();
+  await Promise.resolve();
+  const node=played.at(-1), samples=node.buffer.getChannelData(0);
+  assert.equal(node.loop,false);
+  assert(samples.every(s=>s*32768===41+i));
+  assert.equal(samples.length,(i?100-start:50)*hop);
+  ctx.currentTime+=8;
+  pumpAudio();
+  assert(!listening && !live);
+  assert.equal(cursor,(i?100:50)-1/hop);
+}
+assert.equal(played.length,2);
+""")
+
+    def test_call_shorter_than_a_poll(self):
+        self.run_monitor(r"""
+import assert from 'node:assert/strict';
+const c={started_ms:4200,capture_id:'1234',trigger_sample:0,emitted_sample:0,
+         elapsed_ms:220,state:'ended',fragments:0};
+running=true;
+for (let i=0;i<18;i++)
+  ingest({capture_id:'1234',call:i>0&&i<14?37:0,sample:i*hop,sources:[],wakes:[]},
+         new Int16Array(hop*2));
+endings.set(1,at(13));
+reconcileEnded([c]);
+assert.equal(lastCall,c);
+live=false;
+stopped=true;
+const replay=callAt(5,at(5));
+assert.equal(callId(replay.owner),callId(c));
+assert.equal(replay.c,undefined);
+assert.equal(replay.owner.state,undefined);
+assert.equal(replay.elapsed,80);
+assert.equal(replay.following,true);
+assert.equal(callAt(0,at(0)).c,null);
+assert.equal(callAt(15,at(15)).c,null);
+assert.equal(callAt(17,at(17)).c,c);
+""")
+
+    def test_adjacent_calls_reconcile_once_each(self):
+        self.run_monitor(r"""
+import assert from 'node:assert/strict';
+const a={started_ms:1000,capture_id:'1234',trigger_sample:hop,emitted_sample:hop,
+         elapsed_ms:112,state:'ended',fragments:0};
+const b={...a,started_ms:1128,trigger_sample:9*hop,emitted_sample:9*hop,elapsed_ms:96};
+running=true;
+for (let i=0;i<16;i++)
+  ingest({capture_id:a.capture_id,call:i>0&&i!==8&&i<15?37:0,sample:i*hop,sources:[],wakes:[]},
+         new Int16Array(hop*2));
+endings.set(1,at(7));endings.set(9,at(14));
+reconcileEnded([a]);
+assert.equal(endings.size,1);
+assert.equal(lastCall,null);
+reconcileEnded([a]);
+assert.equal(endings.size,1);
+reconcileEnded([b,a]);
+assert.equal(lastCall,b);
+assert.equal(callId(at(2).segment.identity),callId(a));
+assert.equal(callId(at(10).segment.identity),callId(b));
+live=false;
+cursor=4;
+assert.equal(displayedCall(),a);
+// Repeat in reverse delivery order. B can be emitted on the idle hop
+// immediately after A, before the feed starts showing its call flag.
+delete at(7).segment.identity;
+delete at(14).segment.identity;
+endings.set(1,at(7));endings.set(9,at(14));
+const earlyB={...b,trigger_sample:8*hop,emitted_sample:8*hop};
+reconcileEnded([earlyB]);
+reconcileEnded([earlyB,a]);
+assert.equal(callId(at(2).segment.identity),callId(a));
+assert.equal(callId(at(10).segment.identity),callId(earlyB));
+""")
+
+    def test_conversation_replay(self):
         checks = """
 import assert from 'node:assert/strict';
 running=true;
@@ -136,8 +412,7 @@ assert.equal(at(4).callStart,undefined);
 assert.equal(at(5).callStart,5);
 assert.equal(at(5).diagnostics,undefined);
 """
-        subprocess.run(['node', '--input-type=module'], input=app+checks, text=True,
-                       check=True, timeout=10)
+        self.run_monitor(checks)
 
     def test_tracking_profile_with_unassigned_wake(self):
         # Exercise a Dot without a trace feed. An unassigned wake must leave
@@ -245,7 +520,6 @@ assert.equal(at(5).diagnostics,undefined);
         self.assertNotIn('traces', b[0])
 
     def test_trace_follows_replay_and_silent_gaps(self):
-        app = Path(__file__).with_name('monitor.js').read_text()
         checks = """
 import assert from 'node:assert/strict';
 running=true;
@@ -295,11 +569,9 @@ assert.equal(traceAt(end),undefined);
 assert.equal(pendingTraces.size,0);
 assert.equal(at(latestDecision),undefined);
 """
-        subprocess.run(['node', '--input-type=module'], input=app+checks, text=True,
-                       check=True, timeout=10)
+        self.run_monitor(checks)
 
     def test_isolated_scores_follow_ids_across_workers_and_pause(self):
-        app = Path(__file__).with_name('monitor.js').read_text()
         checks = """
 import assert from 'node:assert/strict';
 running=true;
@@ -352,12 +624,10 @@ showTrace(end,0,end);
 assert($('secondScore').hidden);
 assert.equal($('sourceScore').querySelector('.hold').textContent,'Hold 80 ms');
 """
-        subprocess.run(['node', '--input-type=module'], input=app+checks, text=True,
-                       check=True, timeout=10)
+        self.run_monitor(checks)
 
     def test_browser_beam_gain_and_replay(self):
         # Run the actual browser model without a DOM or a device.
-        app = Path(__file__).with_name('monitor.js').read_text()
         checks = """
 import assert from 'node:assert/strict';
 for (const hz of [500,1000,2000,3000,4000]) {
@@ -387,11 +657,9 @@ for(let t=81;t<=96;t++) history.update(t,input,input);
 assert.deepEqual(past[2],copy);
 assert.equal(history.update(97,input,undefined),null);
 """
-        subprocess.run(['node', '--input-type=module'], input=app+checks, text=True,
-                       check=True, timeout=10)
+        self.run_monitor(checks)
 
     def test_agent_feed_matches_audio_independently_of_wake(self):
-        app = Path(__file__).with_name('monitor.js').read_text()
         checks = """
 import assert from 'node:assert/strict';
 assert.equal(title('agent'),'Legacy feed');
@@ -420,11 +688,9 @@ assert.equal(wakeSource(360),null);
 assert.equal(lastWake(450).id,33);
 assert.equal(wakeSource(500),null);
 """
-        subprocess.run(['node', '--input-type=module'], input=app+checks, text=True,
-                       check=True, timeout=10)
+        self.run_monitor(checks)
 
     def test_hold_step_replay_and_end_of_capture(self):
-        app = Path(__file__).with_name('monitor.js').read_text()
         checks = """
 import assert from 'node:assert/strict';
 // Drive the real receiver and player with a synthetic clock, without
@@ -502,11 +768,9 @@ assert.equal((playhead()-oldest())*hop,6400);
 assert.equal(listening,false);
 assert.equal(nodes.length,0);
 """
-        subprocess.run(['node', '--input-type=module'], input=app+checks, text=True,
-                       check=True, timeout=10)
+        self.run_monitor(checks)
 
     def test_zoom_sample_boundaries_loop_clock_and_source_switch(self):
-        app = Path(__file__).with_name('monitor.js').read_text()
         checks = """
 import assert from 'node:assert/strict';
 globalThis.document={getElementById:()=>({})};
@@ -598,8 +862,7 @@ ingest({sample:end*hop,wakes:[],sources:[]},new Int16Array(hop*2));
 assert(!loop && !listening && expired);
 assert.equal(nodes.length,0);
 """
-        subprocess.run(['node', '--input-type=module'], input=app+checks, text=True,
-                       check=True, timeout=10)
+        self.run_monitor(checks)
 
     def test_browser_origin_and_demo_feed(self):
         with subprocess.Popen([sys.executable, '-B', str(Path(__file__).parent), '--port', '0',
@@ -608,7 +871,8 @@ assert.equal(nodes.length,0);
                 self.assertTrue(select.select([server.stdout], [], [], 5)[0])
                 host = server.stdout.readline().decode().split('http://')[1].split('/')[0]
                 for method, path, headers, expected in (
-                        ('GET', '/', {}, 200), ('GET', '/feed', {}, 404),
+                        ('GET', '/', {}, 200), ('GET', '/conversation.mjs', {}, 200),
+                        ('GET', '/feed', {}, 404),
                         ('GET', '/feed.py', {}, 404), ('GET', '/', {'Host': 'elsewhere'}, 403),
                         ('POST', '/feed', {}, 403),
                         ('POST', '/conversation', {}, 403),
@@ -616,6 +880,12 @@ assert.equal(nodes.length,0);
                         ('POST', '/transcript', {}, 403),
                         ('GET', '/transcript', {}, 404),
                         ('POST', '/transcript', {'X-Dot-Monitor': '1', 'Origin': 'http://'+host}, 400),
+                        ('POST', '/transcript', {'X-Dot-Monitor': '1', 'Origin': 'http://'+host,
+                                                'Content-Type': 'application/json',
+                                                'Transfer-Encoding': 'chunked', 'Content-Length': '1'}, 400),
+                        ('POST', '/transcript', {'X-Dot-Monitor': '1', 'Origin': 'http://'+host,
+                                                'Content-Type': 'application/json',
+                                                'Content-Length': '257'}, 400),
                         ('POST', '/feed', {'X-Dot-Monitor': '1', 'Origin': 'https://elsewhere'}, 403),
                         ('POST', '/feed', {'X-Dot-Monitor': '1', 'Origin': 'http://'+host}, 200)):
                     conn = http.client.HTTPConnection(host, timeout=3)

@@ -44,8 +44,30 @@ def simulated_trace(sample, sources):
                 lockout=peak+28000 if k >= 2 else 0)
 
 
+# Deliberately interleave two speakers and a late full stop. Times are
+# synthetic, and the two audio channels contain the existing test tones.
+SCRIPT = [
+    ('U', 400, 700, 1100, 'Tell me a story'),
+    ('U', 700, 1100, 1500, ' about a cat'),
+    ('U', 1100, 1600, 1940, ' who sails.'),
+    ('A', 1900, 2300, 2300, 'Every morning,'),
+    ('A', 2300, 2900, 2940, ' a ginger cat named Pip'),
+    ('A', 2900, 3500, 3550, ' climbed aboard'),
+    ('A', 3500, 4100, 4200, ' a little blue boat'),
+    ('U', 4000, 4400, 4690, 'Wait,'),
+    ('A', 4100, 4800, 5000, ' and set sail'),
+    ('U', 4400, 4800, 5230, ' what was'),
+    ('A', 4800, 5300, 5480, ' for the lighthouse.'),
+    ('U', 4800, 5400, 5780, ' the cat’s name'),
+    ('U', 5400, 5600, 6050, '?'),
+    ('A', 6900, 7100, 7250, 'Pip'),
+    ('A', 7100, 7400, 7690, '.'),
+]
+
+
 def generate(cancelled):
     start = time.monotonic()
+    wall = round(time.time()*1000)
     index = 0
     while not cancelled():
         t = index*HOP/16000
@@ -71,22 +93,39 @@ def generate(cancelled):
         trace = simulated_trace(sample, sources) if index and index % 5 == 0 else None
         wake = [[trace['hit']['sample'], 1, sources[0]['angle'], False, .93]] if trace and trace['hit'] else []
         meta = dict(sample=sample, sources=sources, bearing=sources[0]['angle'],
-                    wakes=wake, raw=True, agent=True)
-        if 5.25 <= t % 15 < 11:
+                    wakes=wake, raw=True, agent=True, capture_id=str(2**55+wall))
+        tracks = []
+        if 5.25 <= t % 15 < 14.5:
             ms = int((t % 15-5.25)*1000)
-            events = [[at, who] for at, who in [(1100, 'U'), (2300, 'A'), (3500, 'U'), (4400, 'A')]
-                      if at <= ms]
-            meta.update(call=1+round(sources[0]['angle']/10),
+            emitted = (sample//240000*240000+84000)//HOP*HOP
+            rows = [row for row in SCRIPT if row[3] <= ms]
+            events = [[row[3], row[0]] for i, row in enumerate(rows)
+                      if not i or rows[i-1][0]!=row[0]]
+            media = dict(sent=max(0, ms//20), received=max(0, (ms-900)//20), jitter_ms=4,
+                         offer_ms=40, exchange_ms=520, track_ms=850, events_ms=930,
+                         batch_ms=1200, batch_send_ms=89, first_packet_ms=870,
+                         first_play_ms=2270 if ms>=2270 else -1, longest_gap_ms=47,
+                         lost=0, late=0, reordered=2, concealed_ms=0, stalls=0,
+                         fifo_empty=0, low_ms=74, fifo_ms=129, skipped_ms=0, peak_ms=40,
+                         queued_ms=0, mic_peak=1900, mic_rms=830, limited=0)
+            meta.update(call=1+round(sources[0]['angle']/10), demoRows=rows,
+                        uplink=True, speaker=True, aec_delay=2400,
                         diagnostics=dict(state='connected' if ms>=900 else 'connecting',
+                                         started_ms=wall+emitted//16, trigger_sample=emitted-2560,
+                                         emitted_sample=emitted, capture_id=meta['capture_id'],
+                                         fragments=len(rows), dropped=0, reason='',
+                                         media=media if ms>=900 else None,
                                          source_id=1, azimuth_deg=61, elapsed_ms=ms,
-                                         ready_ms=900 if ms>=900 else -1, queue_ms=max(0,min(ms,900,1800-ms)),
-                                         peak_ms=min(ms,900), sent_ms=max(0,min(ms,2*(ms-900))),
+                                         ready_ms=900 if ms>=900 else -1, queue_ms=ms if ms<900 else ms%20,
+                                         peak_ms=min(ms,900), sent_ms=0 if ms<900 else ms//20*20,
                                          speakers=events, changes=len(events)))
+            tracks = [discovery if ms<1750 or 3960<=ms<5700 else [0]*HOP,
+                      signals[1] if 2490<=ms<5630 or 7570<=ms<8130 else [0]*HOP]
             if trace:
                 trace.update(conversation=True, discovery=None, source=None, second=None, candidates=[])
         if trace:
             meta['traces'] = [trace]
         rows = [mixed, discovery, *signals, discovery if sources[0]['held'] else mixed,
-                *[mixed for _ in range(7)]]
+                *[mixed for _ in range(7)], *tracks]
         yield packet(meta, [struct.pack('<256h', *values) for values in rows])
         index += 1
