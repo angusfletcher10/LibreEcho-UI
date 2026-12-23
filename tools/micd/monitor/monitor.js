@@ -1,4 +1,4 @@
-import {Conversation, callId, displayTranscript, matchesCall} from './conversation.mjs';
+import {Conversation, callId, displayTranscript, matchesCall, voiceGain} from './conversation.mjs';
 
 // The only audio history lives here. An ID never follows a reused track slot.
 const $ = id => document.getElementById(id);
@@ -308,7 +308,9 @@ function endCall(frame) {
   },350);
 }
 
-let visibleConversation='', renderedMessages, cue=null, previewEnd=0;
+let visibleConversation='', renderedMessages, cue=null, previewEnd=0, replayError='';
+let outputMeter;
+const meterSamples=new Float32Array(2048);
 const cueClock=ms=>{
   const tenths=Math.round(ms/100);
   return Math.floor(tenths/600)+':'+pad(Math.floor(tenths%600/10))+'.'+tenths%10;
@@ -350,8 +352,7 @@ function messageCue(c,m) {
   return null;
 }
 
-function jumpToMessage(c,m) {
-  const point=messageCue(c,m);
+function jumpToMessage(c,m,point=messageCue(c,m)) {
   if (!point) return;
   const saved=savedCalls.find(row=>callId(row)===callId(c));
   if (saved) {
@@ -361,43 +362,77 @@ function jumpToMessage(c,m) {
   loop=null;
   selecting=expired=false;
   pauseAt(point.tick);
-  cue={...point,call:callId(c),message:m.id};
+  cue={...point,call:callId(c),message:m?.id??null};
   choose(point.key);
 }
 
-function cueEnd(c,m,point) {
+function messageLimit(c,m) {
   const tail=m.role==='user'?400:1400;
-  const limit=Math.ceil((c.emitted_sample+(m.lastReceivedMs+tail)*16-first)/hop);
+  return Math.ceil((c.emitted_sample+(m.lastReceivedMs+tail)*16-first)/hop);
+}
+function clipEnd(c,point,limit) {
   let i=point.tick;
   while (i<Math.min(limit,end) && at(i)?.callStart===point.start &&
          at(i).capture_id===c.capture_id) i++;
   return i;
 }
-function playMessage() {
-  if (listening) return pauseAt(playhead());
-  if (!cue || cue.tick<oldest() || cue.key!==active) return;
-  const item=conversations.get(cue.call);
-  const m=item?.messages().find(row=>row.id===cue.message);
-  if (!m) return;
-  const limit=cueEnd(item.summary,m,cue);
-  if (limit<=cue.tick) return;
-  pauseAt(cue.tick);
+function cueEnd(c,m,point) {
+  return clipEnd(c,point,messageLimit(c,m));
+}
+// Play both channels on the same sample clock, including interruptions.
+// Require all messages in one retained call. Never substitute audio from
+// a later wake if the beginning has already rolled out of the tab.
+function bothCue(c,messages) {
+  const item=conversations.get(callId(c));
+  if (!completeTranscript(c,item) || !messages.length) return null;
+  let firstPoint, limit=0, mic=false, speaker=false;
+  for (const m of messages) {
+    const point=messageCue(c,m);
+    if (!point || (firstPoint && point.start!==firstPoint.start)) return null;
+    if (!firstPoint || point.tick<firstPoint.tick) firstPoint=point;
+    mic ||= point.key==='uplink';
+    speaker ||= point.key==='speaker';
+    limit=Math.max(limit,messageLimit(c,m));
+  }
+  if (!mic || !speaker) return null;
+  return {...firstPoint,key:'uplink',limit:clipEnd(c,firstPoint,limit)};
+}
+function completeTranscript(c,item) {
+  return c?.state==='ended' && !!item && item.rows.length===item.count && item.count>=c.fragments;
+}
+function previewing(id,message) {
+  return !!previewEnd && cue?.call===id && cue.message===message;
+}
+function playMessage(c,m) {
+  const key=callId(c), id=m?.id??null;
+  if (previewing(key,id)) return pauseAt(playhead());
+  const item=conversations.get(key);
+  if (!item) return;
+  const messages=item.messages();
+  const row=messages.find(row=>row.id===id);
+  const point=id===null?bothCue(item.summary,messages):row && messageCue(item.summary,row);
+  if (!point) return;
+  const limit=point.limit??cueEnd(item.summary,row,point);
+  if (limit<=point.tick) return;
+  jumpToMessage(item.summary,row,point);
   previewEnd=limit;
-  togglePlay();
+  return togglePlay();
 }
 
 function messageRow(c,m) {
   const row=document.createElement('li'),stamp=document.createElement('button');
   const speaker=document.createElement('strong'),body=document.createElement('span');
-  const overlap=document.createElement('small');
+  const overlap=document.createElement('small'),play=document.createElement('button');
   row.className=m.role;
   speaker.textContent=m.role==='user'?'You':'GPT-Live';
   stamp.textContent=cueClock(m.receivedMs);
   stamp.onclick=()=>jumpToMessage(c,m);
   body.dir='auto';
+  play.className='playTurn';
+  play.onclick=()=>playMessage(c,m);
   overlap.textContent='Overlap';
   overlap.title='The two transcript time ranges overlap';
-  row.append(stamp,speaker,body,overlap);
+  row.append(stamp,speaker,body,play,overlap);
   return row;
 }
 
@@ -410,6 +445,7 @@ function renderTranscript(c,elapsed,following) {
     list.replaceChildren();
     visibleConversation=key;
     renderedMessages=null;
+    replayError='';
     $('latestText').hidden=true;
     if (cue?.call!==key) cue=null;
   }
@@ -434,24 +470,43 @@ function renderTranscript(c,elapsed,following) {
   }
   // Update clickability as the 60 s ring moves. Revalidate on click too.
   const clock=Math.floor(end/12);
-  if (updated || list.cueClock!==clock || list.activeCue!==cue) {
+  const complete=completeTranscript(c,item);
+  if (updated || list.cueClock!==clock || list.activeCue!==cue || list.preview!==previewEnd ||
+      list.complete!==complete) {
+    let available=0;
     messages.forEach((m,i)=>{
-      const row=list.children[i], stamp=row.firstChild;
+      const row=list.children[i], stamp=row.firstChild,play=row.children[3];
       const point=messageCue(c,m);
+      if (point) available++;
       stamp.disabled=!point;
       stamp.title=point?'Cue '+title(point.key)+' before this transcript time':
         'This audio is outside the current capture';
       stamp.setAttribute('aria-label',stamp.textContent+' · '+stamp.title);
+      const on=previewing(key,m.id);
+      play.hidden=!point && !on;
+      if (play.dataset.on!==String(on)) {
+        play.dataset.on=String(on);
+        play.innerHTML=icon(on?'stop':'play')+(on?'Stop':'Play');
+        play.setAttribute('aria-label',(on?'Stop ':'Play ')+(m.role==='user'?'your mic':'the Dot speaker')+
+          ' at '+stamp.textContent);
+      }
       row.classList.toggle('cued',cue?.call===key && cue.message===m.id);
     });
+    list.available=available;
+    const both=$('playBoth'),on=previewing(key,null);
+    both.hidden=!on && !bothCue(c,messages);
+    both.onclick=()=>playMessage(c,null);
+    both.querySelector('use').setAttribute('href',on?'#stop':'#play');
+    both.lastElementChild.textContent=on?'Stop':'Play both';
+    $('levelControl').hidden=!available && !previewEnd;
     list.activeCue=cue;
+    list.preview=previewEnd;
+    list.complete=complete;
     list.cueClock=clock;
   }
-  const playing=cue && active===cue.key && !live && cue.tick>=oldest() && cue.call===key;
-  $('playCue').hidden=!playing;
-  if (playing) $('playCue').textContent=listening?'Pause':'Play '+(cue.key==='uplink'?'mic':'speaker');
   let note='';
-  if (c && !c.capture_id) note='This call has speaker markers only.';
+  if (replayError) note=replayError;
+  else if (c && !c.capture_id) note='This call has speaker markers only.';
   else if (c?.fragments && !item) note='Select the saved call to reload its transcript.';
   else if (item?.state==='expired')
     note='Text expired · The Dot keeps four transcripts in memory until restart.';
@@ -461,12 +516,25 @@ function renderTranscript(c,elapsed,following) {
     c?.state==='ended'?'No transcript was received.':c?.state==='local'?
     'Local capture · No live transcript.':'Waiting for speech…';
   else if (following) note='Showing words received up to the playhead.';
-  else note=casting?'Simulated speech · Select a time to cue the test tones.':
-    'Times mark text arrival. Select a time to cue available audio.';
+  else if (previewEnd && muted) note='Replay muted. Use the volume control to unmute.';
+  else if (!list.available && !previewEnd && c?.state==='ended')
+    note='Text only. Audio is outside this tab’s 60-second history.';
+  else note=casting?'Demo uses test tones. Select a time to inspect the track.':
+    list.available?'Use headphones. Clips may include nearby words. Click a time to inspect the track.':
+    'Times show when text reached the Dot.';
   if (c?.dropped) note+=' · '+c.dropped+' missing fragment'+(c.dropped===1?'':'s');
   const status=$('textNote');
-  status.dataset.alert=String(!!c?.dropped || item?.state==='offline');
+  status.dataset.alert=String(!!c?.dropped || item?.state==='offline' || !!replayError);
   if (status.textContent!==note) status.textContent=note;
+  const meter=$('replayLevel');
+  meter.hidden=!previewEnd || !outputMeter;
+  if (!meter.hidden) {
+    outputMeter.getFloatTimeDomainData(meterSamples);
+    let peak=0;
+    for (const sample of meterSamples) peak=Math.max(peak,Math.abs(sample));
+    meter.value=Math.max(-60,Math.round(dbfs(peak)));
+    meter.title='Browser output · '+(meter.value<=-60?'quiet':meter.value+' dBFS');
+  }
 
   // Older agents expose only the last few changes of speaker.
   const events=$('callEvents'),markers=c && !c.capture_id?c.speakers:[];
@@ -484,8 +552,16 @@ function renderTranscript(c,elapsed,following) {
 
 function showMedia(c,frame) {
   const m=c?.media,health=$('mediaHealth');
-  $('mediaDetails').hidden=!m;
+  $('mediaDetails').hidden=!c;
   health.hidden=!m;
+  const batch=$('callBatch');
+  batch.hidden=!m?.batch_ms;
+  if (!batch.hidden) {
+    const line='The Dot buffered '+(m.batch_ms/1000).toFixed(2)+' s of audio and handed it to WebRTC in '+
+      m.batch_send_ms+' ms.';
+    if (batch.textContent!==line) batch.textContent=line;
+  }
+  $('mediaMetrics').hidden=!m;
   if (!m) return;
   const warnings=[];
   if (m.skipped_ms) warnings.push(m.skipped_ms+' ms skipped');
@@ -558,11 +634,15 @@ function showCall(n,frame) {
   const near=wake && (frame.callStart-wake.n)*step<3?wake:null;
   const angle=c?.azimuth_deg??near?.angle;
   const source=c?.source_id??near?.id;
-  $('callTrigger').textContent=angle===-1?'Action':source?'Alexa · Source '+source:angle>=0?'Alexa':'—';
+  $('callTrigger').textContent=angle===-1?'Action button':angle>=0?'Alexa':'—';
   $('callBeam').textContent=inCall?(frame.call===37?'Center':deg((frame.call-1)*10)):
     (angle===-1?'Center':angle>=0?deg(angle)+' at wake':'—');
+  if (source) $('callBeam').textContent+=' · Source '+source;
   $('callDuration').textContent=(!c && frame.callStart===0?'≥ ':'')+(elapsed/1000).toFixed(1)+' s';
-  $('callSetup').textContent=displayMs(c?.ready_ms);
+  $('callSetup').textContent=c?.ready_ms>=0?(c.ready_ms/1000).toFixed(2)+' s':'—';
+  const reply=conversations.get(callId(owner))?.messages(following?elapsed:Infinity)
+    .find(m=>m.role==='assistant')?.receivedMs??(c?.changes<=16?c.speakers?.find(s=>s[1]==='A')?.[0]:null);
+  $('callReply').textContent=reply!=null && (!following || reply<=elapsed)?(reply/1000).toFixed(1)+' s':'—';
   $('callSent').textContent=c?.ready_ms>=0?(c.sent_ms/1000).toFixed(1)+' s':'—';
   $('callQueue').textContent=c?c.queue_ms+' / '+c.peak_ms+' ms':'—';
   renderTranscript(owner,following?elapsed:Infinity,following);
@@ -696,7 +776,7 @@ function reset() {
   playRequest++;
   stopAudio();
   ctx?.close().catch(()=>{});
-  ctx=volume=limiter=null;
+  ctx=volume=limiter=outputMeter=null;
   running=listening=dragging=stopped=false;
   speed=1;loop=gesture=null;selecting=expired=false;
   zoomSpan=viewLeft=0;
@@ -708,6 +788,7 @@ function reset() {
   lastCall=selectedCall=null;
   lastEnded=lastCallSample=-1;
   cue=renderedMessages=null;
+  replayError='';
   previewEnd=0;
   visibleConversation='';
   savedCalls=[];
@@ -803,15 +884,34 @@ function stopAudio() {
 }
 // Assemble exactly the requested half-open sample range, including partial
 // first and last hops. Missing track IDs are silent, even after slot reuse.
-function audioBuffer(from,to) {
+function audioBuffer(from,to,key=active) {
   const length=Math.round((to-from)*hop);
   const sound=ctx.createBuffer(1,length,rate);
   const data=sound.getChannelData(0);
   for(let sample=Math.round(from*hop),i=0;i<length;) {
-    const pcm=channel(at(Math.floor(sample/hop)),active)||zero;
+    const pcm=channel(at(Math.floor(sample/hop)),key)||zero;
     const start=sample%hop, count=Math.min(length-i,hop-start);
     for(let j=0;j<count;j++) data[i++]=pcm[start+j]/32768;
     sample+=count;
+  }
+  return sound;
+}
+function previewBuffer(from,to) {
+  const sound=audioBuffer(from,to);
+  const samples=sound.getChannelData(0);
+  const other=cue?.message===null?audioBuffer(from,to,'speaker').getChannelData(0):null;
+  const adjusted=$('levelVoices').checked;
+  // Keep the original clip's gain across speed and level changes.
+  // Recomputing it on just a quiet tail can amplify background noise.
+  cue.gain??=voiceGain(samples,rate);
+  if (other) cue.speakerGain??=voiceGain(other,rate);
+  const a=adjusted?cue.gain:(other ? .5 : 1);
+  const b=adjusted?cue.speakerGain:.5;
+  if (!adjusted && !other) return sound;
+  const ramp=rate/250;
+  for (let i=0;i<samples.length;i++) {
+    const edge=Math.min(1,i/ramp,(samples.length-i-1)/ramp);
+    samples[i]=edge*(samples[i]*a+(other?other[i]*b:0));
   }
   return sound;
 }
@@ -831,10 +931,11 @@ function restartAudio() {
   if (previewEnd) {
     // Schedule a finite clip. Background tab throttling must never let
     // a message preview carry on into another conversation.
-    if (live || cursor<oldest() || cursor>=previewEnd) return pauseAt(cursor);
+    if (!cue || loop || live || cursor<Math.max(cue.tick,oldest()) || cursor>=previewEnd)
+      return pauseAt(cursor);
     const when=ctx.currentTime+.025;
     origin=when-cursor*step/speed;
-    playBuffer(audioBuffer(cursor,previewEnd),when,0);
+    playBuffer(previewBuffer(cursor,previewEnd),when,0);
     return;
   }
   if (loop) {
@@ -859,6 +960,7 @@ function playhead() {
   if (!end) return 0;
   if (listening && !dragging && ctx) {
     const elapsed=Math.round((ctx.currentTime-origin)*speed*rate)/hop;
+    if (previewEnd) return clamp(elapsed,Math.max(cursor,oldest()),previewEnd-1/hop);
     if (loop) return loop.a+(Math.max(cursor,elapsed)-loop.a)%(loop.b-loop.a);
     return clamp(elapsed,live?oldest():Math.max(cursor,oldest()),end);
   }
@@ -868,7 +970,11 @@ function pumpAudio() {
   if (!listening || dragging || !ctx || !end || loop) return;
   const head=playhead();
   if (previewEnd) {
-    if (head>=previewEnd || cursor<oldest()) pauseAt(previewEnd-1/hop);
+    // The already scheduled clip may outlive its first hop in the ring.
+    // Only stop early if the playhead itself falls behind live history.
+    const position=Math.max(cursor,(ctx.currentTime-origin)*speed/step);
+    if (position>=previewEnd) pauseAt(previewEnd-1/hop);
+    else if (position<oldest()) pauseAt(oldest());
     return;
   }
   const interval=step/speed;
@@ -921,13 +1027,16 @@ async function togglePlay() {
   if (!end) return;
   if (listening) return pauseAt(playhead());
   const request=++playRequest;
+  replayError='';
   try {
     if (!ctx) {
       ctx=new AudioContext({latencyHint:'interactive'});
       volume=ctx.createGain();
       limiter=ctx.createDynamicsCompressor();
       limiter.threshold.value=-4; limiter.ratio.value=20; limiter.knee.value=2;
-      volume.connect(limiter).connect(ctx.destination);
+      outputMeter=ctx.createAnalyser();
+      outputMeter.fftSize=meterSamples.length;
+      volume.connect(limiter).connect(outputMeter).connect(ctx.destination);
       gain();
     }
     await ctx.resume();
@@ -936,7 +1045,9 @@ async function togglePlay() {
     listening=true;
     restartAudio();
   } catch {
-    $('output').textContent='Check your audio output';
+    if (request!==playRequest) return;
+    pauseAt(cursor);
+    replayError='Could not start playback. Check browser sound permissions and try again.';
   }
   updatePlay();
 }
@@ -959,7 +1070,7 @@ function choose(key) {
 }
 function seek(n) {
   if (!end) return;
-  previewEnd=0;
+  if (previewEnd) pauseAt(playhead());
   cue=null;
   live=!stopped && !loop && n>=end;
   if (live) speed=1;
@@ -982,6 +1093,7 @@ function setSpeed(value) {
 }
 function goLive() {
   if (!end || stopped) return;
+  if (previewEnd) pauseAt(playhead());
   if (cue) {
     cue=null;
     selectedCall=null;
@@ -1047,6 +1159,8 @@ function scrub(e) {
   if (e.type==='pointerdown') {
     if (gesture || e.button!==0) return;
     const head=playhead();
+    if (previewEnd) pauseAt(head);
+    cue=null;
     gesture={id:e.pointerId,view,mark,anchor:edge??tick,head,live};
     bar.setPointerCapture(e.pointerId);
     dragging=true;
@@ -1097,8 +1211,10 @@ function bindControls() {
   $('refreshCalls').onclick=()=>refreshCalls(true);
   $('callPicker').onchange=e=>{
     if (previewEnd) pauseAt(playhead());
+    const wasCued=!!cue;
     cue=null;
     selectedCall=savedCalls.find(c=>callId(c)===e.target.value)??null;
+    if (wasCued && !selectedCall && !stopped) goLive();
     if (selectedCall) loadText(selectedCall,true);
     else if (connection && !casting) loadText(displayedCall(),true);
     draw();
@@ -1106,7 +1222,9 @@ function bindControls() {
   $('latestText').onclick=followText;
   $('messages').onscroll=updateTextScroll;
   new ResizeObserver(updateTextScroll).observe($('messages'));
-  $('playCue').onclick=playMessage;
+  $('levelVoices').onchange=()=>{
+    if (previewEnd && listening) {cursor=playhead();restartAudio()}
+  };
   $('scorePlot').onclick=e=>{
     const {left,size}=timelineWindow();
     pauseAt(left+hitTest(e,e.currentTarget)*size);
@@ -1135,6 +1253,8 @@ function bindControls() {
   $('fit').onclick=()=>zoomTo(0,0);
   $('fitLoop').onclick=()=>{if(loop) zoomTo((loop.b-loop.a)*1.16,(loop.a+loop.b)/2)};
   $('loop').onclick=()=>{
+    if (previewEnd) pauseAt(playhead());
+    cue=null;
     if (loop || selecting) clearLoop();
     else {selecting=true;expired=false}
     draw();
@@ -1901,9 +2021,10 @@ function draw() {
   if(angle<0 || !frame)angle=null;
   document.documentElement.style.setProperty('--active',selectedColor());
   $('beamName').textContent=title(active);
-  $('choice').textContent=title(active);
-  $('output').textContent=active==='agent'&&frame?frame.route.label:
-    frame&&!channel(frame,active)?'No signal at this time':'System output';
+  const both=previewEnd && cue?.message===null;
+  $('choice').textContent=both?'Both sides':title(active);
+  $('output').textContent=replayError || (both?'Waveform shows call mic':active==='agent'&&frame?frame.route.label:
+    frame&&!channel(frame,active)?'No signal at this time':'System output');
   showMap(n,frame,angle);showList(n,frame);showCall(n,frame);showHistory(head);
 }
 let lastDraw=0;

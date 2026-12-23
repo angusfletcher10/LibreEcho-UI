@@ -46,12 +46,27 @@ punctuation. **Overlap** marks overlapping transcript intervals of at least
 400 ms. The two roles can speak at once. A marker alone cannot establish
 that one speaker cut the other off.
 
-Select a timestamp to pause at the matching **Call mic** or **Dot speaker**
-track. Then choose **Play mic** or **Play speaker** to hear that section.
+Press **Play** beside **You** to hear the call mic or beside **GPT-Live**
+to hear the system speaker mix. For a completed call, **Play both** replays
+the exchange on the original sample clock, including interruptions and
+pauses. This requires a complete text page sequence and available audio
+for each message in this tab. Select a timestamp to pause on the original
+track without playing sound.
+
 The clock shows when the first text arrived. A cue includes up to 2.5 s
 of lead-in for transcription or 150 ms for the speaker, and stops within
-that call. Audio outside this tab’s rolling history has a disabled time.
-Headphones prevent the Mac from playing the test back to the Dot.
+that call. Short replies may include nearby words. Audio outside this
+tab’s rolling history has a disabled time. **Stop capture** holds the
+current minute of audio for longer inspection. Use headphones to avoid
+playing a wake word back to the Dot.
+
+**Level voices** balances quiet microphone speech against louder replies
+in conversation replay. The browser computes one gain per track from
+the loudest 100 ms and the sample peak. The boost is limited to 40×
+and each voice stays within 45% of full scale before the volume control.
+The meter shows the browser signal after volume and limiting. System
+volume, tab mute and the chosen output device still affect what you hear.
+The Dot, stored samples, original stream playback and meters are unchanged.
 
 **Audio & connection details** separates local offer preparation, HTTPS,
 ICE, track open and data channel open. **Encoded before open** counts
@@ -174,8 +189,8 @@ worker’s counts. Gaps restart its classifier. A missed block can cost a wake.
 ## Listen and compare
 
 1. Choose headphones under **Control Center → Sound** on the Mac. Begin at
-   low volume. No audio plays until you select **Listen**. The gain slider
-   adjusts the local monitor only.
+   low volume. Start audio with **Listen** or a conversation playback button.
+   The gain slider adjusts the local monitor only.
 2. Click a point on the map or a row in **Streams**. Discovery is the
    background-suppressed beam. Center mic is the calibrated reference.
    Legacy feed is the indexed mono audio from the wake service. Numbered

@@ -9,6 +9,25 @@ export function displayTranscript(text) {
   return text.trim().replace(/([\p{L}\p{N}”’"')\]])[ \t]+([,.!?…，。！？、])(?=\s|$)/gu,'$1$2');
 }
 
+// Use a single gain for a whole clip. A trailing pause must not make
+// the next syllable louder. Bound both the boost and the peak so two
+// simultaneous tracks still fit. The meter and capture stay unmodified.
+export function voiceGain(samples,rate) {
+  const step=Math.round(rate/10);
+  let peak=0, loudest=0;
+  for (let i=0;i<samples.length;i+=step) {
+    let power=0;
+    const end=Math.min(i+step,samples.length);
+    for (let j=i;j<end;j++) {
+      const v=samples[j];
+      peak=Math.max(peak,Math.abs(v));
+      power+=v*v;
+    }
+    loudest=Math.max(loudest,power/step);
+  }
+  return peak?Math.min(40,.45/peak,.10/Math.sqrt(loudest)):1;
+}
+
 function continues(previous, last, start, received, text) {
   if (!previous) return false;
   const timed=start>=0 && previous.endMs!==null && start>=previous.startMs;

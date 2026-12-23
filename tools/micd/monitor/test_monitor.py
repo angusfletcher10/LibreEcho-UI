@@ -350,7 +350,7 @@ for (const [i,m] of item.messages().entries()) {
   jumpToMessage(c,m);
   assert.equal(active,i?'speaker':'uplink');
   const start=cursor;
-  playMessage();
+  playMessage(c,m);
   await Promise.resolve();
   const node=played.at(-1), samples=node.buffer.getChannelData(0);
   assert.equal(node.loop,false);
@@ -362,6 +362,95 @@ for (const [i,m] of item.messages().entries()) {
   assert.equal(cursor,(i?100:50)-1/hop);
 }
 assert.equal(played.length,2);
+""")
+
+    def test_two_sided_replay_levels_limits_and_transport_changes(self):
+        self.run_monitor(r"""
+import assert from 'node:assert/strict';
+const levelBox={checked:true};
+globalThis.document={getElementById:id=>id==='levelVoices'?levelBox:{}};
+draw=()=>{};
+running=true;
+const played=[];
+ctx={currentTime:0,async resume(){},
+  createBuffer(_,length,hz) {
+    assert.equal(hz,16000);
+    const data=new Float32Array(length);
+    return {getChannelData:()=>data};
+  },
+  createBufferSource(){
+    return {playbackRate:{},connect(){},disconnect(){},stop(){this.done=true},
+            start(){played.push(this)}};
+  }
+};
+const c={started_ms:5100,capture_id:'1234',trigger_sample:10*hop,
+  emitted_sample:10*hop,elapsed_ms:1600,fragments:3,state:'ended'};
+savedCalls=[c];
+const item=getConversation(c);
+for(let i=0;i<160;i++) {
+  const call=i!==9 && i!==110;
+  const data=new Int16Array((call?4:2)*hop);
+  if (call) {
+    // A quiet mic and louder speaker, then a soft tail. Neighboring
+    // calls have a negative sample on both channels.
+    data.fill(i<10||i>110?-1:i<48?160:0,2*hop,3*hop);
+    data.fill(i<10||i>110?-1:i<32?0:i<65?16000:64,3*hop);
+  }
+  ingest({sample:i*hop,sources:[],wakes:[],call:call?37:0,capture_id:c.capture_id,
+          uplink:call,speaker:call},data);
+}
+item.append({...item.key,count:3,next:2,deltas:[
+ ['U',0,600,460,'Stop'],['A',450,720,750,'Yes']]});
+assert.equal(bothCue(c,item.messages()),null);
+await playMessage(c,null);
+assert.equal(played.length,0);
+item.append({...item.key,count:3,next:3,deltas:[['A',720,800,900,'.']]});
+assert.equal(bothCue({...c,state:'connected'},item.messages()),null);
+await playMessage(c,null);
+const clip=played[0].buffer.getChannelData(0);
+assert.equal(clip.length,100*hop);
+assert(clip.every(s=>s>=0 && s<=.9));
+assert(Math.abs(clip[4*hop]-.1)<1e-6 && Math.abs(clip[45*hop]-.1)<1e-6);
+assert(Math.abs(clip[30*hop]-.2)<1e-6);
+assert.equal(clip[0],0);
+assert.equal(clip.at(-1),0);
+assert.equal(at(40).pcm.get('speaker')[0],16000);
+assert.equal(at(40).pcm.get('uplink')[0],160);
+ctx.currentTime=origin+75*step;
+setSpeed(.5);
+assert(played[0].done);
+assert.equal(played[1].buffer.getChannelData(0)[hop],clip[66*hop]);
+// Seeking must stop the preview. A pending Web Audio resume cannot
+// start ordinary playback in a later call.
+seek(135);
+assert(!listening && !previewEnd && played[1].done);
+let resume;
+ctx.resume=()=>new Promise(done=>{resume=done});
+const pending=playMessage(c,null);
+seek(120);
+resume();await pending;
+assert(!listening && played.length===2);
+ctx.resume=async()=>{throw Error('unavailable')};
+await playMessage(c,null);
+assert(!previewEnd && !listening && replayError);
+ctx.resume=async()=>{};
+setSpeed(1);
+await playMessage(c,null);
+assert(!replayError);
+// Roll past the first block while the playback head is still valid.
+ctx.currentTime=origin+50*step;
+end=capacity+11;
+pumpAudio();
+assert(listening && playhead()===50);
+assert.equal(bothCue(c,item.messages()),null);
+ctx.currentTime+=12;
+assert.equal(playhead(),110-1/hop);
+pumpAudio();
+assert(!listening && cursor===110-1/hop && !previewEnd);
+assert.equal(voiceGain(new Float32Array(1600),16000),1);
+assert(voiceGain(new Float32Array(1600).fill(.0001),16000)<=40);
+const spike=new Float32Array(1600);spike[20]=1;
+assert(voiceGain(spike,16000)<=.45);
 """)
 
     def test_call_shorter_than_a_poll(self):
