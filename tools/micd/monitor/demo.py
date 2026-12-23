@@ -72,6 +72,18 @@ def generate(cancelled):
         wake = [[trace['hit']['sample'], 1, sources[0]['angle'], False, .93]] if trace and trace['hit'] else []
         meta = dict(sample=sample, sources=sources, bearing=sources[0]['angle'],
                     wakes=wake, raw=True, agent=True)
+        if 5.25 <= t % 15 < 11:
+            ms = int((t % 15-5.25)*1000)
+            events = [[at, who] for at, who in [(1100, 'U'), (2300, 'A'), (3500, 'U'), (4400, 'A')]
+                      if at <= ms]
+            meta.update(call=1+round(sources[0]['angle']/10),
+                        diagnostics=dict(state='connected' if ms>=900 else 'connecting',
+                                         source_id=1, azimuth_deg=61, elapsed_ms=ms,
+                                         ready_ms=900 if ms>=900 else -1, queue_ms=max(0,min(ms,900,1800-ms)),
+                                         peak_ms=min(ms,900), sent_ms=max(0,min(ms,2*(ms-900))),
+                                         speakers=events, changes=len(events)))
+            if trace:
+                trace.update(conversation=True, discovery=None, source=None, second=None, candidates=[])
         if trace:
             meta['traces'] = [trace]
         rows = [mixed, discovery, *signals, discovery if sources[0]['held'] else mixed,

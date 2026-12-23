@@ -87,6 +87,107 @@ function wakeSource(n) {
   return event && !event.button && event.id>0 && (n-event.n)*step<5 ? event.id : null;
 }
 
+// Listener.call marks the actual capture interval. A wake alone never proves
+// that a session opened. Preserve each observed snapshot for paused replay.
+let savedCalls=[], selectedCall=null, lastCall=null, pollBusy=false, archiveRequest;
+const callHeaders={'X-Dot-Monitor':'1'};
+function trackCall(frame,previous,n) {
+  if (!frame.call) return;
+  frame.callStart=previous?.callStart??n;
+  frame.diagnostics=frame.diagnostics??previous?.diagnostics;
+  frame.observed=frame.observed??previous?.observed;
+}
+
+async function refreshCalls() {
+  if (casting) return;
+  archiveRequest?.abort();
+  const request=archiveRequest=new AbortController();
+  const timer=setTimeout(()=>request.abort(),4000);
+  const note=$('callNote'),picker=$('callPicker');
+  try {
+    const res=await fetch('/conversations',{method:'POST',headers:callHeaders,signal:request.signal});
+    if (!res.ok) throw Error();
+    const rows=await res.json();
+    if (request!==archiveRequest) return;
+    savedCalls=rows;
+    const chosen=selectedCall?.started_ms;
+    selectedCall=rows.find(c=>c.started_ms===chosen)??null;
+    picker.replaceChildren(new Option('Follow timeline',''));
+    for (const c of rows) {
+      const date=new Date(c.started_ms).toLocaleString(undefined,{month:'short',day:'numeric',
+        hour:'2-digit',minute:'2-digit',second:'2-digit'});
+      picker.add(new Option(date+' · '+(c.elapsed_ms/1000).toFixed(1)+' s · '+c.reason,String(c.started_ms)));
+    }
+    picker.value=selectedCall?String(selectedCall.started_ms):'';
+    note.textContent=rows.length?'':'Completed calls will appear here after the Dot saves them.';
+  } catch {
+    if (request===archiveRequest) note.textContent='Saved calls unavailable · Check the USB connection.';
+  } finally { clearTimeout(timer); }
+}
+
+async function pollCall() {
+  const request=connection,frame=at(end-1);
+  if (pollBusy || casting || !request || !frame?.call) return;
+  pollBusy=true;
+  try {
+    const response=await fetch('/conversation',{method:'POST',headers:callHeaders,signal:request.signal});
+    if (!response.ok) return;
+    const c=await response.json(), current=at(end-1);
+    if (!c || request!==connection || current?.callStart!==frame.callStart ||
+        c.state==='ended' || c.trigger_sample>current.sample) return;
+    current.diagnostics=c;
+    current.observed=end-1;
+  } catch { /* The microphone and replay stay available on older firmware. */ }
+  finally { pollBusy=false; }
+}
+
+function showCall(n,frame) {
+  const inCall=!!frame?.call && !selectedCall;
+  const stale=inCall && (n-frame.observed)*step>1.5;
+  const c=selectedCall??(inCall?(stale?null:frame.diagnostics):live?lastCall:null);
+  const status=$('callState');
+  $('callPanel').hidden=!c && !inCall;
+  const failed=c?.reason && !['button','standby','stop','timeout'].includes(c.reason);
+  status.dataset.kind=failed?'error':inCall?'active':'';
+  if (!inCall && !c) {
+    status.textContent=end && !live?'No call here':'Waiting for a call';
+    return;
+  }
+  const label={connecting:'Connecting',connected:'WebRTC connected',local:'Local capture',ended:'Ended'};
+  status.textContent=c?.reason?(selectedCall?'Saved':'Last call')+' · '+c.reason:
+    (live?'':'Replay · ')+(label[c?.state]??'Microphone active');
+  const wake=inCall?lastWake(frame.callStart):null;
+  const near=wake && (frame.callStart-wake.n)*step<3?wake:null;
+  const angle=c?.azimuth_deg??near?.angle;
+  const source=c?.source_id??near?.id;
+  $('callTrigger').textContent=angle===-1?'Action':source?'Alexa · Source '+source:angle>=0?'Alexa':'—';
+  $('callBeam').textContent=inCall?(frame.call===37?'Center':deg((frame.call-1)*10)):
+    (angle===-1?'Center':deg(angle)+' at wake');
+  const elapsed=c?.elapsed_ms??(n-frame.callStart)*16;
+  $('callDuration').textContent=(!c && frame.callStart===0?'≥ ':'')+(elapsed/1000).toFixed(1)+' s';
+  $('callSetup').textContent=c?.ready_ms>=0?c.ready_ms+' ms':'—';
+  $('callSent').textContent=c?.ready_ms>=0?(c.sent_ms/1000).toFixed(1)+' s':'—';
+  $('callQueue').textContent=c?c.queue_ms+' / '+c.peak_ms+' ms':'—';
+  const events=$('callEvents'),key=JSON.stringify(c?.speakers??[]);
+  if (events.dataset.key!==key) {
+    events.dataset.key=key;
+    events.replaceChildren(...(c?.speakers??[]).map(([ms,who])=>{
+      const item=document.createElement('span');
+      item.className=who==='A'?'reply':'';
+      item.textContent=(who==='A'?'GPT':'You')+'  '+(ms/1000).toFixed(1)+'s';
+      return item;
+    }));
+  }
+  const info=[];
+  if (!c) info.push('Waiting for agentd diagnostics');
+  if (c?.changes) info.push((c.changes>16?'Last 16 of '+c.changes:'Transcript activity')+' · Times from call start');
+  if (c?.reason==='transport-stalled') {
+    const why={11:'worker socket full',32:'worker socket closed',4:'write interrupted',0:'partial write'};
+    info.push('Microphone write failed · '+(why[c.write_errno]??'unknown cause')+' (errno '+c.write_errno+')');
+  }
+  $('callInfo').textContent=info.join(' · ');
+}
+
 function ingest(meta, samples) {
   if (!end) first=meta.sample;
   if (meta.sample !== first+end*hop) throw Error('Discontinuous clock');
@@ -122,6 +223,20 @@ function ingest(meta, samples) {
   // clocked subscription. Attach late rows to their audio, and keep up to
   // a second of early rows until those samples reach the ring.
   const {traces=[],...frame}=meta;
+  const previous=at(end-1);
+  trackCall(frame,previous,end);
+  if (previous?.call && !frame.call) {
+    lastCall=null;
+    if (casting) lastCall={...previous.diagnostics,state:'ended',reason:'standby'};
+    else if (connection) {
+      const request=connection, id=previous.diagnostics?.started_ms;
+      setTimeout(async()=>{
+        if (connection!==request) return;
+        await refreshCalls();
+        if (connection===request && id && savedCalls[0]?.started_ms===id) lastCall=savedCalls[0];
+      },400);
+    }
+  }
   frames[end%capacity]={...frame,pcm,power,noise,route};
   end++;
   if (pendingTraces.has(end-1)) {
@@ -205,19 +320,24 @@ function reset() {
   pendingTraces.clear();
   background=new Background();
   first=0;wakes=[];activity.length=0;frames.fill(undefined);
+  lastCall=null;
   live=true;
   if (typeof active==='number') active='discovery';
   $('capture').hidden=true;
   $('capture').classList.remove('start');
   $('capture').innerHTML=icon('stop')+'<span>Stop capture</span>';
   $('capture').title='Stop receiving audio in this tab and keep its history';
-  $('historyState').textContent='60 seconds in memory · No files saved';
+  $('historyState').textContent='60 seconds of audio in memory';
   $('playAudio').disabled=true;
   $('tip').hidden=true;
   updatePlay();
 }
 function disconnect() {
   reset();
+  archiveRequest?.abort();archiveRequest=null;
+  savedCalls=[];selectedCall=null;
+  $('callPicker').replaceChildren(new Option('Follow timeline',''));
+  $('callNote').textContent='';
   $('powerButton').setAttribute('aria-label','Connect to Dot');
   $('powerButton').title='Connect to Dot';
   status('Disconnected');
@@ -230,6 +350,7 @@ async function connect() {
   $('powerButton').setAttribute('aria-label','Disconnect and clear history');
   $('powerButton').title='Disconnect and clear history';
   status('Connecting');
+  if (!retryCount) refreshCalls();
   notice('Connecting to the Dot','Checking the USB audio feed…',true);
   const guard=ms=>{
     clearTimeout(sessionTimer);
@@ -558,6 +679,10 @@ function finishScrub(e) {
 }
 const bar=typeof document==='undefined'?null:$('scrub');
 function bindControls() {
+  $('refreshCalls').onclick=refreshCalls;
+  $('callPicker').onchange=e=>{
+    selectedCall=savedCalls.find(c=>String(c.started_ms)===e.target.value)??null;
+  };
   $('scorePlot').onclick=e=>{
     const {left,size}=timelineWindow();
     pauseAt(left+hitTest(e,e.currentTarget)*size);
@@ -1076,7 +1201,7 @@ function showEditor(head,left,size,region) {
   if (!stopped) {
     const remaining=loop?Math.ceil((loop.a+capacity-end)*step):0;
     $('historyState').textContent=loop?'Loop expires in '+remaining+'s · Stop capture to keep it':
-      '60 seconds in memory · No files saved';
+      '60 seconds of audio in memory';
   }
   const overview=$('overview');
   overview.hidden=!zoomed;
@@ -1266,6 +1391,14 @@ function showHistory(head) {
     c.fillRect(x(region.a),0,x(region.b)-x(region.a),h-20);
   }
   line(c,[0,y],[width,y],'#313b43');
+  // A gold strip follows the microphone ownership byte, including silence.
+  c.fillStyle='#ffc77b';
+  for (let j=Math.max(oldest(),Math.floor(left));j<Math.min(end,left+size);) {
+    if (!at(j)?.call) { j++;continue; }
+    const start=j++;
+    while (j<Math.min(end,left+size) && at(j)?.call) j++;
+    c.fillRect(x(start),1,Math.max(1,x(j)-x(start)),3);
+  }
   const count=Math.floor(w/3);
   for(let i=0;i<count;i++) {
     const px=2+i*w/count,from=left+size*i/count,to=left+size*(i+1)/count;
@@ -1344,7 +1477,7 @@ function draw() {
   $('choice').textContent=title(active);
   $('output').textContent=active==='agent'&&frame?frame.route.label:
     frame&&!channel(frame,active)?'No signal at this time':'System output';
-  showMap(n,frame,angle);showList(n,frame);showHistory(head);
+  showMap(n,frame,angle);showList(n,frame);showCall(n,frame);showHistory(head);
 }
 let lastDraw=0;
 function paint(ms) {
@@ -1356,5 +1489,6 @@ if (typeof document!=='undefined') {
   gain();
   connect();
   setInterval(pumpAudio,25);
+  setInterval(pollCall,350);
   requestAnimationFrame(paint);
 }

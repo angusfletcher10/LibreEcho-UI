@@ -2654,6 +2654,14 @@ static void handle_client(struct agent_state *state, int client_fd)
         (void)respond(client_fd, id, 0, "malformed request");
         return;
     }
+    if (!strcmp(command, "conversation")) {
+        char snapshot[2048];
+        if (le_agent_conversation(snapshot, sizeof(snapshot)) == 0)
+            (void)respond(client_fd, id, 1, snapshot);
+        else
+            (void)respond(client_fd, id, 0, "conversation unavailable");
+        return;
+    }
     /* History only takes metrics_mutex. Do not make a read-only history poll
        wait behind an in-flight provider request holding control_mutex. */
     if (!strcmp(command, "history") || !strcmp(command, "history_clear")) {

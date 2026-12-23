@@ -15,6 +15,58 @@ LISTENER = 3128
 AGENT = 24 + MONO
 RAW = HOP * 27
 WAKE = '/run/libreecho/wakeword.sock'
+AGENT_SOCKET = '/run/libreecho/agent.sock'
+
+
+def conversation(row):
+    """Only pass known diagnostics across the browser boundary."""
+    if not isinstance(row, dict) or row.get('state') not in ('connecting', 'connected', 'local', 'ended'):
+        raise ValueError('Invalid state')
+    keys = ('started_ms', 'trigger_sample', 'source_id', 'azimuth_deg', 'elapsed_ms',
+            'ready_ms', 'queue_ms', 'peak_ms', 'sent_ms', 'write_errno', 'changes')
+    if any(type(row.get(k)) is not int or not -1 <= row[k] < 2**53 for k in keys):
+        raise ValueError('Invalid counter')
+    reason = row.get('reason')
+    if reason not in ('', 'wake-disconnected', 'button', 'standby', 'transport-ended',
+                      'transport-error', 'connect-timeout', 'transport-stalled', 'transport-unavailable',
+                      'startup-overflow', 'capture-ended', 'gap', 'timeout', 'stop'):
+        raise ValueError('Invalid stop reason')
+    speakers = row.get('speakers')
+    if (not isinstance(speakers, list) or len(speakers) > 16 or
+            any(not isinstance(s, list) or len(s) != 2 or type(s[0]) is not int or
+                not 0 <= s[0] <= row['elapsed_ms'] or s[1] not in ('U', 'A') for s in speakers)):
+        raise ValueError('Invalid speaker events')
+    return dict({k: row[k] for k in keys}, state=row['state'], reason=reason, speakers=speakers)
+
+
+def current_conversation():
+    with ExitStack() as stack:
+        sock = open_stream(stack, AGENT_SOCKET, 'conversation')
+        sock.settimeout(.6)
+        stream = stack.enter_context(sock.makefile('rb'))
+        reply = json.loads(stream.readline(4096))
+        if not reply['ok']:
+            raise ValueError('Diagnostics unavailable')
+        row = reply['data']
+        return None if row.get('state') == 'idle' else conversation(row)
+
+
+def saved_conversations():
+    # Independent of microphone state. Only read the fixed private file.
+    cmd = ('grep -qx target_id=biscuit /etc/libreecho/target && '
+           'f=/data/libreecho/agentd/conversations.jsonl && '
+           'if test -f "$f" && ! test -L "$f"; then head -c 40960 "$f"; fi')
+    data = subprocess.check_output(['adb', '-d', 'shell', cmd], timeout=3,
+                                   stderr=subprocess.DEVNULL)
+    result = []
+    for line in data.splitlines()[:20]:
+        try:
+            item = conversation(json.loads(line))
+            if item['state'] == 'ended':
+                result.append(item)
+        except (ValueError, TypeError, RecursionError):
+            continue
+    return result
 
 
 def device_path():
@@ -62,7 +114,9 @@ def unpack_listener(block):
             or len({s['id'] for s in sources}) != count):
         raise ValueError('Bad source list')
     pcm = [block[j:j+MONO] for j in range(56, 56+(count+2)*MONO, MONO)]
-    return sample, sources, values[-1], pcm
+    if block[55] > 37:
+        raise ValueError('Bad call direction')
+    return sample, sources, values[-1], pcm, block[55]
 
 
 def raw_blocks(buf):
@@ -160,10 +214,12 @@ class Align:
     def render(self):
         # Leave 48 ms for different USB connection schedules and discovery.
         while len(self.listeners) > 3:
-            sample, sources, _, pcm = self.listeners.popleft()
-            _, _, angle, following = self.listeners[0]
+            sample, sources, _, pcm, call = self.listeners.popleft()
+            _, _, angle, following, _ = self.listeners[0]
             channels = [pcm[0], following[1], *pcm[2:]]
             meta = dict(sample=sample, sources=sources, bearing=angle, wakes=self.wakes)
+            if call:
+                meta['call'] = call
             self.wakes = []
             # Inference can finish after its audio has been sent. The browser
             # places each row by its own sample index, never by USB arrival.

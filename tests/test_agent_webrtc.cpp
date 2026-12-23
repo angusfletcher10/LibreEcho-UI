@@ -43,12 +43,17 @@ bool live::exchange(const char *, const char *offer, char *answer)
             if (++packets==1) {
                 emit("{\"type\":\"session.started\"}");
                 emit("{\"type\":\"session.resumed\"}");
+                emit("{\"type\":\"session.input_transcript.delta\"}");
+                emit("{\"type\":\"session.input_transcript.delta\"}");
             }
             if (packets==2) {
                 emit("{\"type\":\"session.paused\"}");
                 emit("{\"type\":\"session.resumed\"}");
             }
-            if (packets==4) emit("{\"type\":\"session.paused\"}",true);
+            if (packets==4) {
+                emit("{\"type\":\"session.output_transcript.delta\"}");
+                emit("{\"type\":\"session.paused\"}",true);
+            }
         });
     });
     assert(!rtcSetRemoteDescription(peer,offer,"offer"));
@@ -72,8 +77,8 @@ int main(int argc,char **argv)
     rtcInitLogger(RTC_LOG_NONE,nullptr);
     static Call call;
     assert(call.run(argv[1],nullptr));
-    char status[2];
-    assert(read(pair[1],status,2)==2 && !memcmp(status,"RI",2));
+    char status[4];
+    assert(read(pair[1],status,4)==4 && !memcmp(status,"RUAI",4));
     assert(packets==4 && call.state.started && call.state.resumed && call.state.paused);
     // The resampler keeps a small tail for the next packet.
     assert(call.bus.frames_written>=4*960-4 && call.bus.frames_written<=4*960);

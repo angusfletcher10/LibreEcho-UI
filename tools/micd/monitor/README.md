@@ -29,6 +29,27 @@ moving test sources without a device, run
 python3 -B monitor --demo --port 0 --open
 ```
 
+## Inspect a conversation
+
+The gold band above the waveform shows when the assistant owned the microphone
+stream. The **Conversation** panel follows the playhead, including the selected
+beam at each 16 ms hop. WebRTC setup, microphone audio sent to the worker,
+and current and peak queue depth come from a read-only agent socket snapshot
+every 350 ms during a call. Queue depth excludes the kernel socket buffer.
+An older agent may provide only the microphone indicator.
+
+Speaker times mark changes between input and output transcript events. They
+are approximate and do not measure speaker playback. The stop reason and
+write error distinguish a full worker socket from a closed socket.
+
+Use the call picker for saved summaries or the refresh button to reload them
+over USB, even when capture is off. Choose **Follow timeline** to return to
+the playhead. On a provisioned Dot the agent atomically replaces the private
+file `/data/libreecho/agentd/conversations.jsonl` after each call. It retains
+the newest 20 summaries and up to 16 speaker changes per call. The summaries
+contain timing, trigger, direction, counters and status only. They persist
+across restarts and contain no audio, words, credentials or server IDs.
+
 ## Inspect the Dot’s wake detector
 
 The **waked** panel in Timeline displays the policy running on the Dot.
@@ -135,7 +156,8 @@ The clock shows elapsed time since the capture began. Each step moves
 readings come from the 16 ms frame containing the playhead.
 
 **New capture** asks before replacing the held recording. The power button,
-refreshing or closing the tab clears it. Nothing is saved to disk.
+refreshing or closing the tab clears the audio buffer. The Dot keeps its
+separate call summaries.
 
 ## Compare a loop across streams
 

@@ -52,7 +52,8 @@ def feedback(server, name):
 def build(root):
     flags = ['CFLAGS=-O2 -D_DARWIN_C_SOURCE -Dst_mtim=st_mtimespec'] if sys.platform == 'darwin' else []
     subprocess.run(['make', '-j4', f'BUILD={root}', f'TRACKING_CPPFLAGS=-DPATH_ROOT=\\"{root}\\"',
-                    f'CXXFLAGS=-DLE_AGENT_KEY=\\"{root}/key\\" -DLE_AGENT_RTC=\\"{root}/rtc\\"',
+                    f'CXXFLAGS=-DLE_AGENT_KEY=\\"{root}/key\\" -DLE_AGENT_RTC=\\"{root}/rtc\\" '
+                    f'-DLE_AGENT_CONVERSATIONS=\\"{root}/conversations.jsonl\\"',
                     *flags, 'tracking-micd', f'{root}/libreecho-agentd'], check=True, timeout=90)
     # Replace only the ONNX classifier. Real detector still requires sustained
     # audio, multiple supporting scores and the normal arbitration interval.
@@ -108,19 +109,40 @@ def check_call_display(agent, wake, led, display, muted):
 
     snapshot(lambda count, call: 1 <= call <= 36)
     first = worker()
+    def snapshot_call():
+        return call(wake.parent/'agent', 'conversation')
+    wait_for(lambda: snapshot_call()['changes'] == 2)
+    current = snapshot_call()
+    assert current['state'] == 'connected' and current['ready_ms'] >= 100
+    assert current['peak_ms'] > 0 and current['sent_ms'] >= 20
+    assert [s for _, s in current['speakers']] == ['U', 'A']
+    assert current['azimuth_deg'] >= 0
     assert not select.select([led], [], [], 0)[0], 'cyan pattern obscures the call'
     assert call(wake, 'listen')['listening']
     expect(agent, 'idle reason=button')
     stopped(first)
+    assert snapshot_call()['reason'] == 'button'
+    history = root/'conversations.jsonl'
+    wait_for(history.exists)
+    first_record = history.read_text()
+    assert json.loads(first_record) == snapshot_call()
+    # Seed older rows to exercise the on-device bound on the next close.
+    history.write_text(first_record*20)
     snapshot(lambda count, call: count >= 0 and call == 0)
     assert call(wake, 'listen')['listening']
     expect(agent, 'connecting')
     expect(agent, 'active')
     snapshot(lambda count, call: call == 37)
     second = worker()
+    assert snapshot_call()['azimuth_deg'] == -1
     muted.set()
     expect(agent, 'idle reason=capture-ended')
     stopped(second)
+    wait_for(lambda: json.loads(history.read_text().splitlines()[0])['reason'] == 'capture-ended')
+    records = [json.loads(line) for line in history.read_text().splitlines()]
+    assert len(records) == 20 and all(r['reason'] == 'button' for r in records[1:])
+    assert records[0] == snapshot_call() and records[1]['started_ms'] == current['started_ms']
+    assert history.stat().st_mode & 0o777 == 0o600
     snapshot(lambda count, call: count == -1 and call == 0)
     assert not select.select([led], [], [], 0)[0]
 
@@ -262,6 +284,7 @@ time.sleep(.12)
 sock.sendall(b'R')
 audio = sock.recv(640, socket.MSG_WAITALL)
 assert len(audio)==640 and any(audio)
+sock.sendall(b'UA')
 (root/'started').write_text(str(os.getpid()))
 (root/'started').rename(root/'streaming')
 while sock.recv(640):

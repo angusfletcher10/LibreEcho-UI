@@ -36,6 +36,7 @@ struct Call {
     int16_t mic[FRAME]{};
     size_t used = 0;
     bool received = false;
+    char reported = 0;
     uint16_t last = 0;
 
     bool connect_peer(const char *curl_path);
@@ -108,6 +109,9 @@ bool Call::control()
         if (!length || memchr(event,0,(size_t)length)) return false;
         event[length] = 0;
         if (!state.event(event,ring_now())) return false;
+        // Forward only speaker changes. A slow monitor cannot block media.
+        if (state.first_deadline && state.speaker && state.speaker!=reported &&
+            send(0,&state.speaker,1,MSG_DONTWAIT)==1) reported = state.speaker;
     }
     return true;
 }
