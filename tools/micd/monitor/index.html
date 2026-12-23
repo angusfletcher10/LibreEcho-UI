@@ -77,6 +77,28 @@
     <div id="list"></div>
     <div class="caption" id="legend"><span id="hint">Select a stream to monitor</span><span class="spacer"></span>RMS · dBFS</div>
   </section>
+  <section class="conversation" aria-label="Conversation diagnostics">
+    <div class="heading">
+      <h2>Conversation</h2>
+      <output id="callState">Waiting for a call</output>
+      <span class="spacer"></span>
+      <select id="callPicker" aria-label="Conversation to inspect"><option value="">Follow timeline</option></select>
+      <button id="refreshCalls" class="icon" title="Reload saved calls from the Dot" aria-label="Reload saved calls"><svg><use href="#repeat"/></svg></button>
+    </div>
+    <div id="callPanel" hidden>
+      <dl>
+        <div><dt>Started by</dt><dd id="callTrigger"></dd></div>
+        <div><dt>Beam</dt><dd id="callBeam"></dd></div>
+        <div><dt>Duration</dt><dd id="callDuration"></dd></div>
+        <div><dt>WebRTC setup</dt><dd id="callSetup"></dd></div>
+        <div><dt>Sent to worker</dt><dd id="callSent"></dd></div>
+        <div><dt>Queue / peak</dt><dd id="callQueue"></dd></div>
+      </dl>
+      <div id="callEvents" aria-label="Speaker changes"></div>
+      <div id="callInfo"></div>
+    </div>
+    <div id="callNote"></div>
+  </section>
   <section class="timeline">
     <div class="heading">
       <h2>Timeline</h2><span class="badge" id="duration">60s</span>
@@ -140,7 +162,7 @@
       </div>
     </div>
   </section>
-  <footer><span id="foot">16 kHz · Mono PCM</span><span id="historyState">60 seconds in memory · No files saved</span></footer>
+  <footer><span id="foot">16 kHz · Mono PCM</span><span id="historyState">60 seconds of audio in memory</span></footer>
 </main>
 <dialog id="replace">
   <h2>Start a new capture?</h2>
@@ -150,6 +172,7 @@
 <dialog id="info">
   <form method="dialog"><button class="icon" aria-label="Close"><svg><use href="#close"/></svg></button></form>
   <h2>Listening to your Dot</h2>
+  <p><b>Conversation</b> follows the playhead. The gold band on the timeline marks the active microphone stream. Choose a saved call to inspect the last 20 summaries on the Dot. Speaker changes mark transcript activity, not playback timing. The Dot stores no text or audio in these summaries. Clearing the tab leaves the saved calls on the Dot.</p>
   <p>Select your headphones in <b>Mac Control Center → Sound</b>, then press Listen. Keep the volume low to start. The monitor uses your system output and never requests your Mac microphone.</p>
   <p><b>Direction</b> is measured clockwise in the Dot’s coordinate system. Distance from the center is for display only. Dots are estimated directions, not speaker identities. Trails cover the preceding two seconds.</p>
   <p><b>Legacy feed</b> is mono audio from the wake service. The <span class="agentBadge">→ Legacy</span> tag marks an exact sample match. A conversation-aware assistant opens a separate microphone stream that can follow a different beam. Selecting a row changes only your headphones.</p>

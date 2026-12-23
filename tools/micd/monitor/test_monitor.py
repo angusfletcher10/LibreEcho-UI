@@ -27,6 +27,54 @@ def decode(block):
 
 
 class Monitor(unittest.TestCase):
+    def test_call_beam_stays_on_its_own_hop(self):
+        sync = feed.Align()
+        stream = bytearray()
+        for i, beam in enumerate([0, 1, 36, 37, 0, 0, 0, 0]):
+            frame = bytearray(listener(i*256))
+            frame[55] = beam
+            stream.extend(frame)
+        sync.accept('ears', stream)
+        self.assertEqual([decode(p)[0].get('call') for p in sync.render()], [None, 1, 36, 37, None])
+
+    def test_private_conversation_history(self):
+        row = dict(state='ended', started_ms=1000, trigger_sample=256, source_id=2, azimuth_deg=60,
+                   elapsed_ms=3000, ready_ms=900, queue_ms=16, peak_ms=900, sent_ms=2980,
+                   write_errno=11, reason='transport-stalled', speakers=[[950, 'U'], [2500, 'A']],
+                   changes=2, transcript='unexpected text')
+        wire = b'bad line\n'+json.dumps(dict(row, speakers=[[1, 'unknown']])).encode()+b'\n'
+        wire += json.dumps(row).encode()+b'\n'
+        with patch.object(subprocess, 'check_output', return_value=wire):
+            saved = feed.saved_conversations()
+        self.assertEqual(len(saved), 1)
+        self.assertNotIn('transcript', saved[0])
+        self.assertEqual(saved[0]['write_errno'], 11)
+        with self.assertRaises(ValueError):
+            feed.conversation(dict(row, reason='untrusted'))
+
+    def test_conversation_replay(self):
+        app = Path(__file__).with_name('monitor.js').read_text()
+        checks = """
+import assert from 'node:assert/strict';
+running=true;
+const receive=(call,diagnostics)=>ingest({sample:end*hop,sources:[],wakes:[],call,diagnostics},
+  new Int16Array(hop*2));
+receive(0);
+receive(3,{state:'connecting'});
+receive(4);
+receive(5,{state:'connected'});
+receive(0);
+receive(37);
+assert.equal(at(2).diagnostics.state,'connecting');
+assert.equal(at(3).diagnostics.state,'connected');
+assert.equal(at(3).callStart,1);
+assert.equal(at(4).callStart,undefined);
+assert.equal(at(5).callStart,5);
+assert.equal(at(5).diagnostics,undefined);
+"""
+        subprocess.run(['node', '--input-type=module'], input=app+checks, text=True,
+                       check=True, timeout=10)
+
     def test_tracking_profile_with_unassigned_wake(self):
         # Exercise a Dot without a trace feed. An unassigned wake must leave
         # the legacy feed on the calibrated centre even with an active track.
@@ -496,6 +544,8 @@ assert.equal(nodes.length,0);
                         ('GET', '/', {}, 200), ('GET', '/feed', {}, 404),
                         ('GET', '/feed.py', {}, 404), ('GET', '/', {'Host': 'elsewhere'}, 403),
                         ('POST', '/feed', {}, 403),
+                        ('POST', '/conversation', {}, 403),
+                        ('POST', '/conversations', {}, 403),
                         ('POST', '/feed', {'X-Dot-Monitor': '1', 'Origin': 'https://elsewhere'}, 403),
                         ('POST', '/feed', {'X-Dot-Monitor': '1', 'Origin': 'http://'+host}, 200)):
                     conn = http.client.HTTPConnection(host, timeout=3)

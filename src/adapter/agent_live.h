@@ -20,6 +20,7 @@ struct Standby {
     int64_t paused = 0;
     bool started = false;
     bool resumed = false;
+    char speaker = 0;
 
     bool event(const char *json, int64_t now);
     bool expired(int64_t now, int64_t playback_until) const {

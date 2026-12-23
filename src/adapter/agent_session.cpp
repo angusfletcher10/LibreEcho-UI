@@ -11,6 +11,7 @@ extern "C" {
 #include <fcntl.h>
 #include <inttypes.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,8 +23,61 @@ extern "C" {
 #include <unistd.h>
 
 namespace {
+#ifndef LE_AGENT_CONVERSATIONS
+#define LE_AGENT_CONVERSATIONS "/data/libreecho/agentd/conversations.jsonl"
+#endif
 constexpr int PREROLL = 10*LISTENER_HOP;
 constexpr int GAP_MS = 1200, LIMIT_MS = 120000;
+
+// One capture thread owns the call. Readers copy the latest snapshot and
+// release the lock before encoding JSON or touching the client socket.
+struct Conversation {
+    long long trigger = 0, started_ms = 0;
+    int source = 0, angle = -1, elapsed = 0, ready = -1;
+    int queue = 0, peak = 0, sent = 0, write_error = 0;
+    const char *state = "idle", *reason = "";
+    struct Change { int ms; char speaker; } changes[16]{};
+    unsigned total = 0;
+
+    void speaker(int ms, char who) {
+        changes[total++%16] = {ms,who};
+    }
+};
+pthread_mutex_t snapshot_lock = PTHREAD_MUTEX_INITIALIZER;
+Conversation latest;
+
+// One atomic write after capture closes. Keep the newest 20 summaries.
+// An unavailable or unsafe history file must never disable voice calls.
+static bool save_conversation()
+{
+    constexpr char path[] = LE_AGENT_CONVERSATIONS;
+    static char data[20*2048];
+    if (le_agent_conversation(data,2048)) return false;
+    size_t used = strlen(data);
+    data[used++] = '\n';
+    int fd = open(path,O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC);
+    if (fd>=0) {
+        struct stat st{};
+        bool ok = !fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_uid==geteuid() &&
+            (st.st_mode&07777)==0600 && st.st_nlink==1 && st.st_size<=(off_t)sizeof(data);
+        ssize_t n = ok ? read(fd,data+used,sizeof(data)-used) : -1;
+        close(fd);
+        if (n<0) return false;
+        size_t limit = used+(size_t)n;
+        for (int i=1;i<20 && used<limit;++i) {
+            auto end = static_cast<char *>(memchr(data+used,'\n',limit-used));
+            if (!end || end-(data+used)>=2048) break;
+            used = (size_t)(end-data)+1;
+        }
+    } else if (errno!=ENOENT) return false;
+    char temp[] = LE_AGENT_CONVERSATIONS ".XXXXXX";
+    fd = mkstemp(temp);
+    if (fd<0) return false;
+    bool ok = !fchmod(fd,0600) && write(fd,data,used)==(ssize_t)used && !fsync(fd);
+    if (!close(fd) && ok && !rename(temp,path)) return true;
+    unlink(temp);
+    return false;
+}
 
 /* One disposable transport per wake. Only the parent touches the capture
  * and wake sockets. Keep the beginning intact through signalling, then
@@ -36,10 +90,25 @@ class Uplink {
     pid_t pid = -1;
     int64_t next = 0;
 public:
+    Conversation info;
+
+    void publish(int64_t elapsed) {
+        info.elapsed = (int)elapsed;
+        info.queue = (int)count/16;
+        if (info.queue>info.peak) info.peak = info.queue;
+        pthread_mutex_lock(&snapshot_lock);
+        latest = info;
+        pthread_mutex_unlock(&snapshot_lock);
+    }
+
     bool start(bool indicator, const char *curl_path)
     {
         struct stat st{};
-        if (lstat(LE_AGENT_KEY,&st)) return errno==ENOENT;
+        if (lstat(LE_AGENT_KEY,&st)) {
+            if (errno!=ENOENT) return false;
+            info.state = "local";
+            return true;
+        }
         if (!indicator || !S_ISREG(st.st_mode) || !curl_path || !*curl_path) return false;
         int pair[2];
         if (socketpair(AF_UNIX,SOCK_STREAM,0,pair)) return false;
@@ -103,14 +172,24 @@ public:
             return "transport-ended";
         if (n==1) {
             if (status=='I') return "standby";
-            if (status!='R' || next) return "transport-error";
-            next = now;
+            if (status=='R' && !next) {
+                next = now;
+                info.ready = (int)(now-started);
+                info.state = "connected";
+            } else if (next && (status=='U' || status=='A')) {
+                info.speaker((int)(now-started),status);
+            } else return "transport-error";
         }
         if (!next) return now-started>=live::START_MS ? "connect-timeout" : nullptr;
         if (now>=next && count>=live::FRAME) {
             constexpr size_t bytes = live::FRAME*sizeof(int16_t);
             static_assert(CAP%live::FRAME==0);
-            if (send(fd,queue+head,bytes,0)!=(ssize_t)bytes) return "transport-stalled";
+            ssize_t written = send(fd,queue+head,bytes,0);
+            if (written!=(ssize_t)bytes) {
+                info.write_error = written<0 ? errno : 0;
+                return "transport-stalled";
+            }
+            info.sent += 20;
             memset(queue+head,0,bytes);
             head = (head+live::FRAME)%CAP;
             count -= live::FRAME;
@@ -191,6 +270,9 @@ static void feedback(const char *path, int active)
 void Session::finish(const char *reason)
 {
     if (fd<0) return;
+    uplink.info.state = "ended";
+    uplink.info.reason = reason;
+    uplink.publish(ring_now()-started);
     uplink.stop();
     close(fd);
     fd = -1;
@@ -202,6 +284,8 @@ void Session::finish(const char *reason)
         if (!call_ring) feedback(led,0);
     }
     printf("idle reason=%s samples=%" PRIu64 "\n",reason,samples);
+    if (!save_conversation() && errno!=ENOENT)
+        fputs("agentd: could not save conversation diagnostics\n",stderr);
     samples = 0;
 }
 
@@ -246,6 +330,14 @@ int Session::wake(const char *line)
     fd = request(tracking,cmd);
     if (fd<0) return -1;
     started = last_frame = ring_now();
+    uplink.info.trigger = sample;
+    timespec wall{};
+    clock_gettime(CLOCK_REALTIME,&wall);
+    uplink.info.started_ms = wall.tv_sec*1000LL+wall.tv_nsec/1000000;
+    uplink.info.angle = (int)angle;
+    uplink.info.source = (int)source;
+    uplink.info.state = "connecting";
+    uplink.publish(0);
     printf("connecting first=%lld trigger=%lld source=%lld angle=%lld\n",first,sample,source,angle);
     return 0;
 }
@@ -287,9 +379,35 @@ void Session::poll_audio(short events)
     else if ((events&POLLIN) && audio()) finish("capture-ended");
     if (fd>=0) {
         if (auto reason = uplink.tick(now,started)) finish(reason);
+        else uplink.publish(now-started);
     }
 }
 } // namespace
+
+int le_agent_conversation(char *out, size_t size)
+{
+    pthread_mutex_lock(&snapshot_lock);
+    const Conversation c = latest;
+    pthread_mutex_unlock(&snapshot_lock);
+    int n = snprintf(out,size,
+        "{\"state\":\"%s\",\"started_ms\":%lld,\"trigger_sample\":%lld,\"source_id\":%d,\"azimuth_deg\":%d,"
+        "\"elapsed_ms\":%d,\"ready_ms\":%d,\"queue_ms\":%d,\"peak_ms\":%d,"
+        "\"sent_ms\":%d,\"write_errno\":%d,\"reason\":\"%s\",\"changes\":%u,\"speakers\":[",
+        c.state,c.started_ms,c.trigger,c.source,c.angle,c.elapsed,c.ready,c.queue,c.peak,
+        c.sent,c.write_error,c.reason,c.total);
+    if (n<0 || (size_t)n>=size) return -1;
+    unsigned first = c.total>16 ? c.total-16 : 0;
+    for (unsigned i=first;i<c.total;++i) {
+        auto change = c.changes[i%16];
+        int written = snprintf(out+n,size-n,"%s[%d,\"%c\"]",i==first?"":",",
+                               change.ms,change.speaker);
+        if (written<0 || (size_t)written>=size-n) return -1;
+        n += written;
+    }
+    if (size-n<3) return -1;
+    memcpy(out+n,"]}",3);
+    return 0;
+}
 
 void le_agent_session(int events, const char *tracking, const char *led,
                       const char *curl_path, le_voice_pipeline *pipeline)

@@ -1,5 +1,6 @@
 """Loopback-only host for the Dot monitor. No third-party dependencies."""
 import argparse
+import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import queue
@@ -9,7 +10,7 @@ import time
 import webbrowser
 
 from demo import generate
-from feed import live
+from feed import live, current_conversation, saved_conversations
 
 HERE = Path(__file__).resolve().parent
 FILES = {'/': ('index.html', 'text/html'), '/style.css': ('style.css', 'text/css'),
@@ -112,10 +113,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         origin = 'http://'+self.server.host
-        if (self.path != '/feed' or self.headers.get('Host') != self.server.host or
+        if (self.path not in ('/feed', '/conversation', '/conversations') or
+                self.headers.get('Host') != self.server.host or
                 self.headers.get('Origin') != origin or self.headers.get('X-Dot-Monitor') != '1'):
             return self.send_error(403)
         hub = self.server.hub
+        if self.path != '/feed':
+            try:
+                if self.path == '/conversation':
+                    result = None if hub.demo else current_conversation()
+                else:
+                    result = [] if hub.demo else saved_conversations()
+                body = json.dumps(result).encode()
+            except (OSError, ValueError, KeyError, TypeError, AttributeError,
+                    RecursionError, subprocess.SubprocessError):
+                return self.send_error(503)
+            self.headers_for('application/json', len(body))
+            self.wfile.write(body)
+            return
         client = hub.join()
         if not client:
             return self.send_error(503)
