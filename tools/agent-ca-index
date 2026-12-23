@@ -51,9 +51,17 @@ matches() (
     test -f "$LE_AGENT_CA_BUNDLE" || exit 1
     source=$(sha256sum <"$LE_AGENT_CA_BUNDLE") || exit 1
     cd "$1" || exit 1
+    # A stale pipe can hang startup. A directory can make sha256sum skip
+    # an entry while cmp still sees all the expected hashes.
+    test -d roots && test ! -L roots || exit 1
+    set -- roots/*
+    test "$#" -le 512 || exit 1
+    for file in source.sha256 roots.sha256 "$@"; do
+        test -f "$file" && test ! -L "$file" || exit 1
+    done
     test "$source" = "$(cat source.sha256)" || exit 1
-    # Include extra issuer files in this comparison too.
-    sha256sum roots/* | cmp -s - roots.sha256
+    # Include extra issuer files and read failures in the comparison.
+    (sha256sum "$@" || echo failed) | cmp -s - roots.sha256
 )
 
 case "$1" in
