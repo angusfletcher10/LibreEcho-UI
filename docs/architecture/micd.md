@@ -88,11 +88,16 @@ Tracking micd listens on `/run/libreecho-audio/aec-reference.sock` for the
 [final speaker mix](../sleep-audio-behaviour.md#aec-reference), including
 assistant replies, media and system sounds. The receiver resamples the mono
 48 kHz feed to 16 kHz. Every 16 ms, seven independent SpeexDSP echo filters
-use the same 256 speaker samples to estimate the echo at each microphone.
+use the same 256 speaker samples in two 8 ms updates. The filter's private
+reference uses 4× gain to improve convergence on quiet replies. If that
+would clip, it falls back to unity for the rest of the playback. This
+leaves speaker volume, microphone gain and the monitor reference unchanged.
 The centre microphone estimates playback delay by correlating its samples
 with up to 250 ms of speaker history. After two consistent matches, micd
-delays the shared reference so each 96 ms filter can model the direct echo
-and reflections. Calibration and spatial processing follow
+delays the shared reference so each 64 ms filter can model the direct echo
+and reflections. It checks again every 256 ms. Two consistent out-of-range
+measurements trigger realignment even if the render sequence has no gaps.
+Calibration and spatial processing follow
 cancellation, so discovery, tracking, live turns and their preroll agree.
 
 Microphone capture never waits for playback. An absent, inactive, stale
@@ -226,6 +231,7 @@ reads too slowly loses its own connection and cannot hold up anyone else.
 |---|---|
 | `subscribe_listener` | One fixed-size packet per hop for `waked` with the centre microphone, discovery beam, each confirmed source, IDs, angles and growth directions. |
 | `subscribe_detector` | A little-endian 64-bit capture ID followed by the same listener packets. |
+| `subscribe_monitor` | Passive lab tap on an existing capture. Includes raw lanes, live call mic and the system speaker reference during calls. |
 | `subscribe_turn(capture_id, first, azimuth)` | Steered history from the specified sample followed by live mono PCM. A button request replaces `azimuth` with `button:true`. |
 | `subscribe_source(id)` | The audio of one source. Ends if that ID goes away, and never switches to another source. |
 | `subscribe_direction(azimuth, follow)` | A beam at a fixed angle, or one that follows nearby speech. |
@@ -236,8 +242,19 @@ reads too slowly loses its own connection and cannot hold up anyone else.
 | `stream_sources` | A combined stream with `source_added` and `source_removed` events, raw audio and each source, with angle, SNR and held state. |
 
 The listener packet is 3128 bytes and carries processed audio only. Raw
-microphone data crosses the socket only on `subscribe_raw`, `stream_sources`
+microphone data crosses the socket only on `subscribe_raw`, `stream_sources`, `subscribe_monitor`
 and an unsteered `get_history`.
+
+The 7776-byte lab packet starts with a listener packet. A 40-byte
+little-endian header contains the 64-bit capture ID, `LEM1` magic, signed
+16-bit reference delay in samples (−1 when unknown), one-byte turn and
+render flags, four float SNRs, four held bytes and four reserved bytes.
+It carries nine PCM16 blocks of 256 samples each. Seven are the physical
+mic lanes. A turn value of 1–36 identifies the directional output for the
+preceding hop, 37 gives the Action input for the current hop and zero
+marks missing audio. Render flag 1 identifies the mix before applying
+the reference delay. Both call blocks are zeroed outside a live call.
+This tap cannot start capture or keep it open.
 
 ## How waked decides someone said "Alexa"
 
@@ -359,7 +376,10 @@ no second agent process or feature switch.
    queues the steered history, then follows the selected bearing. The
    first spatial output overlaps the history by one 16 ms hop, so it
    is discarded. The stream stays directional beyond the old five-second
-   hold. Directional tracking cannot guarantee speaker identity.
+   hold. A new bearing needs a sustained peak within 30° of the current
+   direction across the full search. A loud speaker elsewhere cannot
+   pull the beam around a step at a time by winning a local search.
+   Directional tracking cannot guarantee speaker identity.
 4. The first complete frame triggers two short cyan flashes through
    `ledd` when no directional ring is configured. With `--ring`, the
    listener sets `call_ring` on the wake event. The agent marks its
@@ -389,26 +409,111 @@ The worker exchanges an Opus send/receive offer via
 using `POST /v1/live/sessions`, model `gpt-live-1.2` and `store: false`.
 The capture queue holds at most six seconds including history. If setup
 exceeds this limit the agent discards the call. After setup it sends
-20 ms Opus frames, including silence, with 960 RTP ticks per packet.
-Returned Opus is decoded to 24 kHz mono and resampled onto the existing
-48 kHz stereo `audiod` system bus. A separate playback thread warms the
-speaker with silence during negotiation, keeping at most 20 ms queued
-until the first audio packet. If the bus stalls, the worker keeps reading
-the microphone and retains the newest 320 ms of pending playback. The
-parent retries partial or temporarily blocked sends for up to 500 ms per
-frame while continuing to handle mute and Action.
+20 ms Opus frames at a target 48 kbit/s, including silence, with 960 RTP
+ticks per packet. The parent polls the worker socket alongside microphone
+and wake events. Once the HTTPS answer arrives, a worker supporting local
+preparation sends `P`. The parent hands off all complete buffered frames
+in one nonblocking batch where possible. During ICE and DTLS the worker
+can encode up to 128 packets (2.56 s) without transmitting anything.
+It leaves excess speech in the bounded PCM path, and the six-second
+startup limit still includes the audio being prepared.
+
+Once the encrypted audio track opens the worker signals `R`. The parent
+checks Action and capture hangup first. If the call is still active it
+releases prepared speech with a `G` datagram containing the number
+of complete frames captured so far. This travels in the reverse direction
+on the private reporting socket. Without that socket or with an older
+worker, PCM handoff waits for `R`. The worker drains the prepared
+packets in order and services incoming media and events between outgoing
+frames. It preserves the original sample clock and keeps partial frames
+for the next capture hop. The event channel may open later.
+Steady-state sending follows capture. The parent retries
+partial or temporarily blocked sends for up to 500 ms per frame while
+continuing to handle mute and Action.
+
+Returned Opus is decoded at 48 kHz and duplicated onto the stereo
+`audiod` system bus. In-order packets go straight to the decoder.
+A sequence gap of up to three packets allows 25 ms for reordering. The
+worker uses [Opus repair or concealment](https://opus-codec.org/docs/opus_api-1.5/group__opus__decoder.html)
+for up to 60 ms of missing audio on the [RTP clock](https://www.rfc-editor.org/rfc/rfc7587.html).
+A timestamp gap alone does not count as loss.
+
+A separate playback thread primes the cold speaker with up to 140 ms
+of silence during negotiation. The Dot can drain multiple 2048-frame
+periods (about 43 ms each) in quick succession while starting up.
+The writer stays open through handoff. During
+priming only, the worker keeps one packet of decoded digital silence
+(within one least significant bit of zero) in addition to the FIFO.
+During playback the writer watches the pipe when the queue is empty.
+When less than one render period remains, a nonempty pipe gets an 8 ms
+grace period for the next packet. If needed, the writer adds 10 ms at a
+time with a 2 ms fade at the gap boundaries. This keeps the Dot from shutting
+down the amplifier during a network delay. Once the pipe has recovered
+its 140 ms reserve, the worker can reclaim the added time from decoded
+digital silence only. With an extra full block in the FIFO it also removes
+digital silence to recover from competing writes such as button cues.
+`trimmed_ms` may therefore exceed `padded_ms`. This protection requires a FIFO with
+reliable queue depth and room for at least two periods.
+
+If the bus stalls, the worker keeps reading the microphone. The normal
+playback queue holds 320 ms. When other writers add bytes to a moving
+pipe, it can temporarily retain up to 320 ms more, limited to the
+observed displacement. It stops growing beyond the usual bound after
+100 ms without progress. A pause allows playback to catch up without
+cutting speech or changing pitch. `primed_ms` counts redundant
+startup silence. `skipped_ms` counts actual playback queue overflow.
+`fifo_ms` reports pipe depth after the last write. `low_ms` and
+`fifo_empty` sample the depth before writes. An empty pipe can still
+have data in the renderer and amplifier buffers.
+The first write timestamp measures handoff to the bus. Physical playback
+can occur later.
 
 The `oai-events` channel receives lifecycle and transcript delta events. GPT-Live's
 [speech standby](https://developers.openai.com/api/docs/guides/live-conversations#managing-idle-sessions)
 handles turn-taking. Allow 20 seconds for the first resume or input or
 output transcript delta. An active call can begin without a resume event.
-Only the event type is used. The worker does not log or save transcript text.
+Only the event type drives standby. A separate nonblocking Unix datagram
+socket sends transcript fragments and media counters to the parent. A slow
+reader cannot backpressure the microphone or lifecycle messages.
 After a 20-second server idle timeout, `session.paused` starts a drain
 window. A resume or new speech cancels the pending close, even while a
 speaker write is blocked. The worker accepts late audio for up to 1.5
 seconds, then discards continuing silence while the remaining playback
 drains. It keeps processing microphone and control events throughout. There is no per-turn
 commit, local speech gate, tool dispatch or WebSocket fallback.
+
+#### Call diagnostics
+
+The private agent socket accepts `conversation` for the latest summary.
+The last 20 ended summaries persist in `conversations.jsonl` (mode 0600).
+They include the local capture clock, trigger and emission samples, setup
+and queue timings, speaker changes, media counters and stop reason.
+The file has no words, audio, credentials or remote IDs. Worker telemetry
+is sampled every 250 ms and may lag an abrupt stop by one sample interval.
+
+Worker timers start at the media process. `offer_ms` and `exchange_ms` are
+durations for local preparation and HTTPS respectively. `ice_ms` marks
+the first ICE connection. `track_ms` and `events_ms` mark when the
+media track and event channel opened. The parent's `ready_ms` includes
+worker launch. `prepared_ms` counts audio already encoded at track open.
+`batch_ms` reports the duration of the whole frames buffered when the
+parent released the call, including any still queued in the parent.
+`batch_send_ms` measures the handoff to the local WebRTC library from
+track open, including the wait for the parent. It cannot confirm remote
+delivery. The longest observed pause between incoming packets is
+`longest_gap_ms`.
+
+`conversation_transcript` reads a separate RAM-only store for four calls,
+each limited to 1536 fragments or 60 KiB of encoded rows. Request
+`started_ms`, `capture_id`, `trigger_sample` and a zero-based `cursor` as
+integers. Replies use a decimal string for the capture ID to preserve
+precision in browsers. Follow `next` up to `count`. Each row is
+`[U or A, start_ms, end_ms, received_ms, text]`. The first two times
+are positions on the [Live session timeline](https://developers.openai.com/api/reference/resources/live/sideband-websocket)
+or −1 if unavailable. Receipt uses the Dot's call clock. Neither is a
+measurement of when sound leaves the speaker. Missing, oversized or
+undeliverable text increments a drop counter. Restarting the agent clears
+the text store. No REST endpoint exposes it.
 
 Keep a single raw device key in `/data/libreecho/agentd/openai.key`
 under a service-private directory. The file must be owned by the service
@@ -420,6 +525,31 @@ executable selected by `agentd --curl`. The helper passes the bearer header
 through a private config pipe and the offer through stdin. It uses
 `LE_AGENT_CA_BUNDLE` for trust and a 4.5-second request deadline.
 Cancelling the call stops the worker and any outstanding curl process.
+
+On the Dot, parsing a full PEM bundle for each HTTPS connection can cost
+more than 150 ms. For a deployment using curl with OpenSSL, stage an
+[indexed certificate directory](https://curl.se/docs/manpage.html#--capath)
+from the exact public CA file installed in the assistant payload. Run
+this on the build host with OpenSSL and `sha256sum` available.
+
+```sh
+sh tools/agent-ca-index stage "$bundle" "$stage/issuer-index"
+install -m 0700 tools/agent-ca-index "$stage/agent-ca-index"
+```
+
+Keep the index and its checksums under the same ownership, permissions
+and integrity checks as the worker. In the deployed launcher, set `dir`
+to the absolute service directory and wrap the existing worker command.
+
+```sh
+exec /bin/sh "$dir/agent-ca-index" run "$dir/issuer-index" "$dir/worker" "$@"
+```
+
+The launcher checks the active `LE_AGENT_CA_BUNDLE` and all indexed files
+on every call before selecting `capath`. With a new owner CA, a rotated
+bundle, missing tools or a stale index, the original file still supplies
+trust. Hostname and certificate verification stay enabled. No connection
+is held open between calls.
 
 #### Build and verify
 

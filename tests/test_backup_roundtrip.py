@@ -102,6 +102,9 @@ class BackupRoundTrip(unittest.TestCase):
         self.preserved = {
             '/etc/libreecho/web-config.json': '{"hostname":"shipped-default"}\n',
             str(DATA / 'features/assistant/payload.squashfs'): 'feature-fixture\n',
+            str(DATA / 'agentd/openai.key'): 'fixture-only\n',
+            str(DATA / 'agentd/conversations.jsonl'): '{}\n',
+            str(DATA / 'agentd/conversations.jsonl.d/1-2-3.wav'): 'fixture-audio\n',
             str(DATA / 'update/state'): 'ota-fixture\n',
             str(DATA / 'data-manifest.json'): 'release-fixture\n',
         }
@@ -174,6 +177,7 @@ class BackupRoundTrip(unittest.TestCase):
             manifest = json.load(manifest_file)
             self.assertEqual(manifest['version'], 2)
             self.assertEqual(manifest['scope'], 'active-persistent-state')
+            self.assertIn('private-agent:/data/libreecho/agentd', manifest['excluded'])
         self.assert_mock_consumes_restored_config()
 
     def assert_mock_consumes_restored_config(self):

@@ -21,6 +21,7 @@ struct Track {
 };
 
 struct Beam::State {
+    bool report = true;
     Mic mic[MICS];
     int count, tick, sequence, locked;
     Track track[TRACKS];
@@ -397,7 +398,8 @@ static void render(State *b, Frame *f, Audio *out)
                 weights(a,u,v,b->count,w);
                 for (int m = 0; m < b->count; m++) {
                     beam[k] += std::conj(w[m])*b->spectrum[m][k];
-                    base[k] += std::conj(a[m])*b->spectrum[m][k]/(float)b->count;
+                    if (b->report)
+                        base[k] += std::conj(a[m])*b->spectrum[m][k]/(float)b->count;
                 }
                 mask[k] = 1;
                 int speech = k >= 16 && k <= 128;
@@ -415,6 +417,7 @@ static void render(State *b, Frame *f, Audio *out)
                 if (speech)
                     noise[k] = rival < own ? power(beam[k]) :
                         own * dot(w,w,b->count).real() / (b->count-1);
+                if (!b->report) continue;
                 for (int band = 0; band < BANDS; band++) {
                     if (k != bins[band]) continue;
                     for (int i = 0; i < SECTORS; i++) {
@@ -450,8 +453,10 @@ static void render(State *b, Frame *f, Audio *out)
             f->snr_db[s] = 10*log10f(fminf(1e4f, fmaxf(1e-4f,ratio)));
         }
         synth(b,s,filtered,out->source[s]);
-        synth(b,s+TRACKS,beam,linear[s]);
-        synth(b,s+2*TRACKS,base,baseline[s]);
+        if (b->report) {
+            synth(b,s+TRACKS,beam,linear[s]);
+            synth(b,s+2*TRACKS,base,baseline[s]);
+        }
     }
     if (b->cooldown > 0) b->cooldown--;
     if (b->length && !b->cooldown && !f->wake) {
@@ -471,8 +476,10 @@ static void render(State *b, Frame *f, Audio *out)
     }
     if (f->target >= 0) {
         memcpy(out->focus,out->source[f->target],sizeof(out->focus));
-        memcpy(out->linear,linear[f->target],sizeof(out->linear));
-        memcpy(out->baseline,baseline[f->target],sizeof(out->baseline));
+        if (b->report) {
+            memcpy(out->linear,linear[f->target],sizeof(out->linear));
+            memcpy(out->baseline,baseline[f->target],sizeof(out->baseline));
+        }
     }
 }
 
@@ -514,7 +521,10 @@ static void process(State *b, const uint8_t *samples, int n, const Wake *wake,
     ++b->tick;
 }
 
-Beam::Beam(const Mic *mics, int count) : state(create(mics,count)) {}
+Beam::Beam(const Mic *mics, int count, Output output) : state(create(mics,count))
+{
+    state->report = output == Output::Report;
+}
 Beam::~Beam() = default;
 
 void Beam::process(const uint8_t *samples, int n, const Wake *wake, Frame *frame, Audio *out)

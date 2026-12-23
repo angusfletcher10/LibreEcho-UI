@@ -38,17 +38,93 @@ and current and peak queue depth come from a read-only agent socket snapshot
 every 350 ms during a call. Queue depth excludes the kernel socket buffer.
 An older agent may provide only the microphone indicator.
 
-Speaker times mark changes between input and output transcript events. They
-are approximate and do not measure speaker playback. The stop reason and
-write error distinguish a full worker socket from a closed socket.
+**Follow timeline** reveals words as the Dot received them. Pause or step
+back to inspect a partial sentence. Select a saved call for the full text
+still available. Each row has a speaker, a timestamp and the spoken
+text. The display trims outer whitespace and removes stray spaces before
+punctuation. **Overlap** marks overlapping transcript intervals of at least
+400 ms. The two roles can speak at once. A marker alone cannot establish
+that one speaker cut the other off.
 
-Use the call picker for saved summaries or the refresh button to reload them
-over USB, even when capture is off. Choose **Follow timeline** to return to
+Press **Play** beside **You** to hear the call mic or beside **GPT-Live**
+to hear the system speaker mix. For a completed call, **Play both** replays
+the exchange on the original sample clock, including interruptions and
+pauses. This requires a complete text page sequence and available audio
+for each message in this tab. Select a timestamp to pause on the original
+track without playing sound.
+
+The clock shows when the first text arrived. A cue includes up to 2.5 s
+of lead-in for transcription or 150 ms for the speaker, and stops within
+that call. Short replies may include nearby words. Audio outside this
+tab’s rolling history has a disabled time. **Stop capture** holds the
+current minute of audio for longer inspection. Use headphones to avoid
+playing a wake word back to the Dot.
+
+**Level voices** balances quiet microphone speech against louder replies
+in conversation replay. The browser computes one gain per track from
+the loudest 100 ms and the sample peak. The boost is limited to 40×
+and each voice stays within 45% of full scale before the volume control.
+The meter shows the browser signal after volume and limiting. System
+volume, tab mute and the chosen output device still affect what you hear.
+The Dot, stored samples, original stream playback and meters are unchanged.
+
+**Audio & connection details** separates local offer preparation, HTTPS,
+ICE, track open and data channel open. **Encoded before open** counts
+audio the worker prepared while connecting. **Initial audio** gives
+the duration of the first batch. **Batch handoff** is how long it took
+to pass that audio to WebRTC after the track opened. Only the remote
+peer can confirm delivery. Compare incoming loss, jitter
+and packet gaps with the playback queue, speaker pipe and write retries.
+**Gap fill** measures silence added to prevent the amplifier closing
+when the speaker runs short. **Silence removed** shows time recovered
+from digital silence, including excess caused by other audio on the
+same pipe. This number can exceed the gap fill.
+An empty pipe before a write is a warning. The speaker can still have
+audio in its own buffers. Full-scale samples are counted before encoding.
+The stop reason and write error distinguish a full worker socket from a
+closed socket.
+
+The call picker shows what started each call (Alexa or Action), its duration
+and how it ended. Refresh reloads saved summaries over USB, even when
+capture is off. Choose **Follow timeline** to return to
 the playhead. On a provisioned Dot the agent atomically replaces the private
 file `/data/libreecho/agentd/conversations.jsonl` after each call. It retains
 the newest 20 summaries and up to 16 speaker changes per call. The summaries
 contain timing, trigger, direction, counters and status only. They persist
 across restarts and contain no audio, words, credentials or server IDs.
+
+The latest four calls can also supply text through a separate paged read
+over the private agent socket. This text exists in agent memory until
+eviction or service restart. The monitor requests pages by the exact call
+and capture clock. Responses use the same loopback and origin checks as
+the audio feed and are never cached by the HTTP server. This tab keeps at
+most four transcripts in memory. Stop capture holds received words for
+replay. Disconnect or start a fresh capture to clear them. Older firmware
+can display just speaker changes or the gold microphone band.
+
+### How the transcript works
+
+The browser's `Conversation` object keeps its summary, immutable fragment
+rows and a message view at the current playhead. The call ID combines
+wall-clock start, capture ID and trigger sample. The capture ID remains
+a decimal string so a 64-bit ID never loses precision. A final read
+reconciles each observed call with the saved summary even when a shorter
+call ends between polls. Only the matching call can extend its cursor.
+
+[GPT-Live events](https://developers.openai.com/api/reference/resources/live/sideband-websocket)
+carry input and output deltas. The viewer joins each side in delivery
+order, preserving punctuation, whitespace, repeated words and Unicode.
+A pause over 1.5 s or an intervening complete reply starts another
+message. Briefly interleaved chunks can continue their own speaker's
+sentence. These boundaries are estimates. The grouping is reversible
+because the original fragments stay separate.
+
+[LiveKit's chat context](https://docs.livekit.io/agents/logic/chat-context/)
+and [session reports](https://docs.livekit.io/testing/observability/data/)
+informed the separation of messages from transport metrics.
+[Pipecat's handling of spoken text](https://docs.pipecat.ai/pipecat/learn/text-to-speech)
+also informed the distinction between transcript time and playout.
+The viewer runs locally without either framework.
 
 ## Inspect the Dot’s wake detector
 
@@ -114,13 +190,16 @@ worker’s counts. Gaps restart its classifier. A missed block can cost a wake.
 ## Listen and compare
 
 1. Choose headphones under **Control Center → Sound** on the Mac. Begin at
-   low volume. No audio plays until you select **Listen**. The gain slider
-   adjusts the local monitor only.
+   low volume. Start audio with **Listen** or a conversation playback button.
+   The gain slider adjusts the local monitor only.
 2. Click a point on the map or a row in **Streams**. Discovery is the
    background-suppressed beam. Center mic is the calibrated reference.
    Legacy feed is the indexed mono audio from the wake service. Numbered
    sources are isolated tracks, not identified people. RMS is the current
    level in dBFS. SNR is the Dot's estimate.
+   During calls, **Call mic** follows the actual pre-Opus microphone feed.
+   **Dot speaker** is the 16 kHz reference from the system playback mix,
+   which can also include other audio on the Dot.
 3. Choose **Raw mics** for the six outer microphones and the center mic
    before calibration. UI mic 1 corresponds to lane 0. Bearings increase
    clockwise from the configured array zero. Radius doesn't measure distance.
@@ -187,6 +266,13 @@ conversation-aware `agentd` gets a separate beam through `subscribe_turn`
 on the microphone service. It may differ from the legacy feed. Changing
 the monitor selection affects only your headphones.
 
+- **Call mic** lets you hear the live signal supplied to the agent before
+  encoding. Acoustic wakes use a following beam. Action uses the calibrated
+  center. The tap excludes any preroll sent during setup.
+- **Dot speaker** plays the system mixer reference during a call. It may
+  include other sounds and can lead physical playback by the output queue
+  delay. Missing reference blocks are silent. Both taps require a Dot
+  with `subscribe_monitor` support.
 - **→ Legacy** follows the stream whose 256 samples match the legacy feed
   exactly at the same time. Each 16 ms comparison checks the center and
   every current source. No badge appears for a missing, unmatched, silent
@@ -239,8 +325,10 @@ Disconnecting clears that tab's history. A gap, hardware mute or USB loss
 ends the current stream. The page retries briefly with playback off.
 
 The 16 kHz PCM16 streams share a 256-sample clock. The monitor accounts for
-one extra hop of lookahead in discovery and aligns the raw subscription
-using matching PCM. A missing feed stays unavailable. Raw taps may take
+one extra hop of lookahead in discovery and directional calls. Current
+firmware sends raw lanes and call audio together on that same clock.
+On older firmware the monitor aligns the raw subscription using matching
+PCM. A missing feed stays unavailable. Older raw taps may take
 a moment to align on a quiet device. USB and browser buffering add roughly
 a quarter second of monitoring delay, plus output-device latency.
 

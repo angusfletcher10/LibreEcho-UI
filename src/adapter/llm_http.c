@@ -105,8 +105,16 @@ static int build_config(const struct le_llm_http_request *request,
                       "user-agent = \"%s\"\n", "libreecho-agent/0.1") < 0)
         return -1;
     if (ca_bundle && ca_bundle[0]) {
-        if (append_config(config, size, &used, "cacert = \"%s\"\n",
-                          ca_bundle) < 0)
+        const char *format = "cacert = \"%s\"\n";
+        /* Only the indexed worker launcher supplies a directory. Keep
+         * the default file semantics and disallow extra CA search paths. */
+        if (!strncmp(ca_bundle, "capath:", 7)) {
+            ca_bundle += 7;
+            if (*ca_bundle != '/' || strchr(ca_bundle, ':'))
+                return -1;
+            format = "capath = \"%s\"\n";
+        }
+        if (append_config(config, size, &used, format, ca_bundle) < 0)
             return -1;
     }
     if (request->timeout_ms) {

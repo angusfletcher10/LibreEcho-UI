@@ -14,6 +14,40 @@ namespace live {
 constexpr size_t SDP_SIZE = 16384;
 constexpr int FRAME = 320; // 20 ms at the capture rate
 constexpr int START_MS = 6000;
+constexpr unsigned PREPARE_LIMIT = 128; // 2.56 s of locally encoded Opus
+
+// The worker sends optional, lossy reports here. In the reverse direction
+// the parent releases locally prepared speech once the track opens, with
+// the exact backlog. A full report queue cannot block that direction.
+constexpr int REPORT_FD = 3;
+struct Grant {
+    uint32_t tag, frames;
+};
+static_assert(sizeof(Grant)==8);
+struct Delta {
+    uint32_t role = 0; // U or A
+    uint32_t dropped = 0;
+    int32_t start_ms = -1, end_ms = -1; // Live clock, not the Dot's clock
+    char text[1008]{};
+};
+static_assert(sizeof(Delta)==1024);
+
+struct Media {
+    uint32_t tag = 'M', dropped = 0;
+    uint32_t sent = 0, received = 0, lost = 0, late = 0, reordered = 0;
+    uint32_t concealed_ms = 0, jitter_ms = 0;
+    uint32_t queued_ms = 0, peak_ms = 0, skipped_ms = 0, stalls = 0;
+    uint32_t primed_ms = 0, fifo_ms = 0;
+    uint32_t mic_peak = 0, mic_rms = 0, limited = 0;
+    int32_t first_packet_ms = -1, first_play_ms = -1;
+    int32_t offer_ms = -1, exchange_ms = -1, track_ms = -1, events_ms = -1;
+    uint32_t batch_ms = 0, batch_send_ms = 0, longest_gap_ms = 0;
+    uint32_t fifo_empty = 0, low_ms = 0;
+    uint32_t prepared_ms = 0;
+    int32_t ice_ms = -1;
+    uint32_t padded_ms = 0, trimmed_ms = 0;
+};
+static_assert(sizeof(Media)<sizeof(Delta));
 
 struct Standby {
     int64_t first_deadline = 0;
@@ -22,7 +56,7 @@ struct Standby {
     bool resumed = false;
     char speaker = 0;
 
-    bool event(const char *json, int64_t now);
+    bool event(const char *json, int64_t now, Delta *delta = nullptr);
     bool expired(int64_t now, int64_t playback_until) const {
         if (!resumed && now >= first_deadline) return true;
         // Media and control travel independently. Allow late audio and a

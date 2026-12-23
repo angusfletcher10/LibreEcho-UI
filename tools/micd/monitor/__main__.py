@@ -10,10 +10,11 @@ import time
 import webbrowser
 
 from demo import generate
-from feed import live, current_conversation, saved_conversations
+from feed import live, current_conversation, saved_conversations, transcript_key, transcript_page
 
 HERE = Path(__file__).resolve().parent
 FILES = {'/': ('index.html', 'text/html'), '/style.css': ('style.css', 'text/css'),
+         '/conversation.mjs': ('conversation.mjs', 'text/javascript'),
          '/monitor.js': ('monitor.js', 'text/javascript'), '/icon.svg': ('icon.svg', 'image/svg+xml')}
 
 
@@ -113,15 +114,26 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         origin = 'http://'+self.server.host
-        if (self.path not in ('/feed', '/conversation', '/conversations') or
+        if (self.path not in ('/feed', '/conversation', '/conversations', '/transcript') or
                 self.headers.get('Host') != self.server.host or
                 self.headers.get('Origin') != origin or self.headers.get('X-Dot-Monitor') != '1'):
             return self.send_error(403)
         hub = self.server.hub
+        if self.path == '/transcript':
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+                if (self.headers.get('Transfer-Encoding') or not 0 < length <= 256 or
+                        self.headers.get_content_type() != 'application/json'):
+                    return self.send_error(400)
+                key = transcript_key(json.loads(self.rfile.read(length)))
+            except (ValueError, TypeError, RecursionError):
+                return self.send_error(400)
         if self.path != '/feed':
             try:
                 if self.path == '/conversation':
                     result = None if hub.demo else current_conversation()
+                elif self.path == '/transcript':
+                    result = None if hub.demo else transcript_page(key)
                 else:
                     result = [] if hub.demo else saved_conversations()
                 body = json.dumps(result).encode()

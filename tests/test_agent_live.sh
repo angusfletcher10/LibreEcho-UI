@@ -8,3 +8,44 @@ c++ -D_DARWIN_C_SOURCE -std=c++17 -Wall -Wextra -Werror -Isrc -Isrc/adapter test
     '-DLE_AGENT_KEY="fixture.key"' src/adapter/agent_live.cpp src/adapter/agent_signaling.cpp \
     "$work/json.o" "$work/http.o" -o "$work/check"
 (cd "$work" && ./check)
+
+# Use two public system roots. No network or signing keys are needed.
+export LE_AGENT_CA_BUNDLE="$work/roots.pem"
+python3 -B - >"$LE_AGENT_CA_BUNDLE" <<'PY'
+import ssl
+roots = ssl.create_default_context().get_ca_certs(binary_form=True)
+assert len(roots) >= 2
+for cert in roots[:2]:
+    print(ssl.DER_cert_to_PEM_cert(cert))
+PY
+index=$work/index
+sh tools/agent-ca-index stage "$LE_AGENT_CA_BUNDLE" "$index"
+selected() {
+    sh tools/agent-ca-index run "$index" sh -c 'printf "%s" "$LE_AGENT_CA_BUNDLE"'
+}
+test "$(selected)" = "capath:$index/roots"
+cp "$LE_AGENT_CA_BUNDLE" "$work/original"
+printf '\n# rotated\n' >>"$LE_AGENT_CA_BUNDLE"
+test "$(selected)" = "$LE_AGENT_CA_BUNDLE"
+mv "$work/original" "$LE_AGENT_CA_BUNDLE"
+set -- "$index"/roots/*
+test "$#" -eq 2
+cp "$1" "$index/roots/01234567.3"
+test "$(selected)" = "$LE_AGENT_CA_BUNDLE"
+rm "$index/roots/01234567.3"
+mkdir "$index/roots/01234567.3"
+test "$(selected)" = "$LE_AGENT_CA_BUNDLE"
+rmdir "$index/roots/01234567.3"
+mkfifo "$index/roots/01234567.3"
+test "$(selected)" = "$LE_AGENT_CA_BUNDLE"
+rm "$index/roots/01234567.3"
+mv "$1" "$work/saved"
+ln -s "$work/saved" "$1"
+test "$(selected)" = "$LE_AGENT_CA_BUNDLE"
+rm "$1"
+test "$(selected)" = "$LE_AGENT_CA_BUNDLE"
+cp "$2" "$1"
+test "$(selected)" = "$LE_AGENT_CA_BUNDLE"
+mv "$work/saved" "$1"
+test "$(selected)" = "capath:$index/roots"
+echo 'agentd issuer lookup, rotated bundle and index integrity: ok'

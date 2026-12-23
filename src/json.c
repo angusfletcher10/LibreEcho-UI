@@ -550,6 +550,33 @@ int json_get_text(const char *s, const char *k, char *out, size_t z)
     return p ? json_get_string_at(p, out, z, 1) : 0;
 }
 
+/* Binary event frames don't guarantee UTF-8. Validate the decoded string
+ * before it can make a whole transcript page or JSONL record unreadable. */
+static int text_utf8(const char *text)
+{
+    const unsigned char *p = (const unsigned char *)text;
+    while (*p) {
+        unsigned char lead = *p++;
+        if (lead < 0x80) continue;
+        if (lead < 0xc2 || lead > 0xf4) return 0;
+        if ((lead == 0xe0 && *p < 0xa0) || (lead == 0xed && *p >= 0xa0) ||
+            (lead == 0xf0 && *p < 0x90) || (lead == 0xf4 && *p >= 0x90))
+            return 0;
+        unsigned count = lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
+        while (count--)
+            if ((*p++ & 0xc0) != 0x80) return 0;
+    }
+    return 1;
+}
+
+int json_get_text_top_level(const char *s, const char *k, char *out, size_t z)
+{
+    const char *p = find_top_level_key(s, k);
+
+    if (!p) return 0;
+    return json_get_string_at(p, out, z, 1) == 1 && text_utf8(out) ? 1 : -1;
+}
+
 int json_get_string_top_level(const char *s, const char *k,
                               char *out, size_t z)
 {

@@ -23,7 +23,10 @@ static int mock_curl(int argc, char **argv)
     fclose(pipe);
     assert(strstr(config,"url = \"https://api.openai.com/v1/live/sessions\""));
     assert(strstr(config,"Authorization: Bearer private-fixture"));
-    assert(strstr(config,"cacert = \"test-ca.pem\""));
+    if (!strcmp(getenv("LE_AGENT_CA_BUNDLE"),"capath:/test/roots")) {
+        assert(strstr(config,"capath = \"/test/roots\"") && !strstr(config,"cacert = "));
+    } else assert(strstr(config,"cacert = \"test-ca.pem\"") && !strstr(config,"capath = "));
+    assert(!strstr(config,"insecure") && strstr(config,"tlsv1.2"));
     assert(strstr(config,"max-time = 4.500\n"));
     assert(strstr(config,"proto = \"=https\""));
     size_t n = fread(body,1,sizeof(body)-1,stdin);
@@ -64,6 +67,10 @@ int main(int argc, char **argv)
     assert(exchange("./check",offer,sdp));
     assert(!strcmp(sdp,"v=0\r\na=answer\r\n"));
     assert(!exchange("./check","v=0\r\na=reject\r\n",sdp));
+    assert(!setenv("LE_AGENT_CA_BUNDLE","capath:/test/roots",1));
+    assert(exchange("./check",offer,sdp));
+    assert(!setenv("LE_AGENT_CA_BUNDLE","capath:/test/roots:/elsewhere",1));
+    assert(!exchange("./check",offer,sdp));
     assert(!unlink(LE_AGENT_KEY));
 
     Standby state{};
@@ -91,6 +98,39 @@ int main(int argc, char **argv)
     assert(!conversation.expired(44000,0));
     assert(conversation.event("{\"type\":\"session.paused\"}",45000));
     assert(!conversation.expired(46499,46500) && conversation.expired(46500,46520));
+
+    Delta delta;
+    assert(conversation.event(R"({"type":"session.input_transcript.delta","start_ms":120,)"
+        R"("end_ms":320,"nested":{"delta":"ignore"},"delta":"  hi\n\u2603 \ud83d\udcac"})",
+        47000,&delta));
+    assert(delta.role=='U' && delta.start_ms==120 && delta.end_ms==320);
+    assert(!strcmp(delta.text,"  hi\n☃ 💬"));
+    assert(conversation.event(R"({"type":"session.resumed","delta":"not speech"})",47001,&delta));
+    assert(!delta.role && !delta.text[0]);
+    assert(conversation.event(R"({"type":"session.output_transcript.delta","delta":" echo",)"
+        R"("start_ms":90,"end_ms":8})",47002,&delta));
+    assert(delta.role=='A' && !strcmp(delta.text," echo") &&
+           delta.start_ms==-1 && delta.end_ms==-1);
+    assert(conversation.event(R"({"type":"session.input_transcript.delta","obj":{"delta":"no"}})",
+                              47003,&delta));
+    assert(!delta.text[0]);
+    char too_long[1200];
+    snprintf(too_long,sizeof(too_long),
+             "{\"type\":\"session.output_transcript.delta\",\"delta\":\"%01100d\"}",1);
+    assert(conversation.event(too_long,47004,&delta) && !delta.text[0]);
+    // Binary Live events can contain invalid UTF-8. Lose only the bad
+    // fragment, keeping the speaker notification and the next valid text.
+    const char *invalid[] = {"\x80", "\xc0\xaf", "\xe2\x82", "\xed\xa0\x80",
+                             "\xf4\x90\x80\x80", "\xf0\x80\x80\x80", "\xc2!"};
+    for (const char *bytes : invalid) {
+        snprintf(too_long,sizeof(too_long),
+                 "{\"type\":\"session.input_transcript.delta\",\"delta\":\"go%s\"}",bytes);
+        assert(conversation.event(too_long,47005,&delta));
+        assert(delta.role=='U' && !delta.text[0]);
+    }
+    assert(conversation.event(R"({"type":"session.output_transcript.delta","delta":"é日🎧"})",
+                              47006,&delta));
+    assert(delta.role=='A' && !strcmp(delta.text,"é日🎧"));
 
     char path[] = "agent-key-XXXXXX", key[32];
     int fd = mkstemp(path);

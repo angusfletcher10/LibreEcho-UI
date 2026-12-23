@@ -16,6 +16,10 @@ public:
     ~Echo();
     void start();
     bool process(uint8_t *hop);
+    // The latest render period, before applying the adaptive filter delay.
+    // Only valid when process() returned true.
+    const int16_t *render() const { return history+MAX_DELAY+WINDOW-HOP; }
+    int delay_samples() const { return aligned ? delay : -1; }
 private:
     void reset_filters();
     const int16_t *align(const uint8_t *hop);
@@ -25,7 +29,8 @@ private:
     int16_t history[MAX_DELAY+WINDOW]{};
     float center[WINDOW/STEP]{};
     int delay = 0, candidate = -1;
-    int filled = 0, window = 0;
+    int reference_gain = 4;
+    int filled = 0, window = 0, skip = 0;
     le_voice_reference reference{};
     le_voice_aec filters[MICS]{};
     bool filtering = false, aligned = false;

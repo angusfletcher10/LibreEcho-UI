@@ -1,0 +1,78 @@
+#!/bin/sh
+# Build once on the host. A call can use OpenSSL's on-demand issuer lookup
+# only when the configured CA bundle and the entire index still match.
+set -eu
+export LC_ALL=C
+
+stage() {
+    bundle=$1
+    out=$2
+    test -f "$bundle" && test ! -e "$out" && test ! -L "$out" || exit 1
+    umask 077
+    work=$(mktemp -d "$out.tmp.XXXXXX")
+    trap 'rm -rf "$work"' EXIT
+    mkdir "$work/input" "$work/roots"
+    # Work on a single snapshot even if the owner rotates the bundle.
+    cp "$bundle" "$work/bundle"
+    sha256sum <"$work/bundle" >"$work/source.sha256"
+    count=$(awk -v dir="$work/input" '
+        { sub(/\r$/, "") }
+        /^-----BEGIN CERTIFICATE-----$/ {
+            if (file || ++n > 512) exit 1
+            file = dir "/" n ".pem"
+        }
+        file { print > file }
+        /^-----END CERTIFICATE-----$/ {
+            if (!file) exit 1
+            close(file)
+            file = ""
+            next
+        }
+        !file && !/^[[:space:]]*(#.*)?$/ { exit 1 }
+        END { if (file || !n) exit 1; print n }
+    ' "$work/bundle")
+    openssl rehash "$work/input"
+    # Materialize only the hashed names so staging does not depend on
+    # symlink support on a target filesystem or deployment transport.
+    for cert in "$work"/input/????????.*; do
+        test -L "$cert"
+        cp -L "$cert" "$work/roots/"
+    done
+    set -- "$work"/roots/*
+    test "$#" -eq "$count"
+    (cd "$work" && sha256sum roots/* >roots.sha256)
+    rm -rf "$work/input" "$work/bundle"
+    mv "$work" "$out"
+    trap - EXIT
+}
+
+matches() (
+    case "$1" in /*:*) exit 1;; /*) ;; *) exit 1;; esac
+    test -f "$LE_AGENT_CA_BUNDLE" || exit 1
+    source=$(sha256sum <"$LE_AGENT_CA_BUNDLE") || exit 1
+    cd "$1" || exit 1
+    # A stale pipe can hang startup. A directory can make sha256sum skip
+    # an entry while cmp still sees all the expected hashes.
+    test -d roots && test ! -L roots || exit 1
+    set -- roots/*
+    test "$#" -le 512 || exit 1
+    for file in source.sha256 roots.sha256 "$@"; do
+        test -f "$file" && test ! -L "$file" || exit 1
+    done
+    test "$source" = "$(cat source.sha256)" || exit 1
+    # Include extra issuer files and read failures in the comparison.
+    (sha256sum "$@" || echo failed) | cmp -s - roots.sha256
+)
+
+case "$1" in
+    stage) test "$#" -eq 3; stage "$2" "$3" ;;
+    run)
+        test "$#" -ge 3
+        if test -n "${LE_AGENT_CA_BUNDLE:-}" && matches "$2" 2>/dev/null; then
+            export LE_AGENT_CA_BUNDLE="capath:$2/roots"
+        fi
+        shift 2
+        exec "$@"
+        ;;
+    *) echo "usage: $0 stage BUNDLE INDEX | run ABSOLUTE_INDEX COMMAND..." >&2; exit 2 ;;
+esac

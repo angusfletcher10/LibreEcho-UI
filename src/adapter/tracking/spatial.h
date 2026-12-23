@@ -20,6 +20,10 @@ public:
      * with the exact same mixture weights and never used to estimate anything. */
     int process(const uint8_t *raw, int16_t *output, const int16_t *shadow = nullptr,
                 int16_t *projected = nullptr);
+    // A subscription processing the same hops as discovery can reuse
+    // its seven microphone transforms. Steering, noise and overlap-add
+    // remain private to this subscription.
+    int process_analyzed(const Spatial &discovery, int16_t *output);
 
     struct State; /* private to spatial.cpp */
 private:

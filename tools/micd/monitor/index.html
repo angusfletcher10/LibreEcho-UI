@@ -43,6 +43,56 @@
   </div>
 </div></header>
 <main class="wrap">
+  <section class="conversation" aria-label="Conversation diagnostics">
+    <div class="heading">
+      <h2>Conversation</h2>
+      <output id="callState">Waiting for a call</output>
+      <span class="spacer"></span>
+      <select id="callPicker" aria-label="Conversation to inspect"><option value="">Follow timeline</option></select>
+      <button id="refreshCalls" class="icon" title="Reload saved calls from the Dot" aria-label="Reload saved calls"><svg><use href="#repeat"/></svg></button>
+    </div>
+    <div id="callPanel" hidden>
+      <div class="callBody">
+        <div class="transcript">
+          <div class="transcriptHead">
+            <h3 id="transcriptTitle">Transcript</h3>
+            <span id="messageCount"></span>
+            <span class="spacer"></span>
+            <button id="playBoth" hidden><svg><use href="#play"/></svg><span>Play both</span></button>
+            <button id="latestText" hidden>Latest ↓</button>
+          </div>
+          <ol id="messages" aria-labelledby="transcriptTitle" tabindex="0"></ol>
+          <div class="transcriptFoot">
+            <label id="levelControl" hidden><input id="levelVoices" type="checkbox" checked>Level voices</label>
+            <meter id="replayLevel" min="-60" max="0" value="-60" aria-label="Browser playback peak in dBFS" hidden></meter>
+            <div id="textNote" role="status"></div>
+          </div>
+          <div id="callEvents" aria-label="Speaker changes"></div>
+        </div>
+        <div class="callSummary">
+          <dl>
+            <div><dt>Started by</dt><dd id="callTrigger"></dd></div>
+            <div><dt>Duration</dt><dd id="callDuration"></dd></div>
+            <div><dt>Connected in</dt><dd id="callSetup"></dd></div>
+            <div><dt title="Time from call start to the first reply text received by the Dot">First reply text</dt><dd id="callReply"></dd></div>
+          </dl>
+          <div id="callBatch" hidden></div>
+          <div id="mediaHealth"></div>
+        </div>
+      </div>
+      <details id="mediaDetails" hidden>
+        <summary>Audio &amp; connection details</summary>
+        <dl id="mediaMetrics"></dl>
+        <dl id="captureMetrics">
+          <div><dt>Beam</dt><dd id="callBeam"></dd></div>
+          <div><dt>Sent to worker</dt><dd id="callSent"></dd></div>
+          <div><dt>Mic queue / peak</dt><dd id="callQueue"></dd></div>
+        </dl>
+      </details>
+      <div id="callInfo"></div>
+    </div>
+    <div id="callNote"></div>
+  </section>
   <section class="field">
     <div class="heading">
       <h2>Sound field</h2><span id="count" class="badge">0 sources</span>
@@ -76,28 +126,6 @@
     </div>
     <div id="list"></div>
     <div class="caption" id="legend"><span id="hint">Select a stream to monitor</span><span class="spacer"></span>RMS · dBFS</div>
-  </section>
-  <section class="conversation" aria-label="Conversation diagnostics">
-    <div class="heading">
-      <h2>Conversation</h2>
-      <output id="callState">Waiting for a call</output>
-      <span class="spacer"></span>
-      <select id="callPicker" aria-label="Conversation to inspect"><option value="">Follow timeline</option></select>
-      <button id="refreshCalls" class="icon" title="Reload saved calls from the Dot" aria-label="Reload saved calls"><svg><use href="#repeat"/></svg></button>
-    </div>
-    <div id="callPanel" hidden>
-      <dl>
-        <div><dt>Started by</dt><dd id="callTrigger"></dd></div>
-        <div><dt>Beam</dt><dd id="callBeam"></dd></div>
-        <div><dt>Duration</dt><dd id="callDuration"></dd></div>
-        <div><dt>WebRTC setup</dt><dd id="callSetup"></dd></div>
-        <div><dt>Sent to worker</dt><dd id="callSent"></dd></div>
-        <div><dt>Queue / peak</dt><dd id="callQueue"></dd></div>
-      </dl>
-      <div id="callEvents" aria-label="Speaker changes"></div>
-      <div id="callInfo"></div>
-    </div>
-    <div id="callNote"></div>
   </section>
   <section class="timeline">
     <div class="heading">
@@ -172,7 +200,9 @@
 <dialog id="info">
   <form method="dialog"><button class="icon" aria-label="Close"><svg><use href="#close"/></svg></button></form>
   <h2>Listening to your Dot</h2>
-  <p><b>Conversation</b> follows the playhead. The gold band on the timeline marks the active microphone stream. Choose a saved call to inspect the last 20 summaries on the Dot. Speaker changes mark transcript activity, not playback timing. The Dot stores no text or audio in these summaries. Clearing the tab leaves the saved calls on the Dot.</p>
+  <p><b>Conversation</b> follows the gold microphone band. Choose a saved call for the full transcript. Play a message to hear its mic or speaker track, or choose Play both for the exchange. Level voices balances quiet and loud clips for replay only. Select a time to inspect the original track. Times mark when text arrived. Overlap marks simultaneous transcript intervals.</p>
+  <p>Replay uses this tab’s last 60 seconds. Use headphones to keep the Dot from hearing the replay. Stop capture holds the audio you have.</p>
+  <p>The Dot keeps 20 summaries without words or audio. The four most recent transcripts stay in its memory until replaced or restarted. Disconnect to clear this tab’s history.</p>
   <p>Select your headphones in <b>Mac Control Center → Sound</b>, then press Listen. Keep the volume low to start. The monitor uses your system output and never requests your Mac microphone.</p>
   <p><b>Direction</b> is measured clockwise in the Dot’s coordinate system. Distance from the center is for display only. Dots are estimated directions, not speaker identities. Trails cover the preceding two seconds.</p>
   <p><b>Legacy feed</b> is mono audio from the wake service. The <span class="agentBadge">→ Legacy</span> tag marks an exact sample match. A conversation-aware assistant opens a separate microphone stream that can follow a different beam. Selecting a row changes only your headphones.</p>

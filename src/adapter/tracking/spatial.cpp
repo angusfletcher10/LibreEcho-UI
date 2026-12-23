@@ -29,7 +29,7 @@ struct Spatial::State {
     Mic mics[MICS];
     int count;
     uint64_t tick;
-    int locked, fixed;
+    int locked, fixed, candidate, matches;
 };
 
 using State = Spatial::State;
@@ -65,6 +65,7 @@ static void lock(State *s, int angle)
                 for (int a = 0; a < LOOKS; a++) s->band[k].norm[a] = 1.f/s->count;
             }
     s->locked = ((angle+5)/10)%LOOKS;
+    s->matches = 0;
     memset(s->fast, 0, sizeof(s->fast));
 }
 
@@ -154,22 +155,22 @@ static void analysis(State *s, Channel *c, const uint8_t *raw, const int16_t *re
     }
 }
 
-static void synthesis(State *s, Channel *c, int a, int16_t *output)
+static void synthesis(State *s, const Channel &input, float *overlap, int a, int16_t *output)
 {
     C y[N] = {};
     for (int k = LOW; k <= HIGH; k++) {
         Band *b = &s->band[k];
         C x[MICS], v[MICS];
-        for (int m = 0; m < MICS; m++) x[m] = c->x[m][k];
+        for (int m = 0; m < MICS; m++) x[m] = input.x[m][k];
         apply(b, x, v);
         y[k] = inner(b->plane[a], v)*b->norm[a];
         y[N-k] = std::conj(y[k]);
     }
     transform(s->roots, y, 1);
     for (int i = 0; i < HOP; i++) {
-        float value = c->overlap[i]+y[i].real()*s->win[i];
+        float value = overlap[i]+y[i].real()*s->win[i];
         output[i] = lrintf(fminf(32767, fmaxf(-32768, value*32768)));
-        c->overlap[i] = y[i+HOP].real()*s->win[i+HOP];
+        overlap[i] = y[i+HOP].real()*s->win[i+HOP];
     }
 }
 
@@ -201,22 +202,24 @@ static void growth(const State *s, uint8_t ranked[3])
     }
 }
 
-static int process(State *s, const uint8_t *raw, int16_t *output,
+static int process(State *s, const Channel &input, int16_t *output,
                    const int16_t *shadow, int16_t *projected)
 {
-    analysis(s, &s->mix, raw, nullptr);
     float votes[LOOKS] = {};
     for (int k = LOW; k <= HIGH; k++) {
         Band *b = &s->band[k];
         C x[MICS], v[MICS];
-        for (int i = 0; i < MICS; i++) x[i] = s->mix.x[i][k];
+        for (int i = 0; i < MICS; i++) x[i] = input.x[i][k];
         if (s->locked < 0) {
             C *old = b->old[s->tick%DELAY];
             for (int i = 0; i < MICS; i++)
                 for (int j = 0; j < MICS; j++)
                     b->noise[i][j] += .018f*(old[i]*std::conj(old[j])-b->noise[i][j]);
             memcpy(old, x, sizeof(x));
-            if (!(s->tick%8)) design(b);
+            // Whiten each band every 128 ms, spreading the solves over
+            // eight hops so a single capture deadline never pays for all
+            // 189 matrices. Until the delayed window fills, noise is zero.
+            if (!s->tick || (s->tick >= DELAY && s->tick%8 == unsigned(k)%8)) design(b);
         }
         if (s->fixed) continue;
         /* Compare the coherent part to total power after whitening.
@@ -243,16 +246,30 @@ static int process(State *s, const uint8_t *raw, int16_t *output,
     }
     for (int a = 0; a < LOOKS; a++) {
         if (s->slow[a] > s->slow[bearing]) bearing = a;
-        int distance = abs(a-s->locked);
-        if (s->locked >= 0 && distance > 3 && distance < LOOKS-3) continue;
         if (s->fast[a] > s->fast[best]) best = a;
     }
-    if (s->fixed) best = s->locked;
-    if (s->locked >= 0) s->locked = best;
-    synthesis(s, &s->mix, best, output);
+    if (s->locked >= 0) {
+        // A distant talker also wins at the edge of a local search. Moving
+        // to that edge every 16 ms can walk the beam all the way around.
+        // Follow only a nearby peak of the full array, across north too.
+        int distance = abs(best-s->locked);
+        if (s->fixed || best == s->locked || (distance > 3 && distance < LOOKS-3) ||
+            s->fast[best] < 1.01f*s->fast[s->locked]+.5f) {
+            s->matches = 0;
+        } else {
+            if (s->candidate != best) s->matches = 0;
+            s->candidate = best;
+            if (++s->matches >= 3) {
+                s->locked = best;
+                s->matches = 0;
+            }
+        }
+        best = s->locked;
+    }
+    synthesis(s, input, s->mix.overlap, best, output);
     if (shadow) {
         analysis(s, &s->ref, nullptr, shadow);
-        synthesis(s, &s->ref, best, projected);
+        synthesis(s, s->ref, s->ref.overlap, best, projected);
     }
     s->tick++;
     return 10*(s->locked >= 0 ? best : bearing);
@@ -268,5 +285,11 @@ void Spatial::growth(uint8_t ranked[3]) const { ::growth(state.get(),ranked); }
 int Spatial::process(const uint8_t *raw, int16_t *output, const int16_t *shadow,
                      int16_t *projected)
 {
-    return ::process(state.get(),raw,output,shadow,projected);
+    analysis(state.get(), &state->mix, raw, nullptr);
+    return ::process(state.get(),state->mix,output,shadow,projected);
+}
+
+int Spatial::process_analyzed(const Spatial &discovery, int16_t *output)
+{
+    return ::process(state.get(),discovery.state->mix,output,nullptr,nullptr);
 }

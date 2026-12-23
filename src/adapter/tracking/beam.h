@@ -42,7 +42,10 @@ inline int16_t decode(const uint8_t *p, int lane)
 /* Tracks up to three sources and renders one beam and mask per source. */
 class Beam {
 public:
-    Beam(const Mic *mics, int count);
+    // Streams only need the separated tracks. Offline reports also
+    // compare linear and baseline beams and plot spatial gain.
+    enum class Output { Report, Streams };
+    Beam(const Mic *mics, int count, Output output = Output::Report);
     ~Beam();
     /* Pin a confirmed ID for the next hops, or release with zero. Returns -1
      * for an unknown ID. This does not select a target or change the beam. */
