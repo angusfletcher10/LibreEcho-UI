@@ -650,6 +650,43 @@ int json_object_members(const char *s, size_t n, struct json_member *out,
     }
 }
 
+/* Walk one array with the same depth and token checks as object members.
+ * Never present the prefix of an oversized array as a complete result. */
+int json_array_items(const char *s, size_t n, struct json_span *items,
+                     size_t capacity, size_t *count)
+{
+    struct json_cursor c = {s, n, 0, 1};
+    size_t used = 0;
+
+    if (!s || !count || !items)
+        return -1;
+    *count = 0;
+    skip_ws(&c);
+    if (c.i >= n || s[c.i++] != '[')
+        return -1;
+    skip_ws(&c);
+    if (c.i < n && s[c.i] != ']') {
+        for (;;) {
+            size_t start = c.i;
+            if (used >= capacity || !parse_value(&c))
+                return -1;
+            items[used++] = (struct json_span){s + start, c.i - start};
+            skip_ws(&c);
+            if (c.i >= n || s[c.i] != ',')
+                break;
+            c.i++;
+            skip_ws(&c);
+        }
+    }
+    if (c.i >= n || s[c.i++] != ']')
+        return -1;
+    skip_ws(&c);
+    if (c.i != n)
+        return -1;
+    *count = used;
+    return 0;
+}
+
 /*
  * The span decoders below reuse the existing value parser over exactly the
  * caller's span, so the accepted escapes, surrogate pairing and integer
@@ -691,7 +728,7 @@ static int span_is_single_value(const char *s, size_t n, size_t from)
     return span_exhausted(&probe);
 }
 
-int json_string_span(const char *s, size_t n, char *out, size_t z)
+static int string_span(const char *s, size_t n, char *out, size_t z, int multiline)
 {
     struct json_cursor c;
 
@@ -699,7 +736,17 @@ int json_string_span(const char *s, size_t n, char *out, size_t z)
         return -1;
     if (!span_is_single_value(s, n, c.i))
         return -1;
-    return json_get_string_at(s + c.i, out, z, 0);
+    return json_get_string_at(s + c.i, out, z, multiline);
+}
+
+int json_string_span(const char *s, size_t n, char *out, size_t z)
+{
+    return string_span(s, n, out, z, 0);
+}
+
+int json_text_span(const char *s, size_t n, char *out, size_t z)
+{
+    return string_span(s, n, out, z, 1);
 }
 
 int json_int_span(const char *s, size_t n, int *out)

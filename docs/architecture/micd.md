@@ -479,8 +479,34 @@ After a 20-second server idle timeout, `session.paused` starts a drain
 window. A resume or new speech cancels the pending close, even while a
 speaker write is blocked. The worker accepts late audio for up to 1.5
 seconds, then discards continuing silence while the remaining playback
-drains. It keeps processing microphone and control events throughout. There is no per-turn
-commit, local speech gate, tool dispatch or WebSocket fallback.
+drains. It keeps processing microphone and control events throughout. There is no
+per-turn commit, local speech gate or WebSocket fallback.
+
+#### Delegated questions
+
+GPT-Live can [delegate to the client](https://developers.openai.com/api/docs/guides/live-delegation?delegation-mode=client).
+A request contains an ID and a position on the Live clock. The Dot
+keeps up to eight turns in the current call. It waits for the question
+to settle, includes only whole recent turns through the latest caller
+speech and drops clipped questions. An outgoing request never includes
+recordings, remote IDs, previous calls or the archive.
+
+A separate thread sends hard questions to `gpt-6.1-terra` through
+`POST /v1/responses` with storage off, no tools and a 6.5 second timeout.
+The same private curl pipes, verified certificates and service credential
+as session setup are used. The key needs Responses write access for
+these questions. A short plain-text answer is sent over the existing
+WebRTC data channel with the original delegation ID. Only
+`session.commentary.append` is allowed from the client.
+
+Each caller delta advances the transcript revision. Agentd drains queued
+corrections before returning an answer, cancels the old HTTP request
+when superseded, and rejects repeated IDs. A fragment arriving late can
+complete a pending request only if it starts before the delegation's
+offset. Fresh speech needs a new delegation. Up to 32 requests can be
+handled in one call. The monitor shows a local request number, model
+start and completion, cancellation, submission, and acknowledgement.
+An acknowledgement confirms receipt by Live. It does not prove playback.
 
 #### Call diagnostics
 

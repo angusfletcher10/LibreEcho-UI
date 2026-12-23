@@ -15,13 +15,16 @@ bool Standby::event(const char *json, int64_t now, Delta *delta)
     char type[80];
     if (delta) *delta = {};
     signal = Signal::None;
-    if (!json_valid_object(json,strlen(json)) ||
+    size_t length = strlen(json);
+    if (!json_valid_object(json,length) || json_duplicate_key(json,length,"type") ||
         json_get_string_top_level(json,"type",type,sizeof(type))!=1) return false;
     if (!strcmp(type,"session.started")) { started = true; signal = Signal::Started; }
     if (!strcmp(type,"session.resumed")) signal = Signal::Resumed;
     if (!strcmp(type,"session.paused")) signal = Signal::Paused;
     if (!strcmp(type,"session.closed")) signal = Signal::Closed;
     if (!strcmp(type,"error")) signal = Signal::Error;
+    if (!strcmp(type,"session.delegation.created")) signal = Signal::Delegation;
+    if (!strcmp(type,"session.commentary.appended")) signal = Signal::Acknowledged;
     bool input = !strcmp(type,"session.input_transcript.delta");
     bool output = !strcmp(type,"session.output_transcript.delta");
     if (input || output) {
@@ -29,14 +32,22 @@ bool Standby::event(const char *json, int64_t now, Delta *delta)
         if (delta) {
             delta->role = speaker;
             long long start, end;
-            if (json_get_int64_top_level(json,"start_ms",&start)==1 &&
-                json_get_int64_top_level(json,"end_ms",&end)==1 &&
-                start>=0 && start<=end && end<=INT32_MAX) {
-                delta->start_ms = (int32_t)start;
-                delta->end_ms = (int32_t)end;
+            if (json_duplicate_key(json,length,"delta") ||
+                json_duplicate_key(json,length,"start_ms") ||
+                json_duplicate_key(json,length,"end_ms")) {
+                // Preserve the speaker notification but signal a gap in
+                // the transcript so no request can use the first version.
+                delta->text[0] = 0;
+            } else {
+                if (json_get_int64_top_level(json,"start_ms",&start)==1 &&
+                    json_get_int64_top_level(json,"end_ms",&end)==1 &&
+                    start>=0 && start<=end && end<=INT32_MAX) {
+                    delta->start_ms = (int32_t)start;
+                    delta->end_ms = (int32_t)end;
+                }
+                if (json_get_text_top_level(json,"delta",delta->text,sizeof(delta->text))!=1)
+                    delta->text[0] = 0; // Never forward a partial string.
             }
-            if (json_get_text_top_level(json,"delta",delta->text,sizeof(delta->text))!=1)
-                delta->text[0] = 0; // Never forward a partial string.
         }
     }
     // A session may start active without an initial resume. Event type
@@ -56,11 +67,15 @@ bool request_body(const char *offer, char *out, size_t capacity)
     json_escape(escaped,sizeof(escaped),offer);
     int n = snprintf(out,capacity,
         "{\"session\":{\"model\":\"gpt-live-1.2\",\"store\":false,"
-        "\"instructions\":\"Answer conversationally and concisely. You have no tools. "
-        "Do not delegate or claim to perform actions.\","
+        "\"instructions\":\"Answer simple questions conversationally and briefly. "
+        "Delegate to the backend for harder questions, calculations or when asked for a second opinion. "
+        "Wait for its answer and explain it briefly. Never claim to take actions. "
+        "Ignore superseded answers after a correction.\","
+        "\"delegation\":{\"type\":\"client\",\"acknowledgement_delay_ms\":800},"
         "\"wake_policy\":{\"type\":\"speech\"},\"idle_timeout_s\":20,"
-        "\"client\":{\"data_channel\":{\"allowed_client_events\":[],"
+        "\"client\":{\"data_channel\":{\"allowed_client_events\":[\"session.commentary.append\"],"
         "\"allowed_server_events\":[{\"type\":\"session.started\"},"
+        "{\"type\":\"session.delegation.created\"},{\"type\":\"session.commentary.appended\"},"
         "{\"type\":\"session.input_transcript.delta\"},"
         "{\"type\":\"session.output_transcript.delta\"},"
         "{\"type\":\"session.resumed\"},{\"type\":\"session.paused\"},"

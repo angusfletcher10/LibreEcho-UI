@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,14 +16,57 @@
 #define STATUS_PREFIX "__LE_HTTP_STATUS__:"
 #define HTTP_LINE_MAX 32768
 
-static int write_all(int fd, const void *buffer, size_t size)
+struct request_limit {
+    le_llm_http_cancel_fn cancelled;
+    void *context;
+    int64_t deadline;
+};
+
+static int64_t now_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0)
+        return -1;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int stopped(const struct request_limit *limit)
+{
+    int64_t now = now_ms();
+    return now < 0 || now >= limit->deadline || limit->cancelled(limit->context);
+}
+
+/* A blocked stdin or a subprocess which closes stdout early must not
+ * serialize the next turn behind an abandoned request. */
+static int wait_pipe(int fd, short events, const struct request_limit *limit)
+{
+    struct pollfd wait = {fd, events, 0};
+
+    if (!limit->cancelled)
+        return 0;
+    while (!stopped(limit)) {
+        int ready = poll(&wait, 1, 35);
+        if (ready > 0)
+            return 0;
+        if (ready < 0 && errno != EINTR)
+            break;
+    }
+    return -1;
+}
+
+static int write_all(int fd, const void *buffer, size_t size,
+                     const struct request_limit *limit)
 {
     const unsigned char *position = buffer;
 
+    if (limit->cancelled && fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
+        return -1;
     while (size) {
-        ssize_t count = write(fd, position, size);
-
-        if (count < 0 && errno == EINTR)
+        ssize_t count;
+        if (wait_pipe(fd, POLLOUT, limit) < 0)
+            return -1;
+        count = write(fd, position, size);
+        if (count < 0 && (errno == EINTR || errno == EAGAIN))
             continue;
         if (count <= 0)
             return -1;
@@ -201,6 +245,7 @@ static int read_output(int fd,
                        const struct le_llm_http_request *request,
                        le_llm_http_event_fn event_fn,
                        void *event_context,
+                       const struct request_limit *limit,
                        struct le_llm_http_response *response)
 {
     char input[4096];
@@ -208,8 +253,12 @@ static int read_output(int fd,
     size_t used = 0;
 
     for (;;) {
-        ssize_t count = read(fd, input, sizeof(input));
+        ssize_t count;
         size_t offset = 0;
+
+        if (wait_pipe(fd, POLLIN, limit) < 0)
+            return -1;
+        count = read(fd, input, sizeof(input));
 
         if (count < 0 && errno == EINTR)
             continue;
@@ -241,11 +290,11 @@ static int read_output(int fd,
     return 0;
 }
 
-int le_llm_http_execute(const char *curl_path,
-                        const struct le_llm_http_request *request,
-                        le_llm_http_event_fn event_fn,
-                        void *event_context,
-                        struct le_llm_http_response *response)
+static int execute(const char *curl_path,
+                   const struct le_llm_http_request *request,
+                   le_llm_http_event_fn event_fn, void *event_context,
+                   le_llm_http_cancel_fn cancelled,
+                   struct le_llm_http_response *response)
 {
     char config[LE_LLM_TOKEN_MAX + 2048];
     int config_pipe[2] = {-1, -1};
@@ -254,8 +303,12 @@ int le_llm_http_execute(const char *curl_path,
     pid_t child = -1;
     int child_status = 0;
     int result = -1;
+    struct request_limit limit = {cancelled, event_context, 0};
 
+    if (cancelled && request)
+        limit.deadline = now_ms() + (request->timeout_ms ? request->timeout_ms : 45000U);
     if (!curl_path || !curl_path[0] || !request || !response ||
+        (cancelled && cancelled(event_context)) ||
         build_config(request, config, sizeof(config)) < 0 ||
         pipe(config_pipe) < 0 || pipe(body_pipe) < 0 ||
         pipe(output_pipe) < 0)
@@ -300,25 +353,35 @@ int le_llm_http_execute(const char *curl_path,
     output_pipe[1] = -1;
     /* curl needs EOF on --config before it starts draining stdin. An SDP
      * offer can exceed the capacity of the body pipe. */
-    if (write_all(config_pipe[1], config, strlen(config)) < 0)
+    if (write_all(config_pipe[1], config, strlen(config), &limit) < 0)
         goto cleanup;
     close(config_pipe[1]);
     config_pipe[1] = -1;
-    if (write_all(body_pipe[1], request->body, strlen(request->body)) < 0)
+    if (write_all(body_pipe[1], request->body, strlen(request->body), &limit) < 0)
         goto cleanup;
     close(body_pipe[1]);
     body_pipe[1] = -1;
     if (read_output(output_pipe[0], request, event_fn, event_context,
-                    response) < 0)
+                    &limit, response) < 0)
         goto cleanup;
     close(output_pipe[0]);
     output_pipe[0] = -1;
     if (request->accept_sse && response->body[0] && event_fn &&
         event_fn(event_context, response->body) != 0)
         goto cleanup;
-    while (waitpid(child, &child_status, 0) < 0) {
-        if (errno != EINTR)
+    for (;;) {
+        pid_t state = waitpid(child, &child_status, cancelled ? WNOHANG : 0);
+        if (state == child)
+            break;
+        if (state < 0 && errno != EINTR) {
+            if (errno == ECHILD)
+                child = -1;
             goto cleanup;
+        }
+        if (cancelled && stopped(&limit))
+            goto cleanup;
+        if (!state)
+            (void)poll(NULL, 0, 2);
     }
     child = -1;
     if (!WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0 ||
@@ -334,10 +397,29 @@ cleanup:
     if (output_pipe[0] >= 0) close(output_pipe[0]);
     if (output_pipe[1] >= 0) close(output_pipe[1]);
     if (child > 0) {
-        kill(child, SIGTERM);
+        kill(child, cancelled ? SIGKILL : SIGTERM);
         while (waitpid(child, NULL, 0) < 0 && errno == EINTR)
             ;
     }
     memset(config, 0, sizeof(config));
     return result;
+}
+
+int le_llm_http_execute(const char *curl_path,
+                        const struct le_llm_http_request *request,
+                        le_llm_http_event_fn event_fn,
+                        void *event_context,
+                        struct le_llm_http_response *response)
+{
+    return execute(curl_path, request, event_fn, event_context, NULL, response);
+}
+
+int le_llm_http_post_cancelable(const char *curl_path,
+                                const struct le_llm_http_request *request,
+                                le_llm_http_cancel_fn cancelled, void *context,
+                                struct le_llm_http_response *response)
+{
+    if (!request || request->accept_sse || strcmp(request->method, "POST"))
+        return -1;
+    return execute(curl_path, request, NULL, context, cancelled, response);
 }

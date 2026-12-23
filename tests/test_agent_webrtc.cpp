@@ -114,6 +114,14 @@ static void packet_timing()
     opus_decoder_destroy(call.decoder);
 }
 
+bool live::post(Task &task, Endpoint endpoint, const char *body, char *out, size_t capacity)
+{
+    assert(endpoint==Endpoint::Responses && !task.curl && !strcmp(task.id,"item_peer"));
+    assert(strstr(body,"red red") && !strstr(body,"item_peer"));
+    int n = snprintf(out,capacity,R"({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Blue."}]}]})");
+    return n>0 && (size_t)n<capacity;
+}
+
 bool live::exchange(const char *, const char *offer, char *answer)
 {
     assert(strstr(offer,"opus/48000/2") && strstr(offer,"a=sendrecv"));
@@ -340,9 +348,11 @@ struct BlockedCall {
             if (n==(ssize_t)sizeof(Notice)) {
                 Notice e;
                 memcpy(&e,packet,sizeof(e));
-                const Signal sequence[] = {Signal::Started,Signal::Resumed,Signal::Paused,
+                const Signal sequence[] = {Signal::Started,Signal::Resumed,Signal::Delegation,
+                    Signal::ModelStarted,Signal::ModelFinished,Signal::Submitted,Signal::Paused,
                     Signal::Resumed,Signal::Paused,Signal::Resumed,Signal::Paused};
-                assert(e.tag=='E' && !e.dropped && notices<7);
+                assert(e.tag=='E' && !e.dropped && notices<11);
+                if (notices>=2 && notices<6) assert(e.value==1);
                 assert(e.type==sequence[notices++]);
                 continue;
             }
@@ -391,6 +401,19 @@ static void *resume_call(void *arg)
     emit("{\"type\":\"session.resumed\"}");
     emit(R"({"type":"session.input_transcript.delta","delta":"red","start_ms":0,"end_ms":80})");
     emit(R"({"type":"session.input_transcript.delta","delta":" red","start_ms":80,"end_ms":110})");
+    emit(R"({"type":"session.delegation.created","offset_ms":160,"delegation":{"id":"item_peer","type":"delegation","target":"client"}})");
+    // The speaker is still blocked. A result must cross the real data
+    // channel and remain associated with the original delegation.
+    char answer[1024]{};
+    for (int i=0;i<400;++i) {
+        int size = sizeof(answer);
+        int result = rtcReceiveMessage(remote,answer,&size);
+        if (result==RTC_ERR_NOT_AVAIL) { poll(nullptr,0,5); continue; }
+        assert(!result && size<0);
+        break;
+    }
+    assert(strstr(answer,"session.commentary.append") && strstr(answer,"\"content\":\"Blue.\""));
+    assert(strstr(answer,"\"delegation_id\":\"item_peer\""));
     emit("{\"type\":\"session.paused\"}");
     emit("{\"type\":\"session.resumed\"}");
     emit(R"({"type":"session.output_transcript.delta","delta":"Blue.","start_ms":120,"end_ms":240})",true);
@@ -478,7 +501,7 @@ int main(int argc,char **argv)
     assert(call.bus.stalls>0 && !call.bus.write_errors);
     test.collect();
     const Media &report = test.report;
-    assert(test.notices==7 && !report.events_dropped);
+    assert(test.notices==11 && !report.events_dropped);
     assert(test.fragments==3 && report.tag=='M' && report.dropped==1);
     assert(report.sent==BATCH+1 && report.received==5 && !report.lost);
     fprintf(stderr,"startup: %u ms prepared, %u ms delivered, %u ms from track open (including grant wait)\n",

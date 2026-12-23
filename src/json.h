@@ -18,6 +18,9 @@ int json_get_text_top_level(const char*,const char*,char*,size_t);
 struct json_member { const char *name; size_t name_len; const char *value; size_t value_len; };
 int json_object_members(const char*,size_t,struct json_member*,size_t,size_t*);
 /* Decode exactly the bytes of one value span; -1 for a wrong type or shape. */
+struct json_span { const char *value; size_t len; };
+int json_array_items(const char*,size_t,struct json_span*,size_t,size_t*);
+int json_text_span(const char*,size_t,char*,size_t);
 int json_string_span(const char*,size_t,char*,size_t);
 int json_int_span(const char*,size_t,int*);
 int json_bool_span(const char*,size_t,int*);

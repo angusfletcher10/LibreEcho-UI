@@ -35,7 +35,9 @@ static_assert(sizeof(Delta)==1024);
 // Fixed, content-free markers. Only these codes can cross from the
 // network worker into diagnostics. Never forward arbitrary event payloads.
 enum class Signal : uint32_t {
-    None, Started, Resumed, Paused, Closed, Error
+    None, Started, Resumed, Paused, Closed, Error,
+    Delegation, Superseded, Duplicate, Rejected, Submitted, SubmitFailed,
+    ModelStarted, ModelFinished, ModelFailed, Acknowledged
 };
 struct Notice {
     uint32_t tag = 'E';
