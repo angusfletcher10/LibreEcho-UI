@@ -410,8 +410,13 @@ using `POST /v1/live/sessions`, model `gpt-live-1.2` and `store: false`.
 The capture queue holds at most six seconds including history. If setup
 exceeds this limit the agent discards the call. After setup it sends
 20 ms Opus frames at a target 48 kbit/s, including silence, with 960 RTP
-ticks per packet. The sender catches up at up to twice real time while
-at least 100 ms remains buffered, then follows capture. The parent retries
+ticks per packet. The parent polls the worker socket alongside microphone
+and wake events. Once the encrypted audio track opens, the parent hands
+off every complete buffered frame in one nonblocking batch where possible.
+The worker encodes immediately and services incoming packets and events
+between outgoing frames. It preserves the original sample clock and keeps
+partial frames for the next capture hop. The event channel may open later.
+Steady-state sending follows capture. The parent retries
 partial or temporarily blocked sends for up to 500 ms per frame while
 continuing to handle mute and Action.
 
@@ -422,16 +427,19 @@ worker uses [Opus repair or concealment](https://opus-codec.org/docs/opus_api-1.
 for up to 60 ms of missing audio on the [RTP clock](https://www.rfc-editor.org/rfc/rfc7587.html).
 A timestamp gap alone does not count as loss.
 
-A separate playback thread primes the cold speaker with up to 80 ms
-of silence during negotiation. The Dot can drain 2048 stereo frames
-(about 43 ms) per read. The writer stays open through handoff. During
+A separate playback thread primes the cold speaker with up to 140 ms
+of silence during negotiation. The Dot can drain multiple 2048-frame
+periods (about 43 ms each) in quick succession while starting up.
+The writer stays open through handoff. During
 priming only, the worker keeps one packet of decoded digital silence
 (within one least significant bit of zero) in addition to the FIFO.
 All audio after that plays normally, including quiet speech and pauses.
 If the bus stalls, the worker keeps reading the microphone and retains
 the newest 320 ms of pending playback. `primed_ms` counts redundant
 startup silence. `skipped_ms` counts actual playback queue overflow.
-`fifo_ms` samples the bytes still in the kernel pipe after a write.
+`fifo_ms` reports pipe depth after the last write. `low_ms` and
+`fifo_empty` sample the depth before writes. An empty pipe can still
+have data in the renderer and amplifier buffers.
 The first write timestamp measures handoff to the bus. Physical playback
 can occur later.
 
@@ -457,6 +465,14 @@ They include the local capture clock, trigger and emission samples, setup
 and queue timings, speaker changes, media counters and stop reason.
 The file has no words, audio, credentials or remote IDs. Worker telemetry
 is sampled every 250 ms and may lag an abrupt stop by one sample interval.
+
+Worker timers start at the media process. `offer_ms` and `exchange_ms` are
+durations for local preparation and HTTPS respectively. `track_ms` and
+`events_ms` mark when the media track and event channel opened. The
+parent's `ready_ms` includes worker launch. `batch_ms` reports the audio
+sent before the worker first ran out of whole buffered frames.
+`batch_send_ms` is the elapsed time to send that audio. The longest
+observed pause between incoming packets is `longest_gap_ms`.
 
 `conversation_transcript` reads a separate RAM-only store for four calls,
 each limited to 1536 fragments or 60 KiB of encoded rows. Request

@@ -38,6 +38,7 @@ class Playback {
     int head = 0, count = 0;
     int peak = 0;
     uint32_t skipped = 0, stalls = 0, primed = 0, fifo_ms = 0;
+    uint32_t fifo_empty = 0, low_ms = UINT32_MAX;
     int64_t first_write = 0;
     bool closing = false, writing = false, started = false;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -45,9 +46,9 @@ class Playback {
     pthread_t thread{};
     le_live_audio_out *bus = nullptr;
 
-    // The Dot drains ~43 ms at a time. A cold 20 or 40 ms queue can run
-    // dry on every amplifier start. Keep 80 ms in the FIFO, replenishing
-    // 10 ms chunks faster than real time after each burst.
+    // The Dot can pull two 2048-frame periods back to back at startup.
+    // A short read can power the amplifier down for ~1.5 s. Prime three
+    // periods plus a little scheduling margin in atomic 10 ms writes.
     void warm() {
         struct stat st{};
         if (stat(bus->path,&st) || !S_ISFIFO(st.st_mode)) return;
@@ -61,7 +62,7 @@ class Playback {
             if (done) break;
             int queued = 0;
             if (ioctl(fd,FIONREAD,&queued)) break;
-            if (queued<=7*(int)sizeof(silence) &&
+            if (queued<=13*(int)sizeof(silence) &&
                 write(fd,silence,sizeof(silence))<0 && errno!=EAGAIN && errno!=EINTR) break;
 #ifdef __APPLE__
             // Darwin reports zero queued bytes on a FIFO writer.
@@ -88,11 +89,18 @@ class Playback {
             writing = n>0;
             pthread_mutex_unlock(&lock);
             if (!n) return;
+            int prior = -1;
+            if (bus->opened) (void)ioctl(bus->fd,FIONREAD,&prior);
             int rc = le_live_audio_out_write(bus,pcm,n,OUTPUT_RATE);
             int bytes = 0;
             if (bus->opened) (void)ioctl(bus->fd,FIONREAD,&bytes);
             pthread_mutex_lock(&lock);
             stalls = bus->stalls;
+            if (prior>=0) {
+                uint32_t depth = (uint32_t)prior/(4*CLOCK_RATE/1000);
+                if (depth<low_ms) low_ms = depth;
+                if (!prior) ++fifo_empty;
+            }
             if (bytes>=0) fifo_ms = (uint32_t)bytes/(4*CLOCK_RATE/1000);
             if (!rc && !first_write) first_write = ring_now();
             pthread_mutex_unlock(&lock);
@@ -143,6 +151,8 @@ public:
         media.skipped_ms = skipped/(OUTPUT_RATE/1000);
         media.primed_ms = primed/(OUTPUT_RATE/1000);
         media.fifo_ms = fifo_ms;
+        media.fifo_empty = fifo_empty;
+        media.low_ms = low_ms==UINT32_MAX ? 0 : low_ms;
         media.stalls = stalls;
         if (first_write) media.first_play_ms = (int32_t)(first_write-origin);
         pthread_mutex_unlock(&lock);
@@ -181,7 +191,7 @@ struct Call {
     le_live_audio_out bus{};
     Playback output;
     Standby state{};
-    int64_t playback_until = 0, next_send = 0;
+    int64_t playback_until = 0, ready_at = 0;
     int16_t mic[FRAME]{};
     size_t used = 0;
     bool received = false;
@@ -257,8 +267,12 @@ bool Call::connect_peer(const char *curl_path)
     int64_t deadline = ring_now()+1500;
     while (!gathered && !failed && ring_now()<deadline) poll(nullptr,0,5);
     static char offer[SDP_SIZE], answer[SDP_SIZE];
-    return gathered && !failed && rtcGetLocalDescription(pc,offer,sizeof(offer))>0 &&
-        exchange(curl_path,offer,answer) && rtcSetRemoteDescription(pc,answer,"answer")==0;
+    if (!gathered || failed || rtcGetLocalDescription(pc,offer,sizeof(offer))<=0) return false;
+    int64_t offered = ring_now();
+    media.offer_ms = (int32_t)(offered-origin);
+    if (!exchange(curl_path,offer,answer)) return false;
+    media.exchange_ms = (int32_t)(ring_now()-offered);
+    return rtcSetRemoteDescription(pc,answer,"answer")==0;
 }
 
 bool Call::control()
@@ -316,8 +330,14 @@ bool Call::transmit()
     if (bytes<=0 || rtcSetTrackRtpTimestamp(track,timestamp)<0 ||
         rtcSendMessage(track,reinterpret_cast<char *>(packet),bytes)<0) return false;
     timestamp += CLOCK_RATE/50;
-    next_send = ring_now()+MIN_SEND_MS;
     ++media.sent;
+    if (!media.batch_ms) {
+        int remaining = 0;
+        if (ioctl(0,FIONREAD,&remaining) || remaining<(int)sizeof(mic)) {
+            media.batch_ms = media.sent*20;
+            media.batch_send_ms = (uint32_t)(ring_now()-ready_at);
+        }
+    }
     return true;
 }
 
@@ -405,6 +425,8 @@ bool Call::receive(const unsigned char *p, int size, int64_t now)
             return true;
         }
         if (seq==expected && queued) ++media.reordered;
+        if (now-arrival>media.longest_gap_ms)
+            media.longest_gap_ms = (uint32_t)(now-arrival);
         double gap = (now-arrival)-(int32_t)(rtp-stamp)/48.;
         if (fabs(gap)<2000) jitter += (fabs(gap)-jitter)/16;
         media.jitter_ms = (uint32_t)round(jitter);
@@ -486,7 +508,11 @@ bool Call::stream()
         report(ring_now());
         // Standby needs microphone audio to wake. Only application commands
         // would need to wait for session.started.
-        if (!ready && rtcIsOpen(channel) && rtcIsOpen(track)) {
+        if (media.events_ms<0 && rtcIsOpen(channel))
+            media.events_ms = (int32_t)(ring_now()-origin);
+        if (!ready && rtcIsOpen(track)) {
+            ready_at = ring_now();
+            media.track_ms = (int32_t)(ready_at-origin);
             if (send(0,"R",1,0)!=1) return false;
             ready = true;
             state.first_deadline = ring_now()+20000;
@@ -497,11 +523,10 @@ bool Call::stream()
             // queued audio or is blocked in a write to the speaker FIFO.
             if (finished(ring_now())) return true;
         }
-        // A delayed worker can find several frames already in the Unix
-        // socket. Pace the wire too, without blocking control or playback.
-        int64_t wait = next_send-ring_now();
-        pollfd input{0,(short)(ready && wait<=0 ? POLLIN : 0),0};
-        int rc = poll(&input,1,wait>0 && wait<5 ? (int)wait : 5);
+        // POLLIN returns immediately throughout a batch. Still service
+        // control and downlink between every 20 ms Opus packet.
+        pollfd input{0,(short)(ready ? POLLIN : 0),0};
+        int rc = poll(&input,1,5);
         if (rc<0 && errno==EINTR) continue;
         if (rc<0 || (input.revents&(POLLHUP|POLLERR|POLLNVAL))) return false;
         if ((input.revents&POLLIN) && !transmit()) return false;

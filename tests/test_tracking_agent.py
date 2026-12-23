@@ -333,13 +333,11 @@ assert os.getpgrp() == os.getpid()
 sock = socket.socket(fileno=0)
 sock.settimeout(2)
 time.sleep(.12)
-before = time.monotonic()
 sock.sendall(b'R')
-# Catch up the queued pre-roll in paced 20 ms frames, even after a
-# delayed ready signal. Allow for the sender's integer millisecond clock.
-audio = sock.makefile('rb').read(4*640)
-assert len(audio)==4*640 and any(audio[:640])
-assert time.monotonic()-before >= .028
+# At least 100 ms of pre-roll is already available when the peer opens.
+# A single read must see the contiguous batch, including the first word.
+audio = sock.recv(5*640)
+assert len(audio)==5*640 and any(audio[:640])
 reports = socket.socket(fileno=int(os.environ['LE_AGENT_REPORTS']))
 reports.settimeout(1)
 for i, text in enumerate([' private text\\n💬', ' red', ' red']+['"'*900]*4):

@@ -137,8 +137,8 @@ static bool save_conversation()
 }
 
 /* One disposable transport per wake. Only the parent touches the capture
- * and wake sockets. Keep the beginning intact through signalling, then
- * send paced 20 ms frames, catching up gradually rather than bursting. */
+ * and wake sockets. Keep the beginning intact through signalling. Drain
+ * queued whole frames immediately, then follow the capture clock. */
 class Uplink {
     static constexpr size_t CAP = live::START_MS*16;
     int16_t *queue = nullptr;
@@ -151,6 +151,7 @@ class Uplink {
     size_t sent_bytes = 0;
 public:
     Conversation info;
+    int socket_fd() const { return fd; }
 
     void collect(int elapsed) {
         if (reports<0) return;
@@ -282,11 +283,16 @@ public:
             } else return "transport-error";
         }
         if (!next) return now-started>=live::START_MS ? "connect-timeout" : nullptr;
-        if (now>=next && count>=live::FRAME) {
+        if (count>=live::FRAME && (now>=next || (!blocked_since && count>=2*live::FRAME))) {
             constexpr size_t bytes = live::FRAME*sizeof(int16_t);
             static_assert(CAP%live::FRAME==0);
+            // A single nonblocking write normally hands off the entire
+            // pre-roll and setup queue. Never cross the ring boundary or
+            // end a batch with part of a frame. A short write resumes at
+            // the exact byte on the next event loop pass.
+            size_t frames = (count<CAP-head ? count : CAP-head)/live::FRAME;
             const auto *frame = reinterpret_cast<const char *>(queue+head);
-            ssize_t written = send(fd,frame+sent_bytes,bytes-sent_bytes,0);
+            ssize_t written = send(fd,frame+sent_bytes,frames*bytes-sent_bytes,0);
             const int error = written<0 ? errno : 0;
             if (written>0) sent_bytes += (size_t)written;
             if (sent_bytes<bytes) {
@@ -300,15 +306,18 @@ public:
                 next = now+5;
                 return nullptr;
             }
-            sent_bytes = 0;
+            const size_t complete = sent_bytes/bytes;
+            sent_bytes %= bytes;
             blocked_since = 0;
-            info.sent += 20;
-            memset(queue+head,0,bytes);
-            head = (head+live::FRAME)%CAP;
-            count -= live::FRAME;
-            // Recover signalling latency at up to 2x, then return to the
-            // capture clock. Never burst a backlog or discard a wake word.
-            next = now+(count>=1600 ? live::MIN_SEND_MS : 15);
+            info.sent += (int)complete*20;
+            memset(queue+head,0,complete*bytes);
+            head = (head+complete*live::FRAME)%CAP;
+            count -= complete*live::FRAME;
+            // Rebase wall time after a batch, never the RTP timestamp.
+            // The partial tail is the start of the next live frame.
+            if (count>=live::FRAME) next = now;
+            else if (complete>1 || now-next>20) next = now+20-(int)(count/16);
+            else next += 20;
         }
         return nullptr;
     }
@@ -328,6 +337,7 @@ public:
     Session &operator=(const Session &) = delete;
 
     int stream() const { return fd; }
+    int worker() const { return uplink.socket_fd(); }
     int timeout() const { return uplink.timeout(); }
     int wake(const char *line);
     void poll_audio(short events);
@@ -509,16 +519,21 @@ int le_agent_conversation(char *out, size_t size)
     const Conversation c = latest;
     pthread_mutex_unlock(&snapshot_lock);
     const auto &m = c.media;
-    char media[768] = "null";
+    char media[1024] = "null";
     if (c.measured) {
         int used = snprintf(media,sizeof(media),
             "{\"sent\":%u,\"received\":%u,\"lost\":%u,\"late\":%u,\"reordered\":%u,"
             "\"concealed_ms\":%u,\"jitter_ms\":%u,\"queued_ms\":%u,\"peak_ms\":%u,"
             "\"skipped_ms\":%u,\"stalls\":%u,\"primed_ms\":%u,\"fifo_ms\":%u,"
+            "\"fifo_empty\":%u,\"low_ms\":%u,\"longest_gap_ms\":%u,"
+            "\"offer_ms\":%d,\"exchange_ms\":%d,\"track_ms\":%d,\"events_ms\":%d,"
+            "\"batch_ms\":%u,\"batch_send_ms\":%u,"
             "\"mic_peak\":%u,\"mic_rms\":%u,"
             "\"limited\":%u,\"first_packet_ms\":%d,\"first_play_ms\":%d}",
             m.sent,m.received,m.lost,m.late,m.reordered,m.concealed_ms,m.jitter_ms,
-            m.queued_ms,m.peak_ms,m.skipped_ms,m.stalls,m.primed_ms,m.fifo_ms,m.mic_peak,m.mic_rms,
+            m.queued_ms,m.peak_ms,m.skipped_ms,m.stalls,m.primed_ms,m.fifo_ms,
+            m.fifo_empty,m.low_ms,m.longest_gap_ms,m.offer_ms,m.exchange_ms,m.track_ms,m.events_ms,
+            m.batch_ms,m.batch_send_ms,m.mic_peak,m.mic_rms,
             m.limited,m.first_packet_ms,m.first_play_ms);
         if (used<=0 || (size_t)used>=sizeof(media)) return -1;
     }
@@ -584,8 +599,10 @@ void le_agent_session(int events, const char *tracking, const char *led,
     if (fcntl(events,F_SETFL,O_NONBLOCK)) return;
     puts("idle");
     while (le_voice_session_running(pipeline)) {
-        pollfd fds[] = {{events,POLLIN,0},{session.stream(),POLLIN,0}};
-        int rc = poll(fds,2,session.timeout());
+        // Wake immediately on the media-ready byte, even between ALSA bursts.
+        pollfd fds[] = {{events,POLLIN,0},{session.stream(),POLLIN,0},
+                        {session.worker(),POLLIN,0}};
+        int rc = poll(fds,3,session.timeout());
         if (rc<0 && errno==EINTR) continue;
         if (rc<0 || (fds[0].revents & (POLLHUP|POLLERR|POLLNVAL))) return;
         session.poll_audio(fds[1].revents);

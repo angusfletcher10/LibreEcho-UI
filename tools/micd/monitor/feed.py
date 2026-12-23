@@ -61,8 +61,9 @@ def conversation(row):
                 not (-1 if k.startswith('first_') else 0) <= media[k] < 2**32 for k in MEDIA):
             raise ValueError('Invalid media counters')
         result['media'] = {k: media[k] for k in MEDIA}
-        for key in ('primed_ms', 'fifo_ms'):
-            if key in media and type(media[key]) is int and 0 <= media[key] < 2**32:
+        for key in ('primed_ms', 'fifo_ms', 'low_ms', 'fifo_empty', 'longest_gap_ms',
+                    'offer_ms', 'exchange_ms', 'track_ms', 'events_ms', 'batch_ms', 'batch_send_ms'):
+            if key in media and type(media[key]) is int and -1 <= media[key] < 2**32:
                 result['media'][key] = media[key]
     return result
 

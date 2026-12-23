@@ -138,20 +138,7 @@ bool live::exchange(const char *, const char *offer, char *answer)
             if (packets) assert(stamp-previous==960);
             previous = stamp;
             assert(rtcSendMessage(track,data,size)>=0);
-            if (++packets==1) {
-                emit("{\"type\":\"session.started\"}");
-                emit("{\"type\":\"session.resumed\"}");
-                emit(R"({"type":"session.input_transcript.delta","delta":"red","start_ms":0,"end_ms":80})");
-                emit(R"({"type":"session.input_transcript.delta","delta":" red","start_ms":80,"end_ms":110})");
-            }
-            if (packets==2) {
-                emit("{\"type\":\"session.paused\"}");
-                emit("{\"type\":\"session.resumed\"}");
-            }
-            if (packets==4) {
-                emit(R"({"type":"session.output_transcript.delta","delta":"Blue.","start_ms":120,"end_ms":240})",true);
-                emit("{\"type\":\"session.paused\"}",true);
-            }
+            ++packets;
         });
     });
     assert(!rtcSetRemoteDescription(peer,offer,"offer"));
@@ -174,13 +161,13 @@ static void stalled_speaker(const char *path)
     pollfd ready{fd,POLLIN,0};
     assert(poll(&ready,1,500)==1);
     poll(nullptr,0,60);
-    char warmup[80*192+1];
+    char warmup[140*192+1];
     ssize_t bytes = read(fd,warmup,sizeof(warmup));
-    assert(bytes>0 && bytes<=80*192);
+    assert(bytes>0 && bytes<=140*192);
 #ifdef __linux__
     // A blocked reader with enough room for a full warmup must have
-    // enough data to survive a Dot engine read (2048 stereo frames).
-    if (fcntl(fd,F_GETPIPE_SZ)>=80*192) assert(bytes>=60*192);
+    // enough data to survive consecutive Dot engine reads.
+    if (fcntl(fd,F_GETPIPE_SZ)>=140*192) assert(bytes>=2*2048*4);
 #endif
     for (int i=0;i<bytes;++i) assert(!warmup[i]);
     // Hold a full bus through two seconds' worth of incoming audio.
@@ -230,13 +217,24 @@ static void *resume_call(void *arg)
     char status[3];
     assert(read(test.socket,status,1)==1 && status[0]=='R');
     int16_t audio[4*FRAME]{};
-    // A silent first frame must arrive too. Preload a burst as if the
-    // worker had been descheduled with a full microphone socket.
+    // Simulate a ready-time backlog. Every frame must arrive, including
+    // silence, with consecutive timestamps and no extra live-clock waits.
     for (int i=FRAME;i<4*FRAME;i++) audio[i] = i%32<16 ? 3000 : -3000;
-    int64_t start = ring_now();
     assert(write(test.socket,audio,sizeof(audio))==(ssize_t)sizeof(audio));
+    // The SRTP track can carry the entire batch before the event channel
+    // has opened. Wait on the test driver, never in the peer's callback.
+    for (int i=0;i<400 && (packets<4 || remote<0 || !rtcIsOpen(remote));++i)
+        poll(nullptr,0,5);
+    assert(packets==4 && remote>=0 && rtcIsOpen(remote));
+    emit("{\"type\":\"session.started\"}");
+    emit("{\"type\":\"session.resumed\"}");
+    emit(R"({"type":"session.input_transcript.delta","delta":"red","start_ms":0,"end_ms":80})");
+    emit(R"({"type":"session.input_transcript.delta","delta":" red","start_ms":80,"end_ms":110})");
+    emit("{\"type\":\"session.paused\"}");
+    emit("{\"type\":\"session.resumed\"}");
+    emit(R"({"type":"session.output_transcript.delta","delta":"Blue.","start_ms":120,"end_ms":240})",true);
+    emit("{\"type\":\"session.paused\"}",true);
     assert(recv(test.socket,status,2,MSG_WAITALL)==2 && !memcmp(status,"UA",2));
-    assert(ring_now()-start>=30);
     // The peer paused on packet four. Hold the FIFO past the normal 300 ms
     // standby grace period, then speak again before the speaker can drain.
     poll(nullptr,0,550);
@@ -320,6 +318,8 @@ int main(int argc,char **argv)
     }
     assert(fragments==3 && report.tag=='M' && report.dropped==1);
     assert(report.sent==5 && report.received==5 && !report.lost);
+    assert(report.batch_ms==80 && report.track_ms>=0 && report.events_ms>=0);
+    assert(report.offer_ms>=0 && report.exchange_ms>=0 && report.first_packet_ms>=report.track_ms);
     assert(report.mic_peak==3000 && report.mic_rms>0 && report.stalls);
     assert(report.first_packet_ms>=0 && report.first_play_ms>report.first_packet_ms);
     close(reports[0]);
