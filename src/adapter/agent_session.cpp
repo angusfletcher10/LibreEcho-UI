@@ -105,6 +105,16 @@ static const char *event_name(live::Signal code)
     case Signal::Paused: return "session.paused";
     case Signal::Closed: return "session.closed";
     case Signal::Error: return "error";
+    case Signal::Acknowledged: return "delegation.acknowledged";
+    case Signal::Delegation: return "delegation.created";
+    case Signal::Superseded: return "delegation.superseded";
+    case Signal::Duplicate: return "delegation.duplicate";
+    case Signal::Rejected: return "delegation.rejected";
+    case Signal::Submitted: return "delegation.submitted";
+    case Signal::SubmitFailed: return "delegation.send_failed";
+    case Signal::ModelStarted: return "model.started";
+    case Signal::ModelFinished: return "model.completed";
+    case Signal::ModelFailed: return "model.failed";
     default: return nullptr;
     }
 }

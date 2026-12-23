@@ -48,7 +48,9 @@ int main(int argc, char **argv)
     assert(json_valid_object(request,strlen(request)));
     assert(json_get_text(request,"sdp",sdp,sizeof(sdp))==1 && !strcmp(sdp,offer));
     assert(strstr(request,"\"idle_timeout_s\":20") && strstr(request,"\"type\":\"speech\""));
-    assert(!strstr(request,"delegation") && !strstr(request,"\"tools\""));
+    assert(strstr(request,"\"delegation\":{\"type\":\"client\"") && !strstr(request,"\"tools\""));
+    assert(strstr(request,"\"allowed_client_events\":[\"session.commentary.append\"]"));
+    assert(strstr(request,"session.delegation.created"));
     assert(strstr(request,"session.input_transcript.delta"));
     assert(strstr(request,"session.output_transcript.delta"));
     auto parse = [&](const char *body) { return read_answer(body,strlen(body),sdp); };

@@ -12,6 +12,13 @@ struct le_llm_http_response {
     char body[LE_LLM_BODY_MAX];
 };
 
+/* A cancelled request terminates and reaps its own curl process. */
+typedef int (*le_llm_http_cancel_fn)(void *context);
+int le_llm_http_post_cancelable(const char *curl_path,
+                                const struct le_llm_http_request *request,
+                                le_llm_http_cancel_fn cancelled, void *context,
+                                struct le_llm_http_response *response);
+
 int le_llm_http_execute(const char *curl_path,
                         const struct le_llm_http_request *request,
                         le_llm_http_event_fn event_fn,

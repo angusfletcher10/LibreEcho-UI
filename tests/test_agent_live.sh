@@ -9,6 +9,11 @@ c++ -D_DARWIN_C_SOURCE -std=c++17 -Wall -Wextra -Werror -Isrc -Isrc/adapter test
     "$work/json.o" "$work/http.o" -o "$work/check"
 (cd "$work" && ./check)
 c++ -D_DARWIN_C_SOURCE -std=c++17 -Wall -Wextra -Werror -Isrc -Isrc/adapter \
+    '-DLE_AGENT_KEY="fixture.key"' tests/test_agent_delegate.cpp \
+    src/adapter/agent_live.cpp src/adapter/agent_delegate.cpp src/adapter/agent_signaling.cpp \
+    "$work/json.o" "$work/http.o" -pthread -o "$work/delegate"
+(cd "$work" && ./delegate)
+c++ -D_DARWIN_C_SOURCE -std=c++17 -Wall -Wextra -Werror -Isrc -Isrc/adapter \
     '-DLE_AGENT_CONVERSATIONS="./timeline"' tests/test_agent_archive.cpp \
     src/adapter/agent_archive.cpp -o "$work/archive"
 (cd "$work" && ./archive)

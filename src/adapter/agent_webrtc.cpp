@@ -1,6 +1,7 @@
 /* One call per process. fd 0 is the private, full-duplex agentd socket.
  * Keep libdatachannel callbacks independent of the capture and audio buses. */
 #include "agent_live.h"
+#include "agent_delegate.h"
 #include "tracking/ring.h"
 extern "C" {
 #include "live_audio_out.h"
@@ -313,6 +314,7 @@ struct Call {
     le_live_audio_out bus{};
     Playback output;
     Standby state{};
+    Delegate delegate;
     int64_t playback_until = 0, ready_at = 0;
     int16_t mic[FRAME]{};
     size_t used = 0;
@@ -429,7 +431,11 @@ bool Call::control()
     for (int i=0;i<16;i++) {
         int size = sizeof(event);
         int rc = rtcReceiveMessage(channel,event,&size);
-        if (rc==RTC_ERR_NOT_AVAIL) return true;
+        if (rc==RTC_ERR_NOT_AVAIL) {
+            // Drain every queued correction before accepting a result.
+            if (state.started && !state.paused) delegate.advance(ring_now());
+            return true;
+        }
         // Text sizes include the NUL and are negative. Also accept JSON
         // sent as a binary message, which carries no terminator.
         if (rc || size<-(int)sizeof(event) || size>EVENT_MAX) return false;
@@ -437,8 +443,11 @@ bool Call::control()
         if (!length || memchr(event,0,(size_t)length)) return false;
         event[length] = 0;
         Delta delta;
-        bool open = state.event(event,ring_now(),&delta);
-        notice(state.signal);
+        int64_t now = ring_now();
+        bool open = state.event(event,now,&delta);
+        if (state.signal!=Signal::Delegation && state.signal!=Signal::Acknowledged) notice(state.signal);
+        if (state.started && (!state.paused || state.signal!=Signal::Delegation))
+            delegate.ingest(event,state.signal,delta,now);
         if (!open) return false;
         if (reports>=0 && delta.role) {
             delta.dropped = media.dropped;
@@ -645,7 +654,14 @@ bool Call::run(const char *path, const char *curl_path)
     decoder = opus_decoder_create(OUTPUT_RATE,1,&error);
     if (!encoder || !decoder || opus_encoder_ctl(encoder,OPUS_SET_BITRATE(48000)) ||
         !output.start(&bus)) return false;
+    delegate.init(curl_path,this,[](void *self,Signal code,int value) {
+        static_cast<Call *>(self)->notice(code,value);
+    },[](void *self,const char *message) {
+        int id = static_cast<Call *>(self)->channel;
+        return rtcIsOpen(id) && rtcSendMessage(id,message,-1)>=0;
+    });
     bool idle = connect_peer(curl_path) && stream();
+    delegate.cancel();
     output.stop(idle);
     report(ring_now(),true);
     return idle && !failed && send(0,"I",1,0)==1;
