@@ -1,4 +1,5 @@
 #include "agent_live.h"
+#include "agent_reply.h"
 extern "C" {
 #include "json.h"
 }
@@ -37,9 +38,44 @@ static int mock_curl(int argc, char **argv)
     return 0;
 }
 
+static void reply_dynamics()
+{
+    ReplyDynamics reply;
+    int16_t pcm[960]{};
+    reply.process(pcm,960);
+    for (auto s : pcm) assert(!s);
+    auto tone = [&](int hz,int amplitude) {
+        double energy = 0;
+        for (int block=0;block<30;++block) {
+            for (int i=0;i<960;++i)
+                pcm[i] = (int16_t)(amplitude*std::sin(6.28318530718*hz*(block*960+i)/48000));
+            reply.process(pcm,960);
+            for (auto s : pcm) {
+                assert(std::abs((int)s)<=26000);
+                if (block>=25) energy += (double)s*s;
+            }
+        }
+        return std::sqrt(2*energy/(5*960))/amplitude;
+    };
+    assert(tone(50,3000)<0.3);
+    assert(tone(1000,3000)>1.95);
+    double loud = tone(1000,20000);
+    assert(loud>1.2 && loud<1.32);
+    assert(tone(1000,3000)>1.95); // fully recovers after loud speech
+    // Abrupt peaks on either side of a short packet boundary.
+    for (int i=0;i<960;++i) pcm[i] = i%2 ? INT16_MAX : INT16_MIN;
+    reply.process(pcm,1);
+    reply.process(pcm+1,959);
+    for (auto s : pcm) assert(std::abs((int)s)<=26000);
+    memset(pcm,0,sizeof(pcm));
+    reply.process(pcm,960);
+    for (int i=900;i<960;++i) assert(!pcm[i]);
+}
+
 int main(int argc, char **argv)
 {
     if (argc>1) return mock_curl(argc,argv);
+    reply_dynamics();
     alarm(10);
     const char *offer = "v=0\r\na=sendrecv\r\n";
     char request[2048], sdp[SDP_SIZE];

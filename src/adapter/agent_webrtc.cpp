@@ -1,6 +1,7 @@
 /* One call per process. fd 0 is the private, full-duplex agentd socket.
  * Keep libdatachannel callbacks independent of the capture and audio buses. */
 #include "agent_live.h"
+#include "agent_reply.h"
 #include "agent_delegate.h"
 #include "tracking/ring.h"
 extern "C" {
@@ -164,6 +165,8 @@ class Playback {
 
     void write_loop() {
         warm();
+        static_assert(BLOCK==ReplyDynamics::BLOCK && OUTPUT_RATE==ReplyDynamics::RATE);
+        ReplyDynamics reply;
         int16_t pcm[BLOCK];
         unsigned repair = 0;
         int previous = -1;
@@ -196,6 +199,7 @@ class Playback {
                 pthread_mutex_unlock(&lock);
                 continue;
             }
+            reply.process(pcm,n);
             uint64_t before = bus->frames_written;
             int rc = le_live_audio_out_write(bus,pcm,n,OUTPUT_RATE);
             int bytes = -1;

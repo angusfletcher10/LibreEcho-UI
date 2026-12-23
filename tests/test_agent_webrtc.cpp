@@ -290,12 +290,15 @@ static void stalled_speaker(const char *path)
     assert(output.drained());
     int64_t begin = ring_now();
     for (int i=0;i<100;++i) {
-        for (auto &sample : pcm) sample = i==99 ? 3000 : -3000;
+        // The final marker must survive the speech high pass. End a
+        // 1 kHz tone on its positive peak instead of sending DC.
+        for (int j=0;j<OUTPUT_RATE/50;++j)
+            pcm[j] = i==99 ? (int16_t)(3000*cos((j+1)*6.28318530718/48)) : -3000;
         output.push(pcm,OUTPUT_RATE/50);
     }
     assert(ring_now()-begin<500);
     int16_t last = 0;
-    while (last<2500 && ring_now()-begin<1500) {
+    while (last<5000 && ring_now()-begin<1500) {
         ssize_t n = read(fd,pcm,sizeof(pcm));
         if (n>0) last = pcm[n/2-1];
         else poll(&ready,1,10);
@@ -316,7 +319,7 @@ static void stalled_speaker(const char *path)
     }
 #endif
     output.stop(true);
-    assert(last>=2500 && !bus.write_errors);
+    assert(last>=5000 && !bus.write_errors);
     output.snapshot(stats,0);
     assert(stats.skipped_ms>0 && stats.peak_ms==320 && !stats.queued_ms);
     // At most 16 queued frames plus one already being written.
