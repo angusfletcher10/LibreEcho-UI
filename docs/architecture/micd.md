@@ -373,7 +373,12 @@ The capture queue holds at most six seconds including history. If setup
 exceeds this limit the agent discards the call. After setup it sends
 20 ms Opus frames, including silence, with 960 RTP ticks per packet.
 Returned Opus is decoded to 24 kHz mono and resampled onto the existing
-48 kHz stereo `audiod` system bus.
+48 kHz stereo `audiod` system bus. A separate playback thread warms the
+speaker with silence during negotiation, keeping at most 20 ms queued
+until the first audio packet. If the bus stalls, the worker keeps reading
+the microphone and retains the newest 320 ms of pending playback. The
+parent retries partial or temporarily blocked sends for up to 500 ms per
+frame while continuing to handle mute and Action.
 
 The `oai-events` channel receives lifecycle and transcript delta events. GPT-Live's
 [speech standby](https://developers.openai.com/api/docs/guides/live-conversations#managing-idle-sessions)
@@ -381,8 +386,10 @@ handles turn-taking. Allow 20 seconds for the first resume or input or
 output transcript delta. An active call can begin without a resume event.
 Only the event type is used. The worker does not log or save transcript text.
 After a 20-second server idle timeout, `session.paused` starts a drain
-window. A resume or new speech cancels the pending close. Drain uses received
-audio duration, capped at 1.5 seconds in case silent RTP continues. There is no per-turn
+window. A resume or new speech cancels the pending close, even while a
+speaker write is blocked. The worker accepts late audio for up to 1.5
+seconds, then discards continuing silence while the remaining playback
+drains. It keeps processing microphone and control events throughout. There is no per-turn
 commit, local speech gate, tool dispatch or WebSocket fallback.
 
 Keep a single raw device key in `/data/libreecho/agentd/openai.key`

@@ -51,9 +51,35 @@ def feedback(server, name):
 
 def build(root):
     flags = ['CFLAGS=-O2 -D_DARWIN_C_SOURCE -Dst_mtim=st_mtimespec'] if sys.platform == 'darwin' else []
+    # Force a short first microphone write, then two retryable errors.
+    # Verify that the rest of that same frame follows byte for byte.
+    (root/'short_send.h').write_text("""
+#include <sys/socket.h>
+#include <errno.h>
+#include <assert.h>
+#include <string.h>
+static inline ssize_t test_send(int fd, const void *p, size_t n, int flags) {
+    static int step;
+    static char frame[640];
+    if (!step && n == sizeof(frame)) {
+        memcpy(frame,p,n);
+        ++step;
+        return send(fd,p,13,flags);
+    }
+    if (step >= 1 && step <= 3 && n >= sizeof(frame)-13) {
+        assert(n == sizeof(frame)-13 && !memcmp(p,frame+13,n));
+        if (step++ < 3) {
+            errno = step == 2 ? EAGAIN : EINTR;
+            return -1;
+        }
+    }
+    return send(fd,p,n,flags);
+}
+#define send test_send
+""")
     subprocess.run(['make', '-j4', f'BUILD={root}', f'TRACKING_CPPFLAGS=-DPATH_ROOT=\\"{root}\\"',
                     f'CXXFLAGS=-DLE_AGENT_KEY=\\"{root}/key\\" -DLE_AGENT_RTC=\\"{root}/rtc\\" '
-                    f'-DLE_AGENT_CONVERSATIONS=\\"{root}/conversations.jsonl\\"',
+                    f'-DLE_AGENT_CONVERSATIONS=\\"{root}/conversations.jsonl\\" -include {root}/short_send.h',
                     *flags, 'tracking-micd', f'{root}/libreecho-agentd'], check=True, timeout=90)
     # Replace only the ONNX classifier. Real detector still requires sustained
     # audio, multiple supporting scores and the normal arbitration interval.
@@ -282,7 +308,7 @@ sock = socket.socket(fileno=0)
 sock.settimeout(2)
 time.sleep(.12)
 sock.sendall(b'R')
-audio = sock.recv(640, socket.MSG_WAITALL)
+audio = sock.makefile('rb').read(640)
 assert len(audio)==640 and any(audio)
 sock.sendall(b'UA')
 (root/'started').write_text(str(os.getpid()))

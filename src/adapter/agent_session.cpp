@@ -88,7 +88,8 @@ class Uplink {
     size_t head = 0, count = 0;
     int fd = -1;
     pid_t pid = -1;
-    int64_t next = 0;
+    int64_t next = 0, blocked_since = 0;
+    size_t sent_bytes = 0;
 public:
     Conversation info;
 
@@ -184,11 +185,23 @@ public:
         if (now>=next && count>=live::FRAME) {
             constexpr size_t bytes = live::FRAME*sizeof(int16_t);
             static_assert(CAP%live::FRAME==0);
-            ssize_t written = send(fd,queue+head,bytes,0);
-            if (written!=(ssize_t)bytes) {
-                info.write_error = written<0 ? errno : 0;
-                return "transport-stalled";
+            const auto *frame = reinterpret_cast<const char *>(queue+head);
+            ssize_t written = send(fd,frame+sent_bytes,bytes-sent_bytes,0);
+            const int error = written<0 ? errno : 0;
+            if (written>0) sent_bytes += (size_t)written;
+            if (sent_bytes<bytes) {
+                if (!blocked_since) blocked_since = now;
+                if ((written<0 && error!=EAGAIN && error!=EWOULDBLOCK && error!=EINTR) ||
+                    now-blocked_since>=500) {
+                    info.write_error = error;
+                    return "transport-stalled";
+                }
+                // Keep polling Action/mute and capture while the socket drains.
+                next = now+5;
+                return nullptr;
             }
+            sent_bytes = 0;
+            blocked_since = 0;
             info.sent += 20;
             memset(queue+head,0,bytes);
             head = (head+live::FRAME)%CAP;
