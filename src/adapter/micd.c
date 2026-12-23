@@ -61,6 +61,7 @@ static volatile sig_atomic_t running = 1;
 struct beam_view {
     volatile unsigned int seq;
     volatile int running;
+    volatile int aec;
     unsigned int beam_count;
     int azimuth_deg[LE_BEAM_MAX_BEAMS];
     float power[LE_BEAM_MAX_BEAMS];
@@ -214,6 +215,7 @@ static void beam_view_stop(void)
     beam_view->seq++;
     __sync_synchronize();
     beam_view->running = 0;
+    beam_view->aec = 0;
     __sync_synchronize();
     beam_view->seq++;
 }
@@ -814,7 +816,7 @@ static int format_status(char *buffer, size_t size,
         "\"beams\":%d,\"fft\":%d,\"hop\":%d,"
         "\"beam_design\":\"superdirective, white-noise gain >= -3 dB\","
         "\"highpass_hz\":80,\"vad\":\"native-energy-baseline\","
-        "\"aec\":false,\"beamforming\":true,\"wake_word\":false}}",
+        "\"aec\":%s,\"beamforming\":true,\"wake_word\":false}}",
         available ? "true" : "false",
         capture_active ? "true" : "false",
         capture_active ? "\"raw-stream\"" : "null",
@@ -824,7 +826,8 @@ static int format_status(char *buffer, size_t size,
         miccal_source(config->idme_dir, config->dt_idme_dir),
         count, count == MIC_LOGICAL_CHANNELS ? "true" : "false",
         mics, le_mic_mix_name(current_mix_mode()), current_mix_lane(),
-        LE_BEAM_DEFAULT_BEAMS, LE_BEAM_FFT, LE_BEAM_HOP);
+        LE_BEAM_DEFAULT_BEAMS, LE_BEAM_FFT, LE_BEAM_HOP,
+        capture_active && beam_view && beam_view->aec ? "true" : "false");
     return n < 0 || (size_t)n >= size ? -1 : n;
 }
 
@@ -1002,9 +1005,10 @@ int mic_tracking_prepare(void)
     return mono_init();
 }
 
-void mic_tracking_samples(const uint8_t *raw, size_t frames, int16_t *mono)
+void mic_tracking_samples(const uint8_t *pcm, size_t frames, int16_t *mono, int aec)
 {
-    mono_process(raw, frames, mono);
+    beam_view->aec = aec;
+    mono_process(pcm, frames, mono);
 }
 
 void mic_tracking_stop(void)

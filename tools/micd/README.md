@@ -271,6 +271,12 @@ standard mono output. The hybrid listener independently selects a tracked
 speaker. Hardware mute, software mute or unreadable privacy state stops
 capture and discards history.
 
+The daemon runs acoustic echo cancellation (AEC) on all seven microphones
+before tracking, using the rendered speaker mix. Check `pipeline.aec` in
+micd status during playback. A missing reference leaves capture running
+without cancellation. See the [signal path](../../docs/architecture/micd.md#what-micd-does-every-16-ms)
+and run `python3 -B tests/test_mic_tracking.py` for the synthetic echo test.
+
 With `--libreecho /run/libreecho/wakeword.sock`, the listener provides v1
 `status`, `listen`, `subscribe` and `stream_audio`. The private `subscribe_trace`
 command sends a JSON line per 80 ms block with the active policy, sample
@@ -292,8 +298,6 @@ the listener.
 
 ### Stock features missing from the hybrid listener
 
-- **Acoustic echo cancellation (AEC).** Audio playing through the Dot's
-  own speaker can trigger a false wake.
 - **Wake-word selection and sensitivity.** The listener detects only
   “Alexa” at a fixed threshold. The stock settings have no effect.
 - **Nearest-device arbitration.** If several Dots hear the same wake
@@ -304,9 +308,15 @@ the listener.
 ### Build the daemon profile
 
 From the LibreEcho-UI root, run `make tracking ORT_INCLUDE=/path/to/include`
-with the ONNX Runtime C headers. On macOS add
+with the ONNX Runtime C headers and SpeexDSP development files.
+Set `SPEEX_PREFIX` for a local static SpeexDSP installation or
+`ARM_SPEEX_PREFIX` for a target build. On macOS add
 `TRACKING_CPPFLAGS=-Dst_mtim=st_mtimespec` for the Linux timestamp field
 in the LED adapter. This builds four host binaries under `build/tracking/`.
+For the Dot, build the ARM SpeexDSP library and the tracking-micd target
+with `CFLAGS="-O3 -ffast-math -fno-finite-math-only"`. Check that the
+16 kHz capture clock keeps up with playback under load. The filters lose
+alignment if tinycap overruns its 160 ms buffer.
 The regular image and install targets continue to use the stock services.
 Use `make tracking-micd` or `make tracking-ringd` to build either component
 without the ONNX headers. The wake binary loads the runtime at launch.
@@ -385,8 +395,8 @@ flowchart LR
 - **Interference** is tracked even before wake. Each beam uses loaded
   minimum-variance weights for the other active directions and limits noise
   amplification. A soft mask compares the measured wavefront against each
-  direction per frequency bin. There is no semantic TV classifier or playback
-  echo cancellation. A TV saying the word can win.
+  direction per frequency bin. A separate TV is absent from the speaker
+  reference, so it can still trigger a wake.
 - **Offline template matching** compares 18 spectral bands against an isolated word with dynamic
   time warping. The default similarity threshold is 0.82 with a 0.035 margin
   over the runner-up. Adjust with `--threshold`. This is an acoustic template

@@ -1,6 +1,7 @@
 """Exercise the two micd sockets with a paced, single-owner fake capture."""
 import contextlib
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -68,6 +69,117 @@ def audio_status(root, muted):
             thread.join(2)
 
 
+def check_echo(root, mic, tracker, muted):
+    """Drive the real render socket and tinycap pipe on the same sample clock."""
+    import numpy as np
+
+    reference = root / 'run/libreecho-audio/aec-reference.sock'
+    reference.parent.mkdir()
+    # Simulate a previous listener stopping without unlinking its socket.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as stale:
+        stale.bind(str(reference))
+    # Drive one hop at a time. The receiver publishes the preceding hop,
+    # so no timing assumptions about the host scheduler are necessary.
+    with socket.socket(socket.AF_UNIX) as feed, socket.socket(
+            socket.AF_UNIX, socket.SOCK_DGRAM) as render:
+        feed.settimeout(3)
+        feed.bind(str(root / 'feed'))
+        feed.listen(1)
+        render.settimeout(1)
+        with contextlib.ExitStack() as stack:
+            stream = stack.enter_context(request(tracker, 'subscribe_detector'))
+            pipe = stack.enter_context(feed.accept()[0])
+            pipe.settimeout(2)
+            capture, = struct.unpack('<Q', stream.read(8))
+            rng = np.random.default_rng(42)
+            hops, n = 440, 256
+            speaker = rng.integers(-12000, 12000, size=(hops, n), dtype='<i2')
+            # A playback clock restart moves the direct path from 32 to
+            # 176 ms, outside the adaptive tail. Include a later reflection.
+            raw = np.zeros((hops, n, 9, 3), dtype=np.uint8)
+            lanes = raw[:, :, :7, 1:].view('<i2').reshape(hops*n, 7)
+            for lane in range(7):
+                for first, end, lag in ((0, 180, 2), (180, hops, 11)):
+                    source = speaker[first:end].ravel()
+                    for delay, scale in ((lag*n+lane, 2), ((lag+3)*n+lane, 4)):
+                        lanes[first*n+delay:end*n, lane] = source[:-delay] // scale
+            # Independent near-end voice harmonics during playback.
+            t = np.arange(32*n) * (2*np.pi*185/16000)
+            near = (4000*np.sin(t) + 1800*np.sin(2*t)).astype('<i2')
+            lanes[400*n:432*n] += near[:, None]
+            center = []
+            # 10 ms render periods and 16 ms capture hops have different
+            # boundaries. Deliver a complete period whenever one is due.
+            playback = speaker.ravel().repeat(3)
+            sent = sequence = 0
+            live = []
+            for i, block in enumerate(raw):
+                now = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+                # After the double-talk window, exercise idle, stale, missing
+                # and malformed packets before resuming with a sequence gap.
+                if i == 180:
+                    sequence += 1
+                if i == 437:
+                    render.sendto(b'bad', str(reference))
+                if i == 438:
+                    sequence += 2
+                    sent = i*n*3
+                while sent < (i+1)*n*3 and (i < 436 or i == 438):
+                    frames = 480 if i < 430 else n*3
+                    payload = playback[sent:sent+frames].tobytes()
+                    stamp = now - (500_000_000 if i == 435 else 0)
+                    header = struct.pack('<IHHIIHHIQQ', 0x5241454c, 1, 40, sequence,
+                                         48000, 1, frames, int(i != 433), sent, stamp)
+                    render.sendto(header + payload, str(reference))
+                    sent += frames
+                    sequence += 1
+                pipe.sendall(block.tobytes())
+                if not i:
+                    continue
+                packet = stream.read(3128)
+                assert struct.unpack_from('<Q', packet)[0] == (i-1)*n
+                center.append(np.frombuffer(packet, '<i2', n, 56))
+                if i == 438:
+                    assert not call(mic, 'status')['pipeline']['aec']
+                if i == 350:
+                    # Verify the agent's steered connection across the handoff
+                    # from eight preroll hops to the live following beam.
+                    turn = stack.enter_context(request(tracker, 'subscribe_turn',
+                                               capture_id=capture, first=(i-8)*n, azimuth=90))
+                    steered = np.frombuffer(turn.read(8*2*n), '<i2').astype(float)
+                    assert np.mean(steered**2) < 300**2
+                if i >= 352:
+                    live.append(np.frombuffer(turn.read(2*n), '<i2'))
+                if i == 399:
+                    assert call(mic, 'status')['pipeline']['aec']
+                    first = 390*n
+                    with request(tracker, 'get_history', samples=n, end=first+n) as history:
+                        assert history.read() == raw[390].tobytes()
+                    with request(tracker, 'subscribe_turn', capture_id=capture,
+                                 first=first, button=True) as button:
+                        assert button.read(2*n) == center[390].tobytes()
+                    assert np.mean(np.concatenate(live).astype(float)**2) < 300**2
+            clean = np.concatenate(center).astype(float)
+            echo = lanes[:, 6].astype(float) / 2  # Factory calibration.
+            early = slice(115*n, 178*n)
+            assert np.mean(clean[early]**2) < .12*np.mean(echo[early]**2)
+            window = slice(320*n, 399*n)
+            db = 10*math.log10(np.sum(echo[window]**2) / max(1, np.sum(clean[window]**2)))
+            assert db > 12, db
+            # Suppressing the entire mic during playback would fail this check.
+            assert np.corrcoef(clean[400*n:432*n], near)[0, 1] > .7
+            assert np.mean(np.concatenate(live[55:75]).astype(float)**2) > 300**2
+            for i in (433, 435, 437):
+                assert np.max(np.abs(center[i]-echo[i*n:i*n+n])) <= .5
+            assert call(mic, 'status')['pipeline']['aec']  # Hop 438 recovered.
+            muted.set()
+            pipe.sendall(raw[0].tobytes())
+            assert stream.read(1) == b''
+        wait_for(lambda: not reference.exists())
+        muted.clear()
+    print(f'tracking speaker echo suppressed by {db:.1f} dB, near-end signal preserved')
+
+
 def exercise(root):
     mic = root / 'mic.sock'
     tracker = root / 'ears.sock'
@@ -83,8 +195,15 @@ def exercise(root):
     fake = root / 'tinycap'
     fake.write_text("""#!/usr/bin/env python3
 from pathlib import Path
-import os, time
+import os, socket, time
 base = Path(__file__).parent
+if (base / 'feed').is_socket() and not (base / 'echo-done').exists():
+    (base / 'echo-done').touch()
+    with socket.socket(socket.AF_UNIX) as feed:
+        feed.connect(str(base / 'feed'))
+        while data := feed.recv(6912):
+            os.write(1, data)
+    raise SystemExit
 with (base / 'opens').open('a') as f:
     f.write('x')
 block = (base / 'block').read_bytes()
@@ -131,13 +250,20 @@ for _ in range(500):
             wait_for(lambda: not call(mic, 'beams')['running'])
             assert not call(mic, 'status')['capture']['active']
             muted.clear()
-            with request(mic, 'stream_raw', channel=6) as raw:
+            check_echo(root, mic, tracker, muted)
+            reference = root / 'run/libreecho-audio/aec-reference.sock'
+            with contextlib.ExitStack() as stack:
+                owner = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+                owner.bind(str(reference))
+                raw = stack.enter_context(request(mic, 'stream_raw', channel=6))
                 assert json.loads(raw.readline())['data']['channels'] == 9
                 assert raw.read(len(block)) == block
                 assert (root / 'opens').read_text() == 'xx'
                 latch.write_text('1\n')
                 assert len(raw.read(524288)) < 524288
             wait_for(lambda: not call(mic, 'beams')['running'])
+            # A coexisting listener retains its reference socket through mute.
+            assert reference.is_socket()
             with request(tracker, 'subscribe_raw') as blocked:
                 assert blocked.read(1) == b''
             assert (root / 'opens').read_text() == 'xx'

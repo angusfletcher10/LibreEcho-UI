@@ -10,11 +10,13 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 struct reference_packet {
     struct le_voice_reference_header header;
-    int16_t samples[LE_VOICE_REFERENCE_MAX_PACKET_FRAMES];
+    /* An oversized datagram must never truncate to a valid packet. */
+    int16_t samples[LE_VOICE_REFERENCE_MAX_PACKET_FRAMES + 1U];
 };
 
 typedef char le_voice_reference_header_size_must_be_40[
@@ -102,8 +104,8 @@ static int process_packet(struct le_voice_reference *reference,
     return 0;
 }
 
-int le_voice_reference_open(struct le_voice_reference *reference,
-                            const char *socket_path)
+static int open_reference(struct le_voice_reference *reference,
+                          const char *socket_path, int exclusive)
 {
     struct sockaddr_un address;
     SpeexResamplerState *resampler;
@@ -111,18 +113,20 @@ int le_voice_reference_open(struct le_voice_reference *reference,
     int receive_buffer = 131072;
     int flags;
     size_t path_length;
+    socklen_t address_size;
+    struct stat node;
 
     if (!reference || !socket_path)
         return -1;
     path_length = strlen(socket_path);
     if (path_length == 0 ||
-        path_length >= sizeof(reference->socket_path)) {
+        path_length >= sizeof(reference->socket_path) ||
+        path_length >= sizeof(address.sun_path)) {
         errno = ENAMETOOLONG;
         return -1;
     }
     memset(reference, 0, sizeof(*reference));
     reference->fd = -1;
-    strcpy(reference->socket_path, socket_path);
     resampler = speex_resampler_init(
         1, LE_VOICE_REFERENCE_INPUT_RATE,
         LE_VOICE_REFERENCE_OUTPUT_RATE, 3, &resampler_error);
@@ -144,17 +148,58 @@ int le_voice_reference_open(struct le_voice_reference *reference,
 
     memset(&address, 0, sizeof(address));
     address.sun_family = AF_UNIX;
-    strcpy(address.sun_path, socket_path);
-    unlink(socket_path);
-    if (bind(reference->fd, (struct sockaddr *)&address,
-             (socklen_t)(offsetof(struct sockaddr_un, sun_path) +
-                         path_length + 1U)) < 0)
+    memcpy(address.sun_path, socket_path, path_length + 1);
+    address_size = (socklen_t)(offsetof(struct sockaddr_un, sun_path) +
+                               path_length + 1U);
+    if (!exclusive)
+        unlink(socket_path);
+    if (bind(reference->fd, (struct sockaddr *)&address, address_size) < 0) {
+        /* An unclean exit can leave a socket behind. Only reclaim a
+         * refused datagram endpoint, never a live listener or a file. */
+        struct stat check;
+        if (!exclusive || errno != EADDRINUSE ||
+            lstat(socket_path, &node) < 0 || !S_ISSOCK(node.st_mode) ||
+            connect(reference->fd, (struct sockaddr *)&address, address_size) == 0 ||
+            errno != ECONNREFUSED || lstat(socket_path, &check) < 0 ||
+            check.st_dev != node.st_dev || check.st_ino != node.st_ino ||
+            unlink(socket_path) < 0 ||
+            bind(reference->fd, (struct sockaddr *)&address, address_size) < 0)
+            goto fail;
+    }
+    if (lstat(socket_path, &node) < 0)
         goto fail;
+    reference->socket_dev = node.st_dev;
+    reference->socket_ino = node.st_ino;
+    memcpy(reference->socket_path, socket_path, path_length + 1);
     return 0;
 
 fail:
     le_voice_reference_close(reference);
     return -1;
+}
+
+int le_voice_reference_open(struct le_voice_reference *reference,
+                            const char *socket_path)
+{
+    return open_reference(reference, socket_path, 0);
+}
+
+int le_voice_reference_open_exclusive(struct le_voice_reference *reference,
+                                      const char *socket_path)
+{
+    return open_reference(reference, socket_path, 1);
+}
+
+int le_voice_reference_receive(struct le_voice_reference *reference)
+{
+    struct reference_packet packet;
+    ssize_t n;
+    if (!reference || reference->fd < 0)
+        return -1;
+    n = recv(reference->fd, &packet, sizeof(packet), MSG_DONTWAIT);
+    if (n < 0)
+        return errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
+    return process_packet(reference, &packet, (size_t)n) == 0 ? 1 : -2;
 }
 
 int le_voice_reference_fd(const struct le_voice_reference *reference)
@@ -169,19 +214,14 @@ int le_voice_reference_drain(struct le_voice_reference *reference)
     if (!reference || reference->fd < 0)
         return -1;
     for (;;) {
-        struct reference_packet packet;
-        ssize_t received = recv(reference->fd, &packet, sizeof(packet),
-                                MSG_DONTWAIT);
-
-        if (received < 0 && errno == EINTR)
+        int rc = le_voice_reference_receive(reference);
+        if (rc == -2 || (rc == -1 && errno == EINTR))
             continue;
-        if (received < 0 &&
-            (errno == EAGAIN || errno == EWOULDBLOCK))
-            break;
-        if (received < 0)
+        if (rc < 0)
             return -1;
-        if (process_packet(reference, &packet, (size_t)received) == 0)
-            ++processed;
+        if (rc == 0)
+            break;
+        ++processed;
     }
     return processed;
 }
@@ -233,8 +273,14 @@ void le_voice_reference_close(struct le_voice_reference *reference)
         return;
     if (reference->fd >= 0)
         close(reference->fd);
-    if (reference->socket_path[0] != '\0')
-        unlink(reference->socket_path);
+    if (reference->socket_path[0] != '\0') {
+        struct stat node;
+        if (lstat(reference->socket_path, &node) == 0 &&
+            (uint64_t)node.st_dev == reference->socket_dev &&
+            (uint64_t)node.st_ino == reference->socket_ino)
+            unlink(reference->socket_path);
+        reference->socket_path[0] = '\0';
+    }
     if (reference->resampler)
         speex_resampler_destroy(
             (SpeexResamplerState *)reference->resampler);
