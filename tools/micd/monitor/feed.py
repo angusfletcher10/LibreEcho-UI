@@ -12,6 +12,7 @@ import time
 HOP = 256
 MONO = HOP * 2
 LISTENER = 3128
+MONITOR = 7776
 AGENT = 24 + MONO
 RAW = HOP * 27
 WAKE = '/run/libreecho/wakeword.sock'
@@ -119,6 +120,23 @@ def unpack_listener(block):
     return sample, sources, values[-1], pcm, block[55]
 
 
+def unpack_monitor(block, sources, call):
+    # tracking/stream.cpp Monitor. SNR follows the compact Listener ID list.
+    capture, magic, delay, turn, render, *data = struct.unpack_from('<QIhBB4f4B', block, LISTENER)
+    if (magic != 0x314d454c or not capture or not -1 <= delay <= 4000 or
+            turn > 37 or render > 1 or (turn or render) and not call or
+            (turn == 37) != (call == 37)):
+        raise ValueError('Invalid call audio header')
+    for i, source in enumerate(sources):
+        if not -40 <= data[i] <= 40 or data[4+i] > 1:
+            raise ValueError('Invalid source data')
+        source.update(snr=round(data[i], 1), held=bool(data[4+i]))
+    return dict(capture_id=str(capture), delay=delay,
+                raw=[block[j:j+MONO] for j in range(3168, 6752, MONO)],
+                mic=block[6752:7264] if turn else None,
+                speaker=block[7264:] if render else None)
+
+
 def raw_blocks(buf):
     """Parse stream_sources without scanning binary PCM for newlines."""
     while buf:
@@ -200,22 +218,24 @@ class Align:
                 if len(self.agent) > 24:
                     self.agent.pop(next(iter(self.agent)))
         else:
-            while len(buf) >= LISTENER:
-                block = bytes(buf[:LISTENER])
+            size = MONITOR if name == 'monitor' else LISTENER
+            while len(buf) >= size:
+                block = bytes(buf[:size])
                 frame = unpack_listener(block)
+                monitor = unpack_monitor(block, frame[1], frame[4]) if name == 'monitor' else None
                 if self.last is not None and frame[0] != self.last + HOP:
                     raise ValueError('Capture interrupted')
                 self.last = frame[0]
-                self.listeners.append(frame)
-                del buf[:LISTENER]
+                self.listeners.append((*frame, monitor))
+                del buf[:size]
         if len(buf) > 16384:
             raise ValueError('Unexpected packet length')
 
     def render(self):
         # Leave 48 ms for different USB connection schedules and discovery.
         while len(self.listeners) > 3:
-            sample, sources, _, pcm, call = self.listeners.popleft()
-            _, _, angle, following, _ = self.listeners[0]
+            sample, sources, _, pcm, call, monitor = self.listeners.popleft()
+            _, _, angle, following, next_call, after = self.listeners[0]
             channels = [pcm[0], following[1], *pcm[2:]]
             meta = dict(sample=sample, sources=sources, bearing=angle, wakes=self.wakes)
             if call:
@@ -228,6 +248,23 @@ class Align:
             if sample in self.agent:
                 channels.append(self.agent.pop(sample))
                 meta['agent'] = True
+            if monitor:
+                meta.update(raw=True, capture_id=monitor['capture_id'])
+                channels.extend(monitor['raw'])
+                # The directional turn has one hop of overlap-add latency.
+                # Action uses the centre mic on this hop. Never borrow the
+                # first frame of a later call or substitute a wake stream.
+                mic = monitor['mic'] if call == 37 else None
+                if 0 < call < 37 and 0 < next_call < 37 and after:
+                    mic = after['mic']
+                if mic:
+                    meta['uplink'] = True
+                    channels.append(mic)
+                if monitor['speaker']:
+                    meta.update(speaker=True, aec_delay=monitor['delay'])
+                    channels.append(monitor['speaker'])
+                yield packet(meta, channels)
+                continue
             # stream_sources numbers hops relative to subscription. Establish
             # its offset via identical source PCM or the uncalibrated center.
             for local, items, raw, tracks in self.raw:
@@ -254,9 +291,16 @@ def live(cancelled):
     with ExitStack() as stack:
         sync = Align()
         sockets = {}
-        for key, target, cmd in [('wake', WAKE, 'subscribe'), ('agent', WAKE, 'stream_audio'),
-                                 ('trace', WAKE, 'subscribe_trace'),
-                                 ('raw', path, 'stream_sources'), ('ears', path, 'subscribe_listener')]:
+        streams = [('wake', WAKE, 'subscribe'), ('agent', WAKE, 'stream_audio'),
+                   ('trace', WAKE, 'subscribe_trace')]
+        monitor = open_stream(stack, path, 'subscribe_monitor')
+        if monitor.recv(1, socket.MSG_PEEK):
+            sockets[monitor] = 'monitor'
+        else:
+            # Older micd closes an unknown subscription without sending data.
+            monitor.close()
+            streams += [('raw', path, 'stream_sources'), ('ears', path, 'subscribe_listener')]
+        for key, target, cmd in streams:
             try:
                 sockets[open_stream(stack, target, cmd)] = key
             except OSError:
@@ -271,7 +315,7 @@ def live(cancelled):
                 key = sockets[sock]
                 data = sock.recv(65536)
                 if not data:
-                    if key == 'ears':
+                    if key in ('ears', 'monitor'):
                         raise ConnectionError('Capture stopped')
                     del sockets[sock]
                     sock.close()

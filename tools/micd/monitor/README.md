@@ -187,6 +187,13 @@ conversation-aware `agentd` gets a separate beam through `subscribe_turn`
 on the microphone service. It may differ from the legacy feed. Changing
 the monitor selection affects only your headphones.
 
+- **Call mic** lets you hear the live signal supplied to the agent before
+  encoding. Acoustic wakes use a following beam. Action uses the calibrated
+  center. The tap excludes any preroll sent during setup.
+- **Dot speaker** plays the system mixer reference during a call. It may
+  include other sounds and can lead physical playback by the output queue
+  delay. Missing reference blocks are silent. Both taps require a Dot
+  with `subscribe_monitor` support.
 - **→ Legacy** follows the stream whose 256 samples match the legacy feed
   exactly at the same time. Each 16 ms comparison checks the center and
   every current source. No badge appears for a missing, unmatched, silent
@@ -239,8 +246,10 @@ Disconnecting clears that tab's history. A gap, hardware mute or USB loss
 ends the current stream. The page retries briefly with playback off.
 
 The 16 kHz PCM16 streams share a 256-sample clock. The monitor accounts for
-one extra hop of lookahead in discovery and aligns the raw subscription
-using matching PCM. A missing feed stays unavailable. Raw taps may take
+one extra hop of lookahead in discovery and directional calls. Current
+firmware sends raw lanes and call audio together on that same clock.
+On older firmware the monitor aligns the raw subscription using matching
+PCM. A missing feed stays unavailable. Older raw taps may take
 a moment to align on a quiet device. USB and browser buffering add roughly
 a quarter second of monitoring delay, plus output-device latency.
 

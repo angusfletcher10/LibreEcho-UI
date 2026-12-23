@@ -8,9 +8,12 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
 @contextlib.contextmanager
@@ -69,6 +72,60 @@ def audio_status(root, muted):
             thread.join(2)
 
 
+def check_steering(tracker, stream, pipe, capture, end):
+    """A nearby talker crosses north. A distant one then speaks alone."""
+    import numpy as np
+    from tools.micd import scene
+
+    n = 256
+    rng = np.random.default_rng(11)
+    with request(tracker, 'subscribe_turn', capture_id=capture, first=end-n,
+                 azimuth=350, call=True) as turn:
+        assert len(turn.read(2*n)) == 2*n
+        angles = []
+        for bearing in (10, 85, 150, 0):
+            voice = rng.normal(0, .003 if bearing in (0, 10) else .05, 70*n)
+            raw = scene.pack(scene.project([(voice, bearing)], noise=.0001))
+            for i in range(70):
+                pipe.sendall(raw[i*n*27:(i+1)*n*27])
+                packet = stream.read(3128)
+                if angles:
+                    assert len(turn.read(2*n)) == 2*n
+                assert 1 <= packet[55] <= 36
+                angles.append((packet[55]-1)*10)
+        assert 10 in angles[:70], angles[:70]
+        assert all(min(a, 360-a) <= 40 for a in angles), angles[70:210]
+        assert 0 in angles[-20:], angles[-20:]
+
+
+def check_render_shift(stream, pipe, render, reference):
+    """Playback latency can change without losing a reference packet."""
+    import numpy as np
+
+    n = 256
+    rng = np.random.default_rng(53)
+    speaker = rng.integers(-1500, 1500, size=(360, n), dtype='<i2')
+    clean = []
+    raw = np.zeros((n, 9, 3), dtype=np.uint8)
+    for i, hop in enumerate(speaker):
+        delay = 11 if i < 180 else 2
+        if i >= delay:
+            raw[:, :7, 1:] = (speaker[i-delay]//8).view('u1').reshape(n, 1, 2)
+        header = struct.pack('<IHHIIHHIQQ', 0x5241454c, 1, 40, 2000+i, 48000,
+                             1, n*3, 1, i*n*3, time.clock_gettime_ns(time.CLOCK_MONOTONIC))
+        render.sendto(header + hop.repeat(3).tobytes(), str(reference))
+        pipe.sendall(raw.tobytes())
+        packet = stream.read(3128)
+        clean.append(np.frombuffer(packet, '<i2', n, 56))
+    # One hop of overlap, 1/8 acoustic gain and 1/2 factory gain.
+    for start, lag, minimum in ((37, 11, 5), (130, 11, 10), (310, 2, 10)):
+        mic = speaker[start-lag:start-lag+48].astype(float)/16
+        remaining = np.array(clean[start+1:start+49], dtype=float)
+        db = 10*math.log10(np.sum(mic**2)/max(1, np.sum(remaining**2)))
+        assert db > minimum, (start, lag, db)
+    print(f'tracking recovered from continuous render delay change, {db:.1f} dB')
+
+
 def check_echo(root, mic, tracker, muted):
     """Drive the real render socket and tinycap pipe on the same sample clock."""
     import numpy as np
@@ -102,7 +159,7 @@ def check_echo(root, mic, tracker, muted):
                 for first, end, lag in ((0, 180, 2), (180, hops, 11)):
                     source = speaker[first:end].ravel()
                     for delay, scale in ((lag*n+lane, 2), ((lag+3)*n+lane, 4)):
-                        lanes[first*n+delay:end*n, lane] = source[:-delay] // scale
+                        lanes[first*n+delay:end*n, lane] += source[:-delay] // scale
             # Independent near-end voice harmonics during playback.
             t = np.arange(32*n) * (2*np.pi*185/16000)
             near = (4000*np.sin(t) + 1800*np.sin(2*t)).astype('<i2')
@@ -141,15 +198,37 @@ def check_echo(root, mic, tracker, muted):
                 center.append(np.frombuffer(packet, '<i2', n, 56))
                 if i == 438:
                     assert not call(mic, 'status')['pipeline']['aec']
+                if i == 348:
+                    monitor = stack.enter_context(request(tracker, 'subscribe_monitor'))
+                    # Barrier before feeding another hop.
+                    with request(tracker, 'get_history', samples=n, end=i*n) as history:
+                        assert history.read() == raw[i-1].tobytes()
                 if i == 350:
                     # Verify the agent's steered connection across the handoff
                     # from eight preroll hops to the live following beam.
                     turn = stack.enter_context(request(tracker, 'subscribe_turn',
-                                               capture_id=capture, first=(i-8)*n, azimuth=90))
+                                               capture_id=capture, first=(i-8)*n,
+                                               azimuth=90, call=True))
                     steered = np.frombuffer(turn.read(8*2*n), '<i2').astype(float)
                     assert np.mean(steered**2) < 300**2
                 if i >= 352:
                     live.append(np.frombuffer(turn.read(2*n), '<i2'))
+                if i >= 349:
+                    block = monitor.read(7776)
+                    assert block[:3128] == packet
+                    cid, magic, delay, beam, ref = struct.unpack_from('<QIhBB', block, 3128)
+                    assert (cid, magic) == (capture, 0x314d454c)
+                    assert block[3168:6752] == lanes[(i-1)*n:i*n].T.tobytes()
+                    if i <= 350:
+                        assert not beam and not ref and not any(block[6752:])
+                    if i >= 352:
+                        assert 1 <= beam <= 36
+                        assert block[6752:7264] == live[-1].tobytes()
+                    if i == 399:
+                        assert ref and 9*n < delay < 11*n, (ref, delay)
+                        assert any(block[7264:])
+                    if i == 438:
+                        assert not ref and delay == -1 and not any(block[7264:])
                 if i == 399:
                     assert call(mic, 'status')['pipeline']['aec']
                     first = 390*n
@@ -172,6 +251,10 @@ def check_echo(root, mic, tracker, muted):
             for i in (433, 435, 437):
                 assert np.max(np.abs(center[i]-echo[i*n:i*n+n])) <= .5
             assert call(mic, 'status')['pipeline']['aec']  # Hop 438 recovered.
+            turn.close()
+            monitor.close()
+            check_steering(tracker, stream, pipe, capture, (hops-1)*n)
+            check_render_shift(stream, pipe, render, reference)
             muted.set()
             pipe.sendall(raw[0].tobytes())
             assert stream.read(1) == b''
@@ -223,6 +306,8 @@ for _ in range(500):
         try:
             wait_for(lambda: mic.is_socket() and tracker.is_socket())
             assert not call(mic, 'status')['capture']['active']
+            with request(tracker, 'subscribe_monitor') as idle:
+                assert not idle.read(1)
             assert not (root / 'opens').exists()
             call(mic, 'set_mix', mode='single')
             call(mic, 'set_lane', lane=6)

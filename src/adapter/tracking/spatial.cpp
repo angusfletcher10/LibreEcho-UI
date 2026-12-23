@@ -29,7 +29,7 @@ struct Spatial::State {
     Mic mics[MICS];
     int count;
     uint64_t tick;
-    int locked, fixed;
+    int locked, fixed, candidate, matches;
 };
 
 using State = Spatial::State;
@@ -65,6 +65,7 @@ static void lock(State *s, int angle)
                 for (int a = 0; a < LOOKS; a++) s->band[k].norm[a] = 1.f/s->count;
             }
     s->locked = ((angle+5)/10)%LOOKS;
+    s->matches = 0;
     memset(s->fast, 0, sizeof(s->fast));
 }
 
@@ -243,12 +244,26 @@ static int process(State *s, const uint8_t *raw, int16_t *output,
     }
     for (int a = 0; a < LOOKS; a++) {
         if (s->slow[a] > s->slow[bearing]) bearing = a;
-        int distance = abs(a-s->locked);
-        if (s->locked >= 0 && distance > 3 && distance < LOOKS-3) continue;
         if (s->fast[a] > s->fast[best]) best = a;
     }
-    if (s->fixed) best = s->locked;
-    if (s->locked >= 0) s->locked = best;
+    if (s->locked >= 0) {
+        // A distant talker also wins at the edge of a local search. Moving
+        // to that edge every 16 ms can walk the beam all the way around.
+        // Follow only a nearby peak of the full array, across north too.
+        int distance = abs(best-s->locked);
+        if (s->fixed || best == s->locked || (distance > 3 && distance < LOOKS-3) ||
+            s->fast[best] < 1.01f*s->fast[s->locked]+.5f) {
+            s->matches = 0;
+        } else {
+            if (s->candidate != best) s->matches = 0;
+            s->candidate = best;
+            if (++s->matches >= 3) {
+                s->locked = best;
+                s->matches = 0;
+            }
+        }
+        best = s->locked;
+    }
     synthesis(s, &s->mix, best, output);
     if (shadow) {
         analysis(s, &s->ref, nullptr, shadow);

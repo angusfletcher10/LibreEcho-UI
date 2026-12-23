@@ -88,11 +88,16 @@ Tracking micd listens on `/run/libreecho-audio/aec-reference.sock` for the
 [final speaker mix](../sleep-audio-behaviour.md#aec-reference), including
 assistant replies, media and system sounds. The receiver resamples the mono
 48 kHz feed to 16 kHz. Every 16 ms, seven independent SpeexDSP echo filters
-use the same 256 speaker samples to estimate the echo at each microphone.
+use the same 256 speaker samples in two 8 ms updates. The filter's private
+reference uses 4× gain to improve convergence on quiet replies. If that
+would clip, it falls back to unity for the rest of the playback. This
+leaves speaker volume, microphone gain and the monitor reference unchanged.
 The centre microphone estimates playback delay by correlating its samples
 with up to 250 ms of speaker history. After two consistent matches, micd
-delays the shared reference so each 96 ms filter can model the direct echo
-and reflections. Calibration and spatial processing follow
+delays the shared reference so each 64 ms filter can model the direct echo
+and reflections. It checks again every 256 ms. Two consistent out-of-range
+measurements trigger realignment even if the render sequence has no gaps.
+Calibration and spatial processing follow
 cancellation, so discovery, tracking, live turns and their preroll agree.
 
 Microphone capture never waits for playback. An absent, inactive, stale
@@ -226,6 +231,7 @@ reads too slowly loses its own connection and cannot hold up anyone else.
 |---|---|
 | `subscribe_listener` | One fixed-size packet per hop for `waked` with the centre microphone, discovery beam, each confirmed source, IDs, angles and growth directions. |
 | `subscribe_detector` | A little-endian 64-bit capture ID followed by the same listener packets. |
+| `subscribe_monitor` | Passive lab tap on an existing capture. Includes raw lanes, live call mic and the system speaker reference during calls. |
 | `subscribe_turn(capture_id, first, azimuth)` | Steered history from the specified sample followed by live mono PCM. A button request replaces `azimuth` with `button:true`. |
 | `subscribe_source(id)` | The audio of one source. Ends if that ID goes away, and never switches to another source. |
 | `subscribe_direction(azimuth, follow)` | A beam at a fixed angle, or one that follows nearby speech. |
@@ -236,8 +242,19 @@ reads too slowly loses its own connection and cannot hold up anyone else.
 | `stream_sources` | A combined stream with `source_added` and `source_removed` events, raw audio and each source, with angle, SNR and held state. |
 
 The listener packet is 3128 bytes and carries processed audio only. Raw
-microphone data crosses the socket only on `subscribe_raw`, `stream_sources`
+microphone data crosses the socket only on `subscribe_raw`, `stream_sources`, `subscribe_monitor`
 and an unsteered `get_history`.
+
+The 7776-byte lab packet starts with a listener packet. A 40-byte
+little-endian header contains the 64-bit capture ID, `LEM1` magic, signed
+16-bit reference delay in samples (−1 when unknown), one-byte turn and
+render flags, four float SNRs, four held bytes and four reserved bytes.
+It carries nine PCM16 blocks of 256 samples each. Seven are the physical
+mic lanes. A turn value of 1–36 identifies the directional output for the
+preceding hop, 37 gives the Action input for the current hop and zero
+marks missing audio. Render flag 1 identifies the mix before applying
+the reference delay. Both call blocks are zeroed outside a live call.
+This tap cannot start capture or keep it open.
 
 ## How waked decides someone said "Alexa"
 
@@ -359,7 +376,10 @@ no second agent process or feature switch.
    queues the steered history, then follows the selected bearing. The
    first spatial output overlaps the history by one 16 ms hop, so it
    is discarded. The stream stays directional beyond the old five-second
-   hold. Directional tracking cannot guarantee speaker identity.
+   hold. A new bearing needs a sustained peak within 30° of the current
+   direction across the full search. A loud speaker elsewhere cannot
+   pull the beam around a step at a time by winning a local search.
+   Directional tracking cannot guarantee speaker identity.
 4. The first complete frame triggers two short cyan flashes through
    `ledd` when no directional ring is configured. With `--ring`, the
    listener sets `call_ring` on the wake event. The agent marks its

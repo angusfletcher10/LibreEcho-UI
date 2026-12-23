@@ -27,6 +27,32 @@ def decode(block):
 
 
 class Monitor(unittest.TestCase):
+    def test_call_audio_uses_rendered_beam_and_separate_mixer_clock(self):
+        sync = feed.Align()
+        buf = bytearray()
+        for i, call in enumerate((0, 5, 6, 0, 37, 0, 0, 0)):
+            frame = bytearray(listener(i*256))
+            frame[55] = call
+            header = struct.pack('<QIhBB4f4B4x', 2**57+1, 0x314d454c, 2510, call,
+                                 int(bool(call)), 7.125, 0, 0, 0, 1, 0, 0, 0)
+            block = frame+header+b''.join(bytes([k+i])*512 for k in range(10, 19))
+            for start in range(0, len(block), 913):
+                buf.extend(block[start:start+913])
+                sync.accept('monitor', buf)
+        idle, wake, tail, gap, button = map(decode, sync.render())
+        self.assertEqual(idle[0]['capture_id'], str(2**57+1))
+        self.assertEqual(idle[0]['sources'][0]['snr'], 7.1)
+        self.assertTrue(idle[0]['sources'][0]['held'])
+        self.assertEqual(idle[1][-7:], [bytes([i])*512 for i in range(10, 17)])
+        self.assertEqual(wake[1][-2:], [bytes([19])*512, bytes([19])*512])
+        self.assertEqual(wake[0]['aec_delay'], 2510)
+        self.assertNotIn('uplink', tail[0])
+        self.assertNotIn('speaker', gap[0])
+        self.assertEqual(button[1][-2:], [bytes([21])*512, bytes([22])*512])
+        block[3143] = 1  # Playback data on an idle frame is forbidden.
+        with self.assertRaises(ValueError):
+            feed.Align().accept('monitor', block)
+
     def test_call_beam_stays_on_its_own_hop(self):
         sync = feed.Align()
         stream = bytearray()
@@ -85,6 +111,7 @@ assert.equal(at(5).diagnostics,undefined);
         header = dict(type='audio', sample=0, raw_bytes=6912, samples=256,
                       sources=[dict(id=41, snr_db=6.2, held=False)])
         streams = {
+            (path, 'subscribe_monitor'): b'',
             (feed.WAKE, 'subscribe_trace'): b'{"ok":false}\n',
             (feed.WAKE, 'subscribe'): ack + json.dumps(wake).encode() + b'\n',
             (feed.WAKE, 'stream_audio'): ack + struct.pack('<IHHQII', 0x3153564c, 1, 0, 0, 256, 0)
@@ -101,6 +128,8 @@ assert.equal(at(5).diagnostics,undefined);
             outgoing.settimeout(1)
             outgoing.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32768)
             outgoing.sendall(streams.pop((target, command)))
+            if command == 'subscribe_monitor':
+                outgoing.close()
             return incoming
 
         with patch.object(subprocess, 'check_output', return_value=path+'\n'), \

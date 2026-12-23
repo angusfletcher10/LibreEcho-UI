@@ -13,6 +13,8 @@ const oldest=()=>Math.max(0,end-capacity);
 const fixed={
   discovery:{name:'Discovery',sub:'Noise suppressed',color:mint,icon:'focus'},
   center:{name:'Center mic',sub:'Calibrated input',color:'#a4bed5',icon:'mic'},
+  uplink:{name:'Call mic',sub:'Before Opus encoding',color:'#77d6ff',icon:'mic'},
+  speaker:{name:'Dot speaker',sub:'System playback mix',color:'#ffcb7a',icon:'volume'},
   agent:{name:'Legacy feed',sub:'Wake service audio',color:'#8bdecf',icon:'agent'}
 };
 const micAngles=[150,210,270,330,30,90,null];
@@ -194,6 +196,8 @@ function ingest(meta, samples) {
   const keys=['center','discovery',...meta.sources.map(s=>s.id)];
   if (meta.agent) keys.push('agent');
   if (meta.raw) keys.push(...micKeys);
+  if (meta.uplink) keys.push('uplink');
+  if (meta.speaker) keys.push('speaker');
   if (samples.length!==keys.length*hop) throw Error('Channel count changed');
   const pcm=new Map(),power=new Map();
   keys.forEach((key,i)=>{
@@ -1123,6 +1127,8 @@ function showList(n,frame) {
   $('mixes').setAttribute('aria-pressed',String(!raw));
   const sources=frame?.sources||[];
   const keys=raw?micKeys:['discovery','center','agent',...sources.map(s=>s.id)];
+  if (!raw && (frame?.capture_id && frame.call || frame?.uplink || frame?.speaker ||
+      ['uplink','speaker'].includes(active))) keys.unshift('uplink','speaker');
   if (!raw && typeof active==='number' && !keys.includes(active)) keys.push(active);
   for (const [key,button] of rowNodes) {
     if(!keys.includes(key)) {button.remove();rowNodes.delete(key)}

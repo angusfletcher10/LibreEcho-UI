@@ -12,7 +12,7 @@
 static constexpr char endpoint[] = PATH_ROOT "/run/libreecho-audio/aec-reference.sock";
 static constexpr uint64_t freshness = 250000000; // Same 250 ms as stock waked.
 // Spend the adaptive taps on the acoustic path, not the playback queue.
-static constexpr int tail_samples = 6*HOP;
+static constexpr int block = HOP/2, tail_samples = 4*HOP;
 static_assert(RATE == LE_VOICE_AEC_RATE && RATE == LE_VOICE_REFERENCE_OUTPUT_RATE);
 
 Echo::~Echo()
@@ -24,7 +24,7 @@ Echo::~Echo()
 void Echo::start()
 {
     for (auto &filter : filters) {
-        if (le_voice_aec_init(&filter,HOP,tail_samples)) {
+        if (le_voice_aec_init(&filter,block,tail_samples)) {
             fputs("micd: cannot initialise echo cancellation\n",stderr);
             return;
         }
@@ -38,34 +38,43 @@ void Echo::reset_filters()
     if (filtering)
         for (auto &filter : filters) le_voice_aec_reset(&filter);
     filtering = aligned = false;
+    reference_gain = 4;
     delay = 0;
     candidate = -1;
-    filled = window = 0;
+    filled = window = skip = 0;
 }
 
 // Measure the shared speaker-to-array delay on the centre mic. Probe
 // each 64 ms window until two strong, consistent matches establish the
-// delay. A sequence break or missed hop invalidates this capture clock.
+// delay. The renderer can also change latency without losing a packet.
+// Recheck every 256 ms, preserving the filter while the path is in range.
 const int16_t *Echo::align(const uint8_t *hop)
 {
     constexpr int span = MAX_DELAY+WINDOW;
     int16_t *current = history+span-HOP;
     memmove(history,history+HOP,(span-HOP)*sizeof(*history));
     le_voice_reference_read(&reference,current,HOP);
-    if (aligned) return current-delay;
+    filled = std::min(span,filled+HOP);
+    if (skip) {
+        --skip;
+        return current-delay;
+    }
 
     // Compare several pitch periods to avoid locking onto a single vowel.
     // Subsample each correlation but try every possible lag. The first
     // window after reset must never match pre-reset reference samples.
-    filled = std::min(span,filled+HOP);
     for (int i = 0; i < HOP; i += STEP)
         center[(window+i)/STEP] = decode(hop+i*STRIDE,6);
     window += HOP;
-    if (window < WINDOW) return current;
+    if (window < WINDOW) return current-delay;
     window = 0;
+    if (aligned) skip = 3*WINDOW/HOP;
     float power = 0;
     for (float x : center) power += x*x;
-    if (power < 64*(WINDOW/STEP)) return current;
+    if (power < 64*(WINDOW/STEP)) {
+        candidate = -1;
+        return current-delay;
+    }
     float best = .25f; // squared normalised correlation above 0.5
     int match = -1;
     int limit = filled-WINDOW;
@@ -82,16 +91,24 @@ const int16_t *Echo::align(const uint8_t *hop)
             match = lag;
         }
     }
-    if (match < 0) return current;
+    if (match < 0 || (aligned && match >= delay && match < delay+tail_samples-2*HOP)) {
+        candidate = -1;
+        return current-delay;
+    }
     if (candidate < 0 || std::abs(candidate-match) > HOP/4) {
         candidate = match;
-        return current;
+        skip = 0;
+        return current-delay;
     }
-    // Leave one hop before the peak for earlier arrivals and small skew.
+    // Leave 4 ms before the peak for earlier arrivals and small skew.
     aligned = true;
-    delay = std::max(0,match-HOP);
-    if (delay)
+    candidate = -1;
+    skip = 3*WINDOW/HOP;
+    int next = std::max(0,match-HOP/4);
+    if (next != delay) {
+        delay = next;
         for (auto &filter : filters) le_voice_aec_reset(&filter);
+    }
     return current-delay;
 }
 
@@ -130,13 +147,31 @@ bool Echo::process(uint8_t *hop)
         reset_filters();
         return false;
     }
-    int16_t mic[HOP], clean[HOP];
+    int16_t mic[HOP], clean[HOP], scaled[HOP];
     const int16_t *speaker = align(hop);
+    // At conversational volume the post-mix reference is very quiet.
+    // Give Speex more headroom above its adaptation floor. Scale only
+    // its private reference. If a louder mix would clip, fall back to
+    // unity for this playback and relearn the path once.
+    if (reference_gain > 1) {
+        for (int i = 0; i < HOP; ++i) {
+            int sample = speaker[i]*reference_gain;
+            if (sample < INT16_MIN || sample > INT16_MAX) {
+                reference_gain = 1;
+                if (filtering)
+                    for (auto &filter : filters) le_voice_aec_reset(&filter);
+                break;
+            }
+            scaled[i] = (int16_t)sample;
+        }
+        if (reference_gain > 1) speaker = scaled;
+    }
     // The daemon uses physical lanes 0..6. Calibrate after cancellation,
     // exactly as for an unmodified hop. Leave transport lanes 7 and 8 alone.
     for (int lane = 0; lane < MICS; ++lane) {
         for (int i = 0; i < HOP; ++i) mic[i] = decode(hop+i*STRIDE,lane);
-        le_voice_aec_process(&filters[lane],mic,speaker,clean);
+        for (int i = 0; i < HOP; i += block)
+            le_voice_aec_process(&filters[lane],mic+i,speaker+i,clean+i);
         for (int i = 0; i < HOP; ++i) {
             uint8_t *p = hop+i*STRIDE+3*lane;
             p[0] = 0;

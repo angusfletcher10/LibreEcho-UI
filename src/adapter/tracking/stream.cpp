@@ -65,7 +65,22 @@ int stream_listen(const char *path)
 static int16_t calibrated[HOP];
 #endif
 
-enum Mode { REQUEST, HISTORY, LEGACY, RAW, LISTENER, SOURCE, DIRECTION, MONO, TURN, BUTTON };
+enum Mode { REQUEST, HISTORY, LEGACY, RAW, LISTENER, SOURCE, DIRECTION, MONO, TURN, BUTTON, MONITOR };
+
+// Optional, read-only USB lab subscription. One sample clock for all
+// seven raw lanes, the actual live turn and the pre-delay speaker mix.
+// The two call channels stay empty outside the marked call interval.
+struct Monitor {
+    Listener listener;
+    uint64_t capture;
+    uint32_t magic;
+    int16_t delay_samples;
+    uint8_t turn, render;
+    float snr_db[SOURCES];
+    uint8_t held[SOURCES], reserved[4];
+    int16_t raw[MICS][HOP], mic[HOP], speaker[HOP];
+};
+static_assert(offsetof(Monitor,raw) == 3168 && sizeof(Monitor) == 7776);
 struct Peer {
     int fd = -1;
     Mode mode = REQUEST;
@@ -226,6 +241,10 @@ static int handshake(Peer *p, const Ears &ears, const Listener *latest, Beam &be
     } else if (take(&s,"subscribe_listener\",\"args\":{")) {
         p->mode = LISTENER;
         bytes = sizeof(Listener);
+    } else if (take(&s,"subscribe_monitor\",\"args\":{")) {
+        if (!ears.end()) return -1; // Never start capture for diagnostics.
+        p->mode = MONITOR;
+        bytes = sizeof(Monitor);
     } else if (take(&s,"subscribe_source\",\"args\":{\"id\":")) {
         if (!number(&s,&value) || !value || value > INT32_MAX ||
             source_slot(latest,(int)value) < 0) return -1;
@@ -356,7 +375,7 @@ static int legacy(Peer *out, const uint8_t *raw, const Frame *frame, const Audio
 
 static int publish(Peer *p, const uint8_t *raw, const uint8_t *clean,
                    const Frame *frame, const Audio *audio,
-                   const Listener *listener)
+                   const Listener *listener, Monitor *monitor)
 {
     if (p->sent) {
         p->used -= p->sent;
@@ -374,7 +393,13 @@ static int publish(Peer *p, const uint8_t *raw, const uint8_t *clean,
 #endif
     case LISTENER:
         return append(p,listener,sizeof(*listener));
+    case MONITOR:
+        return append(p,monitor,sizeof(*monitor));
     case BUTTON:
+        if (monitor) {
+            monitor->turn = CALL_CENTER;
+            memcpy(monitor->mic,listener->center,sizeof(monitor->mic));
+        }
         return append(p,listener->center,sizeof(listener->center));
     case SOURCE: {
         int slot = source_slot(listener,p->source);
@@ -389,6 +414,10 @@ static int publish(Peer *p, const uint8_t *raw, const uint8_t *clean,
         /* Spatial output lags input by one hop. The first output is
          * already in history, and still contains discovery overlap. */
         if (p->mode == TURN) { p->mode = DIRECTION; return 0; }
+        if (monitor) {
+            monitor->turn = p->call;
+            memcpy(monitor->mic,mono,sizeof(mono));
+        }
         return append(p,mono,sizeof(mono));
     }
     default:
@@ -399,7 +428,8 @@ static int publish(Peer *p, const uint8_t *raw, const uint8_t *clean,
 static bool subscribed(const Peer *peers)
 {
     for (int i = 0; i < PEERS; i++)
-        if (peers[i].mode != REQUEST && peers[i].mode != HISTORY) return true;
+        if (peers[i].mode != REQUEST && peers[i].mode != HISTORY &&
+            peers[i].mode != MONITOR) return true;
     return false;
 }
 
@@ -423,6 +453,8 @@ int stream_one(int listener, const Mic *mics, int count, const char *binary,
     Echo echo;
     uint8_t filtered[RAW_BYTES], previous_clean[RAW_BYTES];
     bool previous_aec = false;
+    int16_t previous_render[HOP];
+    int previous_delay = -1;
 #else
     const uint8_t *previous_clean = previous;
 #endif
@@ -513,19 +545,56 @@ int stream_one(int listener, const Mic *mics, int count, const char *binary,
             ears->push(previous_clean,&frame,&audio,&latest,previous);
             /* Snapshot the last rendered beam before publishing to any peer.
              * Closing the agent stream clears the indication on the next hop. */
-            for (const Peer &p : peers)
-                if (p.call) { latest.call = p.call; break; }
+            Peer *call = nullptr;
+            Monitor block, *monitor = nullptr;
+            for (Peer &p : peers) {
+                if (p.call && !call) call = &p;
+                if (p.mode == MONITOR) monitor = &block;
+            }
+            if (call) latest.call = call->call;
+            if (monitor) {
+                block = {};
+                block.listener = latest;
+                block.capture = ears->capture_id();
+                block.magic = 0x314d454c; // LEM1, little endian
+                block.delay_samples = -1;
+                for (int m = 0; m < MICS; ++m)
+                    for (int i = 0; i < HOP; ++i)
+                        block.raw[m][i] = decode(previous+i*STRIDE,m);
+                for (int i = 0, s = 0; i < TRACKS; ++i) {
+                    if (frame.bearing[i] < 0) continue;
+                    block.snr_db[s] = frame.snr_db[i];
+                    block.held[s++] = frame.held[i];
+                }
+#ifdef LE_MIC_TRACKING
+                if (call && previous_aec) {
+                    block.render = 1;
+                    block.delay_samples = (int16_t)previous_delay;
+                    memcpy(block.speaker,previous_render,sizeof(previous_render));
+                }
+#endif
+            }
             for (int i = 0; i < PEERS; i++) {
                 Peer *p = &peers[i];
-                if (p->mode == REQUEST || p->mode == HISTORY) continue;
-                if (publish(p,previous,previous_clean,&frame,&audio,&latest) || (p->used && flush(p)))
+                if (p->mode == REQUEST || p->mode == HISTORY || p->mode == MONITOR) continue;
+                if (publish(p,previous,previous_clean,&frame,&audio,&latest,p==call ? monitor : nullptr) ||
+                    (p->used && flush(p)))
                     disconnect_peer(p);
             }
+            // The selected beam must have rendered before its monitor copy.
+            if (monitor) for (Peer &p : peers)
+                if (p.mode == MONITOR && (publish(&p,previous,previous_clean,&frame,&audio,
+                                                  &latest,monitor) || flush(&p)))
+                    disconnect_peer(&p);
             if (!subscribed(peers)) break;
         }
 #ifdef LE_MIC_TRACKING
         memcpy(previous_clean,clean,RAW_BYTES);
         previous_aec = aec;
+        if (aec) {
+            memcpy(previous_render,echo.render(),sizeof(previous_render));
+            previous_delay = echo.delay_samples();
+        }
 #endif
         memcpy(previous,raw,RAW_BYTES);
         pending = 1;
