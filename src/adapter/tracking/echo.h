@@ -21,9 +21,11 @@ private:
     const int16_t *align(const uint8_t *hop);
     // Delay the reference, never the live microphone stream.
     static constexpr int MAX_DELAY = RATE/4;
-    int16_t history[MAX_DELAY+HOP]{};
+    static constexpr int WINDOW = 4*HOP, STEP = 8;
+    int16_t history[MAX_DELAY+WINDOW]{};
+    float center[WINDOW/STEP]{};
     int delay = 0, candidate = -1;
-    unsigned hops = 0;
+    int filled = 0, window = 0;
     le_voice_reference reference{};
     le_voice_aec filters[MICS]{};
     bool filtering = false, aligned = false;

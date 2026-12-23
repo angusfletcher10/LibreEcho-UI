@@ -40,38 +40,41 @@ void Echo::reset_filters()
     filtering = aligned = false;
     delay = 0;
     candidate = -1;
-    hops = 0;
+    filled = window = 0;
 }
 
 // Measure the shared speaker-to-array delay on the centre mic. Probe
-// every eighth hop until two strong, consistent matches establish the
+// each 64 ms window until two strong, consistent matches establish the
 // delay. A sequence break or missed hop invalidates this capture clock.
 const int16_t *Echo::align(const uint8_t *hop)
 {
-    int16_t *current = history+MAX_DELAY;
-    memmove(history,history+HOP,MAX_DELAY*sizeof(*history));
+    constexpr int span = MAX_DELAY+WINDOW;
+    int16_t *current = history+span-HOP;
+    memmove(history,history+HOP,(span-HOP)*sizeof(*history));
     le_voice_reference_read(&reference,current,HOP);
-    ++hops;
-    if (aligned || hops%8) return current-delay;
+    if (aligned) return current-delay;
 
-    // Subsample each correlation, but try every lag, including fractional
-    // hops. Only search the history filled since the last discontinuity.
-    constexpr int step = 4;
-    float mic[HOP/step], power = 0;
-    for (int i = 0; i < HOP; i += step) {
-        float x = decode(hop+i*STRIDE,6);
-        mic[i/step] = x;
-        power += x*x;
-    }
-    if (power < 64*(HOP/step)) return current;
+    // Compare several pitch periods to avoid locking onto a single vowel.
+    // Subsample each correlation but try every possible lag. The first
+    // window after reset must never match pre-reset reference samples.
+    filled = std::min(span,filled+HOP);
+    for (int i = 0; i < HOP; i += STEP)
+        center[(window+i)/STEP] = decode(hop+i*STRIDE,6);
+    window += HOP;
+    if (window < WINDOW) return current;
+    window = 0;
+    float power = 0;
+    for (float x : center) power += x*x;
+    if (power < 64*(WINDOW/STEP)) return current;
     float best = .25f; // squared normalised correlation above 0.5
     int match = -1;
-    int limit = hops > MAX_DELAY/HOP ? MAX_DELAY : (int)(hops-1)*HOP;
+    int limit = filled-WINDOW;
     for (int lag = 0; lag <= limit; ++lag) {
         float dot = 0, energy = 0;
-        for (int i = 0; i < HOP; i += step) {
-            float y = current[i-lag];
-            dot += mic[i/step]*y;
+        const int16_t *speaker = history+MAX_DELAY-lag;
+        for (int i = 0; i < WINDOW; i += STEP) {
+            float y = speaker[i];
+            dot += center[i/STEP]*y;
             energy += y*y;
         }
         if (energy > 0 && dot*dot > best*power*energy) {
