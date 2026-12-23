@@ -33,6 +33,10 @@ bool live::post(Task &task, Endpoint api, const char *body, char *out, size_t ca
     assert(Value(body).get("input").array(input,count) && count==1);
     assert(Value(input[0]).get("role").is("user"));
     assert(Value(input[0]).get("content").is(task.request.text));
+    if (scenario=="negated_ack") {
+        assert(!strcmp(task.request.text,"Don't start a timer for fifteen minutes."));
+        return false; // No action decision for the negated request.
+    }
     assert(Value(body).get("questions").array(questions,count) && count);
     std::string result = "{\"answers\":[";
     for (size_t i=0;i<count;++i) {
@@ -102,11 +106,11 @@ struct Call {
         strcpy(part.text,text);
         d.ingest("{}",Signal::None,part,received ? received : end);
     }
-    void request(const char *id, int offset) {
+    void request(const char *id, int offset, int received=0) {
         char event[256];
         snprintf(event,sizeof(event),R"({"type":"session.delegation.created","offset_ms":%d,"delegation":{"id":"%s","type":"delegation","target":"client"}})",offset,id);
-        d.ingest(event,Signal::Delegation,{},offset);
-        at = offset;
+        at = received ? received : offset;
+        d.ingest(event,Signal::Delegation,{},at);
     }
     void drain(Signal until=Signal::None) {
         for (int i=0;i<900 && d.busy() && !saw(until);++i) {
@@ -207,6 +211,32 @@ int main(int argc, char **argv)
         call.drain();
         assert(!call.saw(Signal::Deciding) && !call.saw(Signal::Recorded) &&
                !call.saw(Signal::Dispatched) && call.saw(Signal::Rejected)==1);
+        return 0;
+    } else if (scenario=="overlapping_turns") {
+        // The preceding unconsumed command and a caller interrupting the
+        // reply to it must not be combined into an action.
+        call.say("Start a timer for fifteen minutes.",150,350,'U',400);
+        call.request(argv[3],500);
+        call.drain();
+        assert(!call.saw(Signal::Deciding) && call.saw(Signal::Rejected)==1);
+        return 0;
+    } else if (scenario=="missing_ack" || scenario=="negated_ack" ||
+               scenario=="stale_ack" || scenario=="untimed_ack" || scenario=="delayed_suffix") {
+        // The assistant's early words can arrive in between two contiguous
+        // blocks of caller speech. Neither arrival order nor a network stall
+        // may promote the second block to an independent command.
+        if (scenario=="untimed_ack") call.say("",-1,-1,'U',500);
+        else call.say(scenario=="negated_ack" ? "Don't " : "",300,500);
+        if (scenario=="stale_ack" || scenario=="untimed_ack") call.say("old reply",100,200,'A',650);
+        else if (scenario!="delayed_suffix") call.say("Let me",500,700,'A');
+        int arrival = scenario=="delayed_suffix" ? 4500 : 750;
+        call.say("start a timer for fifteen minutes.",500,700,'U',arrival);
+        call.request(argv[3],800,arrival+50);
+        call.drain();
+        if (scenario=="negated_ack")
+            assert(call.saw(Signal::Deciding)==1 && call.saw(Signal::Undecided)==1);
+        else assert(!call.saw(Signal::Deciding) && call.saw(Signal::Rejected)==1);
+        assert(!call.saw(Signal::Recorded) && !call.saw(Signal::Dispatched));
         return 0;
     } else if (scenario=="missing_prefix") {
         // The missing part could be "don't". A later fragment from the

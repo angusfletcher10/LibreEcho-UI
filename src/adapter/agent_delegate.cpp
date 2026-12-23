@@ -233,15 +233,15 @@ void Delegate::ingest(const char *event, Signal signal, const Delta &part, int64
     // Live can acknowledge a question aloud before creating its delegation.
     // An intervening reply separates successive caller turns, but cannot
     // erase a question still waiting for its first request marker.
-    if (part.role=='A' && !current && part.start_ms>=last_user.end_ms &&
-        part.end_ms>reply_end) reply_end = part.end_ms;
+    if (part.role=='A' && !current && part.start_ms>=input_end &&
+        part.end_ms>part.start_ms && part.end_ms>reply_end) reply_end = part.end_ms;
     if (part.role=='U') {
         // A new delta invalidates the in-flight result even when the model
         // finishes before the next pass through the control queue.
         if (part.start_ms==last_user.start_ms && part.end_ms==last_user.end_ms &&
             part.start_ms>=0 && !strcmp(part.text,last_user.text)) return;
         if (!part.text[0] || part.start_ms<0 || part.end_ms<=part.start_ms ||
-            part.start_ms<last_user.end_ms) {
+            part.start_ms<input_end) {
             cancel();
             // Do not salvage a partial question after invalid or replayed input.
             Delta gap;
@@ -250,6 +250,8 @@ void Delegate::ingest(const char *event, Signal signal, const Delta &part, int64
             request.valid = false;
             // This gap consumes the preceding turn boundary. A suffix
             // following an omitted "don't" must not start a fresh request.
+            if (part.start_ms<0 || part.end_ms<=part.start_ms) untimed_gap = true;
+            else if (part.end_ms>input_end) input_end = part.end_ms;
             reply_end = -1;
             changed = now;
             return;
@@ -259,13 +261,23 @@ void Delegate::ingest(const char *event, Signal signal, const Delta &part, int64
         // settling, never a later utterance or a change during the job.
         bool tail = current && part.start_ms==last_user.end_ms && now-received<=TAIL_MS &&
                     part.end_ms<=int64_t(last_offset)+TAIL_MS;
-        bool new_turn = reply_end>=0 && !tail;
+        // Compare speech on Live's clock. An acknowledgement can overlap
+        // the final caller block, and network delays can split a single
+        // sentence across several seconds of receive time.
+        bool after_reply = reply_end>=0 && part.start_ms>=reply_end;
+        bool after_pause = input_end>=0 && part.start_ms-input_end>3500;
+        // A gap with no timestamp cannot be placed on either side of a
+        // reply. Fail closed until a new caller boundary can be observed.
+        if (!tail && !untimed_gap && (after_reply || after_pause)) request = {};
+        else if (reply_end>part.start_ms && part.start_ms!=input_end && request.text[0])
+            request.valid = false; // Ambiguous overlap with an unconsumed turn.
+        untimed_gap = false;
         reply_end = -1;
         if (current && ((active && current==job.number) || now-received>2000 ||
                         part.end_ms>int64_t(last_offset)+TAIL_MS ||
                         (part.start_ms>=last_offset && !tail))) stop();
-        if (new_turn || (changed && now-changed>3500)) request = {};
         extend(request,part);
+        input_end = part.end_ms;
         last_user = part;
         ++revision;
         changed = now;

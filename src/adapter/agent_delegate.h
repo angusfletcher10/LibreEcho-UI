@@ -62,6 +62,8 @@ class Delegate {
     char ids[REQUEST_LIMIT][MAX_ID]{};
     int seen = 0, current = 0, revision = 0, used = 0, delivered = 0;
     int last_offset = -1, used_until = -1, reply_end = -1;
+    int input_end = -1; // Includes timed gaps with missing caller text.
+    bool untimed_gap = false;
     Delta last_user;
     bool awaiting_ack[REQUEST_LIMIT]{};
     int64_t received = 0, changed = 0;

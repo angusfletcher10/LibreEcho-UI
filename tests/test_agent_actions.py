@@ -92,6 +92,9 @@ def check():
     run("stale_clock")
     run("marker_first", "timers")
     run("missing_prefix", "timers")
+    for case in ("missing_ack", "negated_ack", "stale_ack", "delayed_suffix",
+                 "untimed_ack", "overlapping_turns"):
+        run(case)
     for case in ("out_of_range", "conflict", "ambiguous", "withdrawn", "multiple",
                  "example", "fraction", "unlisted", "invalid_amount", "units", "unsure",
                  "revoke", "abort"):
