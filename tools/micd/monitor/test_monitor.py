@@ -174,6 +174,30 @@ assert.deepEqual(brief.messages().map(m=>m.text),['Stop.','Okay.',' Resume.']);
 assert(brief.messages().every(m=>!m.overlap));
 """)
 
+    def test_display_spacing_and_call_trigger(self):
+        self.run_monitor(r"""
+import assert from 'node:assert/strict';
+const c={started_ms:4000,capture_id:'123',trigger_sample:0,
+  azimuth_deg:0,elapsed_ms:3100,fragments:3,state:'ended',reason:'button'};
+const item=new Conversation(c);
+item.append({...item.key,count:3,next:3,deltas:[
+  ['U',0,200,800,' Sail . Use'],['U',200,400,1200,' five sentences'],
+  ['U',400,600,1500,' . ']]});
+assert.equal(displayTranscript(item.messages()[0].text),'Sail. Use five sentences.');
+assert.equal(displayTranscript(item.messages(1200)[0].text),'Sail. Use five sentences');
+assert.equal(item.messages()[0].text,' Sail . Use five sentences . ');
+assert.equal(displayTranscript(' day ?\n “café” ! Red  red , .5\u202f? '),
+  'day?\n “café”! Red  red, .5\u202f?');
+const options=[];
+globalThis.document={getElementById:()=>({replaceChildren(){},add(o){options.push(o)}})};
+globalThis.Option=class {constructor(text,value){this.text=text;this.value=value}};
+savedCalls=[c,{...c,started_ms:9000,azimuth_deg:-1,reason:'standby'}];
+fillPicker();
+assert.match(options[0].text,/Alexa · 3.1 s · Stopped by button$/);
+assert.equal(options[0].value,callId(c));
+assert.match(options[1].text,/Action · 3.1 s · Standby$/);
+""")
+
     def test_pending_transcript_finishes_only_its_own_call(self):
         self.run_monitor(r"""
 import assert from 'node:assert/strict';

@@ -40,8 +40,9 @@ An older agent may provide only the microphone indicator.
 
 **Follow timeline** reveals words as the Dot received them. Pause or step
 back to inspect a partial sentence. Select a saved call for the full text
-still available. Each row has a speaker, a timestamp and the original
-text. **Overlap** marks overlapping transcript intervals of at least
+still available. Each row has a speaker, a timestamp and the spoken
+text. The display trims outer whitespace and removes stray spaces before
+punctuation. **Overlap** marks overlapping transcript intervals of at least
 400 ms. The two roles can speak at once. A marker alone cannot establish
 that one speaker cut the other off.
 
@@ -67,8 +68,9 @@ audio in its own buffers. Full-scale samples are counted before encoding.
 The stop reason and write error distinguish a full worker socket from a
 closed socket.
 
-Use the call picker for saved summaries or the refresh button to reload them
-over USB, even when capture is off. Choose **Follow timeline** to return to
+The call picker shows what started each call (Alexa or Action), its duration
+and how it ended. Refresh reloads saved summaries over USB, even when
+capture is off. Choose **Follow timeline** to return to
 the playhead. On a provisioned Dot the agent atomically replaces the private
 file `/data/libreecho/agentd/conversations.jsonl` after each call. It retains
 the newest 20 summaries and up to 16 speaker changes per call. The summaries

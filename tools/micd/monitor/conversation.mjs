@@ -3,6 +3,12 @@
 // so late punctuation and two people talking at once survive replay.
 export const callId = c => c ? [c.started_ms,c.capture_id,c.trigger_sample].join('/') : '';
 
+// Live sometimes sends a separate " ." or " ?" delta. Clean up display
+// spacing only. Keep the original words and timing for each replay position.
+export function displayTranscript(text) {
+  return text.trim().replace(/([\p{L}\p{N}”’"')\]])[ \t]+([,.!?…，。！？、])(?=\s|$)/gu,'$1$2');
+}
+
 function continues(previous, last, start, received, text) {
   if (!previous) return false;
   const timed=start>=0 && previous.endMs!==null && start>=previous.startMs;

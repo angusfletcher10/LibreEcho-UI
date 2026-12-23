@@ -1,4 +1,4 @@
-import {Conversation, callId, matchesCall} from './conversation.mjs';
+import {Conversation, callId, displayTranscript, matchesCall} from './conversation.mjs';
 
 // The only audio history lives here. An ID never follows a reused track slot.
 const $ = id => document.getElementById(id);
@@ -96,7 +96,7 @@ function wakeSource(n) {
 let savedCalls=[], selectedCall=null, lastCall=null, pollRequest, archiveRequest;
 const callHeaders={'X-Dot-Monitor':'1'};
 const conversations=new Map(), endings=new Map();
-const callLabel={button:'Action',standby:'Standby',stop:'Stopped',timeout:'Time limit',
+const callLabel={button:'Stopped by button',standby:'Standby',stop:'Stopped',timeout:'Time limit',
   'wake-disconnected':'Wake service disconnected','transport-ended':'Peer disconnected',
   'transport-error':'WebRTC error','connect-timeout':'Connection timed out',
   'transport-stalled':'Worker stalled','transport-unavailable':'Worker unavailable',
@@ -187,7 +187,8 @@ function fillPicker() {
   for (const c of savedCalls) {
     const date=new Date(c.started_ms).toLocaleString(undefined,{month:'short',day:'numeric',
       hour:'2-digit',minute:'2-digit',second:'2-digit'});
-    picker.add(new Option(date+' · '+(c.elapsed_ms/1000).toFixed(1)+' s · '+
+    const trigger=c.azimuth_deg===-1?'Action':'Alexa';
+    picker.add(new Option(date+' · '+trigger+' · '+(c.elapsed_ms/1000).toFixed(1)+' s · '+
       (callLabel[c.reason]??c.reason),callId(c)));
   }
   picker.value=callId(selectedCall);
@@ -423,7 +424,8 @@ function renderTranscript(c,elapsed,following) {
     messages.forEach((m,index)=>{
       const row=list.children[index]??list.appendChild(messageRow(c,m));
       const body=row.children[2];
-      if (body.textContent!==m.text) body.textContent=m.text;
+      const text=displayTranscript(m.text);
+      if (body.textContent!==text) body.textContent=text;
       row.lastChild.hidden=!m.overlap;
     });
     renderedMessages=messages;
