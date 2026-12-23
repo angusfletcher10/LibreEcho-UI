@@ -66,6 +66,7 @@ private:
     uint64_t next = 0, frames = 0, detections = 0, capture_id = 0;
     Focus focus;
     int sources = 0;
+    bool conversation = false;
     int64_t capture = 0, inference = 0;
 };
 #endif

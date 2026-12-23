@@ -88,7 +88,7 @@ class TrackingService(unittest.TestCase):
             executable("setsid", 'exec "$@"')
             executable("libreecho-ringd", 'exec python3 "$FAKE" ring "$2"')
             executable("runtime/ld-musl-armhf.so.1",
-                       'test "$3" = "$PWD/libreecho-waked" && test -S "${11}" || exit 2\necho wake >>calls')
+                       'test "$3" = "$PWD/libreecho-waked" && test -S "${11}" && test "${12}" = --priority || exit 2\necho wake >>calls')
             env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", FAKE=str(Path(__file__).resolve()))
             for name in ("micd", "waked", "ledd"):
                 command = f"etc/init.d/libreecho-{name}.init"

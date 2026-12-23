@@ -267,30 +267,32 @@ kbd{background:#273038;border-radius:4px;border:1px solid #414d56;color:#ebf6ff;
 #traceMode{white-space:nowrap}
 #traceState{margin-left:auto;text-align:right;color:#d7c5ff;font-variant-numeric:tabular-nums}
 .scores,.traceKey,.blockStep{display:flex;gap:8px;align-items:center}
-.scores>button{flex:1;justify-content:flex-start;flex-wrap:wrap;padding:7px 10px;gap:4px 10px;border-radius:7px;background:#1a2026;border-left:3px solid currentColor;color:var(--accent)}
+.scores>button{flex:1;align-self:stretch;align-content:center;justify-content:flex-start;flex-wrap:wrap;padding:7px 10px;gap:4px 10px;border-radius:7px;background:#1a2026;border-left:3px solid currentColor;color:var(--accent)}
 .scores>button:hover:not(:disabled),.blockStep button:hover:not(:disabled){background:#252e37}
-#sourceScore{color:#bda4ff}
+#sourceScore,#secondScore{color:#bda4ff}
+.scores .hold{font:11px var(--mono);white-space:nowrap}
 .scores output{font:600 13px var(--mono)}
-.scores small{font-size:12px;color:#bdc7d0;font-variant-numeric:tabular-nums}
+.scores small{width:100%;text-align:left;font-size:12px;color:#bdc7d0;font-variant-numeric:tabular-nums}
 .scores button:disabled{opacity:.75}
 .blockStep button{font:12px var(--mono);border:1px solid #343c46;border-radius:7px;padding:7px;white-space:nowrap}
 #scorePlot{display:block;width:100%;height:77px;margin:7px 0 0;cursor:crosshair;background:#0c1014;border-radius:6px}
 #decision{color:#d7c5ff;border-bottom:1px dashed #766992}
 .traceKey{flex-wrap:wrap;justify-content:space-between;padding:7px 0 10px;font-size:11px}
 #dotEvent{color:var(--gold);text-align:right}
-@media(max-width:1060px){
- .scores small{width:100%;text-align:left}
-}
 @media(max-width:680px){
  .scores{flex-wrap:wrap}
- .scores>button{padding:6px;gap:4px 6px;align-self:stretch}
+ .scores>button{padding:6px;gap:4px 6px}
  .scores small{font-size:11px}
  .blockStep{width:100%;justify-content:flex-end}
  .blockStep button{flex:1}
  .traceKey{align-items:flex-start;flex-direction:column;gap:4px}
  #traceState{font-size:11px}
 }
-@media(max-width:590px){#detector{margin-inline:14px}}
+@media(max-width:590px){
+ #detector{margin-inline:14px}
+ .scores:has(#secondScore:not([hidden]))>button{flex-basis:100%}
+ .scores:has(#secondScore:not([hidden])) small{width:auto;margin-left:auto}
+}
 #selection,#candidates{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px}
 #work{margin-left:auto;font:11px var(--mono)}
 #selection{margin-top:8px;font-size:11px}

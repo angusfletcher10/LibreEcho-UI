@@ -13,7 +13,7 @@ const oldest=()=>Math.max(0,end-capacity);
 const fixed={
   discovery:{name:'Discovery',sub:'Noise suppressed',color:mint,icon:'focus'},
   center:{name:'Center mic',sub:'Calibrated input',color:'#a4bed5',icon:'mic'},
-  agent:{name:'Agent feed',sub:'Assistant microphone input',color:'#8bdecf',icon:'agent'}
+  agent:{name:'Legacy feed',sub:'Wake service audio',color:'#8bdecf',icon:'agent'}
 };
 const micAngles=[150,210,270,330,30,90,null];
 const micKeys=micAngles.map((angle,i)=>{
@@ -53,7 +53,7 @@ function timecode(tick) {
   return pad(Math.floor(ms/60000))+':'+pad(Math.floor(ms/1000)%60)+'.'+String(ms%1000).padStart(3,'0');
 }
 
-// The agent's LVS1 header carries no route ID. In hybrid mode the samples
+// The legacy LVS1 header carries no route ID. In hybrid mode the samples
 // are copied from exactly one aligned input. Keep uncertainty explicit
 // when two tracks coincide, instead of guessing from the wake or loudness.
 export function agentRoute(pcm,sources) {
@@ -572,10 +572,12 @@ function bindControls() {
     if (latestDecision>=lower() && latestDecision<upper()) pauseAt(latestDecision);
   };
   $('discoveryScore').onclick=()=>choose('discovery');
-  $('sourceScore').onclick=()=>{
-    const s=at(displayBlock(playhead()))?.trace?.source;
-    if (s) choose(s.id);
-  };
+  for (const key of ['source','second']) {
+    $(key+'Score').onclick=()=>{
+      const s=at(displayBlock(playhead()))?.trace?.[key];
+      if (s) choose(s.id);
+    };
+  }
   bar.onpointerdown=bar.onpointermove=scrub;
   bar.onpointercancel=bar.onlostpointercapture=finishScrub;
   bar.onpointerleave=()=>{$('tip').hidden=true};
@@ -950,15 +952,15 @@ function showMap(n,frame,angle) {
     let button=pointNodes.get(key);
     if (!button) {
       button=document.createElement('button');button.className='point';
-      button.innerHTML='<i></i><em>#'+key+'<span> → Agent</span></em>';
+      button.innerHTML='<i></i><em>#'+key+'<span> → Legacy</span></em>';
       button.onclick=()=>choose(key);
       $('points').append(button);pointNodes.set(key,button);
     }
-    const feedsAgent=frame.route.key===key;
-    button.querySelector('em span').hidden=!feedsAgent;
+    const matchesLegacy=frame.route.key===key;
+    button.querySelector('em span').hidden=!matchesLegacy;
     button.classList.toggle('wakeSource',wakeId===key);
     button.setAttribute('aria-label','Select source '+key+' at '+a+' degrees'+
-      (wakeId===key?', wake source':'')+(feedsAgent?', feeding the assistant':''));
+      (wakeId===key?', wake source':'')+(matchesLegacy?', matches the legacy feed':''));
     button.title=button.getAttribute('aria-label');
     button.classList.toggle('left',Math.abs(p[0])+button.lastElementChild.offsetWidth+25>w/2 ? p[0]>0 : p[0]<0);
     button.classList.toggle('selected',key===active);
@@ -1010,7 +1012,7 @@ function showList(n,frame) {
       button.style.setProperty('--color',col);
       button.innerHTML='<span class="badgeIcon">'+icon(info?.icon||'target')+
         '</span><span class="track"><span class="channelTitle"><strong></strong>'+
-        '<span class="wakeBadge" hidden>Wake</span><span class="agentBadge" hidden>→ Agent</span>'+
+        '<span class="wakeBadge" hidden>Wake</span><span class="agentBadge" hidden>→ Legacy</span>'+
         '</span><small></small></span><canvas aria-hidden="true"></canvas><span class="level"></span>';
       button.onclick=()=>choose(key);
       button.querySelector('strong').textContent=title(key);
@@ -1018,8 +1020,8 @@ function showList(n,frame) {
     }
     if (list.children[index]!==button) list.insertBefore(button,list.children[index]||null);
     const available=!!channel(frame,key);
-    const feedsAgent=frame?.route.key===key;
-    button.querySelector('.agentBadge').hidden=!feedsAgent;
+    const matchesLegacy=frame?.route.key===key;
+    button.querySelector('.agentBadge').hidden=!matchesLegacy;
     button.querySelector('.wakeBadge').hidden=key!==wakeId;
     button.classList.toggle('gone',!available);
     button.setAttribute('aria-pressed',String(active===key));
@@ -1031,8 +1033,8 @@ function showList(n,frame) {
       if (source.held) sub+=' · Held';
     } else if(frame && !available) sub=info?'Unavailable':'Source ended';
     button.querySelector('small').textContent=sub;
-    button.title=(key==='agent'?'Microphone audio offered to the assistant':title(key))+' · '+sub+
-      (feedsAgent?' · Matches the agent feed exactly':'')+
+    button.title=(key==='agent'?'Legacy audio from the wake service':title(key))+' · '+sub+
+      (matchesLegacy?' · Matches the legacy feed exactly':'')+
       (wakeId===key?' · Assigned to the last Alexa wake':'');
     const amp=dbfs(level(frame,key));
     button.querySelector('.level').textContent=Number.isFinite(amp)?amp.toFixed(1):'—';
@@ -1119,6 +1121,7 @@ function traceState(t) {
     if (latestTrace>=oldest()) return 'No score at this time';
     return end<63?'Waiting for scores…':'No scores from Dot';
   }
+  if (t.conversation) return 'Wake detection paused · Conversation';
   const hit=t.hit;
   if (hit) {
     const path=hit.path==='spatial'?'Discovery':'Isolated';
@@ -1138,8 +1141,7 @@ function showSelection(t) {
   $('selection').hidden=!candidates.length && !t?.guarded;
   $('work').textContent=t?.guarded?'Isolated scoring paused · Dot busy':
     t?.policy==='priority'?t.calls+' isolated block'+(t.calls===1?'':'s')+
-    (t.skipped?' · '+t.skipped+' expired':'')+
-    (t.hold?' · Hold '+(t.hold*80)+' ms':''):'';
+    (t.skipped?' · '+t.skipped+' expired':''):'';
   const list=$('candidates');
   while (list.children.length>candidates.length) list.lastElementChild.remove();
   candidates.forEach((s,i)=>{
@@ -1157,11 +1159,32 @@ function showSelection(t) {
     button.title='Listen to '+title(s.id)+' · Dot selection, separation from Discovery and direction penalty';
   });
 }
+function showScore(t,key) {
+  const button=$(key+'Score'),s=t?.[key];
+  const discovery=key==='discovery';
+  button.disabled=!s;
+  button.querySelector('b').textContent=discovery?'Discovery':s?title(s.id):'Isolated';
+  button.querySelector('output').textContent=s?s.score.toFixed(3):'—';
+  button.querySelector('small').textContent=s?
+    'Peak '+s.peak.toFixed(3)+' · '+s.support+'/3 · '+(s.speech?'Speech':'No speech'):
+    t?.conversation?'Paused':!t?'No score yet':discovery?'Waiting for audio':'No isolated score';
+  button.style.color=s?.id?sourceColor(s.id):'';
+  if (!discovery) {
+    button.title=s?'Listen to '+title(s.id)+
+      (s.calls==null?'':' · '+s.calls+' block'+(s.calls===1?'':'s'))+
+      (s.skipped?' · '+s.skipped+' expired':''):'';
+    // Older one-worker listeners report a single hold at the row level.
+    const hold=s?.hold??(key==='source' && !t?.second?t?.hold:0);
+    const badge=button.querySelector('.hold');
+    badge.hidden=!s || !hold;
+    badge.textContent=badge.hidden?'':'Hold '+(hold*80)+' ms';
+  }
+}
 function showTrace(head,left,size) {
   const n=displayBlock(head),t=at(n)?.trace;
   const policy=t?.policy??at(latestTrace)?.trace?.policy;
-  const delay=t && live && n<blockAt(Math.min(end-1,Math.floor(head)))?
-    ' · '+Math.round((head-n)*step*1000)+' ms behind':'';
+  const delay=t?.discovery && live && n<blockAt(Math.min(end-1,Math.floor(head)))?
+    ' · Score age '+Math.round((head-n)*step*1000)+' ms':'';
   $('traceMode').textContent=(casting?'Simulated':'Dot')+
     (policy==='priority'?' · Priority':policy==='hybrid'?' · Hybrid':'')+delay;
   $('traceState').textContent=traceState(t);
@@ -1170,16 +1193,9 @@ function showTrace(head,left,size) {
   panel.hidden=latestTrace<oldest();
   if (panel.hidden) return;
   showSelection(t);
-  for (const key of ['discovery','source']) {
-    const button=$(key+'Score'),s=t?.[key];
-    button.disabled=!s;
-    button.querySelector('b').textContent=key==='discovery'?'Discovery':s?title(s.id):'Isolated';
-    button.querySelector('output').textContent=s?s.score.toFixed(3):'—';
-    button.querySelector('small').textContent=s?
-      'Peak '+s.peak.toFixed(3)+' · '+s.support+'/3 · '+(s.speech?'Speech':'No speech'):
-      t?'No isolated score':'No score yet';
-    button.style.color=s?.id?sourceColor(s.id):'';
-  }
+  $('secondScore').hidden=policy==='hybrid' ||
+    (t?.second===undefined && at(latestTrace)?.trace?.second===undefined);
+  for (const key of ['discovery','source','second']) showScore(t,key);
   $('priorBlock').disabled=blockTarget(head,-1)===null;
   $('nextBlock').disabled=blockTarget(head,1)===null;
   const last=$('decision'),decision=latestDecision;
@@ -1202,13 +1218,15 @@ function showTrace(head,left,size) {
       c.fillStyle='#bc91ff24';
       c.fillRect(x(n+1),0,x(Math.min(end,n+blockHops+1))-x(n+1),h);
     }
-    for (const key of ['source','discovery']) {
+    const prior=at(n-blockHops)?.trace;
+    for (const key of ['source','second','discovery']) {
       const s=row[key];
       if (!s) continue;
       const color=s.id?sourceColor(s.id):mint;
-      const prev=at(n-blockHops)?.trace?.[key];
+      // A source can move to the other worker without changing its ID.
+      const prev=s.id ? (prior?.source?.id===s.id ? prior.source : prior?.second) : prior?.discovery;
       const level=y(s.score);
-      if (prev?.id===s.id) line(c,[a,y(prev.score)],[a,level],color,1.5);
+      if (prev && prev.id===s.id) line(c,[a,y(prev.score)],[a,level],color,1.5);
       line(c,[a,level],[b,level],color,1.8);
     }
     if (row.hit) {

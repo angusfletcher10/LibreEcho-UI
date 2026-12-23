@@ -29,20 +29,20 @@ struct Work { uint64_t discovery, extra, starts, guarded; };
 struct ScoreWindow {
     int id;
     float score, peak;
-    int speech, support;
+    int speech, support, calls, skipped, hold;
 };
 
 struct DetectorTrace {
     uint64_t sample, decide, lockout;
-    bool priority, guarded;
+    bool priority, guarded, conversation, scored;
     ScoreWindow discovery;
-    std::optional<ScoreWindow> source;
+    std::optional<ScoreWindow> source, second;
     int calls, skipped, hold, count;
     CandidateTrace candidates[SOURCES];
 };
 
-/* The hybrid Alexa listener. It always scores micd's discovery beam and
- * adds one isolated source using the default or opt-in priority policy. */
+/* The hybrid Alexa listener. Between conversations it scores micd's discovery beam and
+ * adds one isolated source by default or up to two with Priority. */
 class Detector {
 public:
     /* Ask micd to keep an ID through pauses. True if it accepted. */
@@ -50,10 +50,17 @@ public:
 
     explicit Detector(Model &model, Hold hold = nullptr, bool priority = false);
     DetectorTrace trace() const;
+    bool uses_priority() const { return bool(priority); }
     /* Report the packets still queued after a read so the extra stream can yield. */
     void backlog(unsigned queued_hops);
     /* Consume one packet. Reports at most one wake per hop. */
     std::optional<Detection> feed(const Listener &p);
+    // Request a source hold only once the caller has accepted the result.
+    void retain(Detection &wake) const {
+        wake.held = wake.source_id && hold && hold(wake.source_id,5000);
+    }
+    // An in-flight wake discarded at a call boundary must not start cooldown.
+    void cancel_wake() { lockout = 0; }
     Work work() const { return counts; }
 private:
     struct Hit {
@@ -76,7 +83,7 @@ private:
     Model &model;
     std::unique_ptr<Priority> priority;
     Evidence tracks[SOURCES] = {};
-    Hybrid hybrid;
+    std::unique_ptr<Hybrid> hybrid;
     Hold hold;
     History history = {};      /* discovery only */
     int16_t block[BLOCK] = {}; /* discovery audio up to the next block boundary */
@@ -84,7 +91,8 @@ private:
     Hit discovered = {}, isolated = {}; /* best accepted hit per stream since the last wake */
     uint64_t deadline = 0, lockout = 0;
     uint8_t growth[3] = {};
-    bool pending = false, guarded = false;
+    bool pending = false, guarded = false, conversation = false;
+    uint64_t sample = 0;
     Work counts = {};
 };
 #endif

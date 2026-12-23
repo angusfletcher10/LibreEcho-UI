@@ -49,6 +49,6 @@ scorecard:
 	python3 -B -m eval.paired --report eval/paired-results.csv
 
 test-waked: waked wake-replay
-	cd ../.. && ORT_LIB="$(abspath $(ORT_LIB))" python3 -B -m unittest tools.test_micd.Micd.check_single_live tools.test_micd.Micd.check_hybrid_live tools.test_micd.Micd.check_stock_live tools.test_micd.Micd.check_priority_live tools.micd.eval.check_listener -v
+	cd ../.. && ORT_LIB="$(abspath $(ORT_LIB))" python3 -B -m unittest tools.test_micd.Micd.check_single_live tools.test_micd.Micd.check_hybrid_live tools.test_micd.Micd.check_stock_live tools.test_micd.Micd.check_priority_live tools.test_micd.Micd.check_priority_call tools.micd.eval.check_listener -v
 
 .PHONY: all test test-waked waked wake-replay evaluate scorecard ringd

@@ -1,5 +1,8 @@
 #include "hybrid.h"
-#include "priority.h"
+#if defined(__linux__)
+#include <sched.h>
+#include <stdio.h>
+#endif
 #include <string.h>
 
 /* A stream can become a candidate only while two separated sources have
@@ -52,31 +55,41 @@ int Hybrid::choose(const Listener &p)
     return best;
 }
 
-/* Sessions and immutable weights are shared with the discovery listener.
- * The assistant thread owns its own feature history and one input block. */
-void Hybrid::score_source()
+void pin_inference(int cpu)
 {
+#if defined(__linux__)
+    if (!cpu) return;
+    cpu_set_t allowed, target;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0,sizeof(allowed),&allowed) ||
+        !CPU_ISSET(1,&allowed) || !CPU_ISSET(2,&allowed) || !CPU_ISSET(3,&allowed)) return;
+    CPU_ZERO(&target);
+    CPU_SET(cpu,&target);
+    if (sched_setaffinity(0,sizeof(target),&target)) perror("waked: CPU affinity");
+#else
+    (void)cpu;
+#endif
+}
+
+InferenceWorker::InferenceWorker(std::function<void()> score, int cpu)
+    : score(std::move(score)), worker(&InferenceWorker::run,this,cpu) {}
+
+void InferenceWorker::run(int cpu)
+{
+    pin_inference(cpu);
     std::unique_lock guard(lock);
-    while (!stop) {
-        if (!busy) {
-            changed.wait(guard);
-            continue;
-        }
+    for (;;) {
+        changed.wait(guard,[this] { return busy || stop; });
+        if (stop) return;
         guard.unlock();
-        if (batch) batch->score(model);
-        else {
-            if (job.fresh) model.reset(history);
-            job.score = model.score(history,job.pcm);
-        }
+        score();
         guard.lock();
         busy = false;
         changed.notify_one();
     }
 }
 
-Hybrid::Hybrid(Model &model) : model(model), worker(&Hybrid::score_source,this) {}
-
-Hybrid::~Hybrid()
+InferenceWorker::~InferenceWorker()
 {
     {
         std::lock_guard guard(lock);
@@ -85,6 +98,24 @@ Hybrid::~Hybrid()
     }
     worker.join();
 }
+
+void InferenceWorker::submit()
+{
+    std::lock_guard guard(lock);
+    busy = true;
+    changed.notify_one();
+}
+
+void InferenceWorker::finish()
+{
+    std::unique_lock guard(lock);
+    changed.wait(guard,[this] { return !busy; });
+}
+
+Hybrid::Hybrid(Model &model) : worker([this,&model] {
+    if (job.fresh) model.reset(history);
+    job.score = model.score(history,job.pcm);
+}) {}
 
 int Hybrid::push(const Listener &p)
 {
@@ -124,21 +155,20 @@ int Hybrid::push(const Listener &p)
     job.id = selected = s->id;
     job.angle = s->angle;
     memcpy(job.pcm,s->pcm,sizeof(job.pcm));
-    submit(nullptr);
+    worker.submit();
     return 1;
 }
 
-void Hybrid::submit(Priority *work)
+void Hybrid::reset()
 {
-    std::lock_guard guard(lock);
-    batch = work;
-    busy = true;
-    changed.notify_one();
+    finish();
+    selected = remaining = paused = 0;
+    for (auto &s : source) s = Source{};
+    // The next submission starts a fresh model history.
 }
 
 const Assist &Hybrid::finish()
 {
-    std::unique_lock guard(lock);
-    changed.wait(guard,[this] { return !busy; });
+    worker.finish();
     return job;
 }
