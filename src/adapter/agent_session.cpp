@@ -306,7 +306,9 @@ public:
             memset(queue+head,0,bytes);
             head = (head+live::FRAME)%CAP;
             count -= live::FRAME;
-            next = now+15;
+            // Recover signalling latency at up to 2x, then return to the
+            // capture clock. Never burst a backlog or discard a wake word.
+            next = now+(count>=1600 ? live::MIN_SEND_MS : 15);
         }
         return nullptr;
     }
@@ -512,10 +514,11 @@ int le_agent_conversation(char *out, size_t size)
         int used = snprintf(media,sizeof(media),
             "{\"sent\":%u,\"received\":%u,\"lost\":%u,\"late\":%u,\"reordered\":%u,"
             "\"concealed_ms\":%u,\"jitter_ms\":%u,\"queued_ms\":%u,\"peak_ms\":%u,"
-            "\"skipped_ms\":%u,\"stalls\":%u,\"mic_peak\":%u,\"mic_rms\":%u,"
+            "\"skipped_ms\":%u,\"stalls\":%u,\"primed_ms\":%u,\"fifo_ms\":%u,"
+            "\"mic_peak\":%u,\"mic_rms\":%u,"
             "\"limited\":%u,\"first_packet_ms\":%d,\"first_play_ms\":%d}",
             m.sent,m.received,m.lost,m.late,m.reordered,m.concealed_ms,m.jitter_ms,
-            m.queued_ms,m.peak_ms,m.skipped_ms,m.stalls,m.mic_peak,m.mic_rms,
+            m.queued_ms,m.peak_ms,m.skipped_ms,m.stalls,m.primed_ms,m.fifo_ms,m.mic_peak,m.mic_rms,
             m.limited,m.first_packet_ms,m.first_play_ms);
         if (used<=0 || (size_t)used>=sizeof(media)) return -1;
     }

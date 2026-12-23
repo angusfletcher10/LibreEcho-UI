@@ -15,6 +15,104 @@ static void emit(const char *event, bool binary = false)
     assert(rtcSendMessage(remote,event,binary ? (int)strlen(event) : -1)>=0);
 }
 
+static void packet_timing()
+{
+    // Exercise the production Opus decoder with CSRC, extension, padding,
+    // sequence and timestamp wrap, reordering, loss, and a source switch.
+    static Call call;
+    call.state.resumed = true;
+    int error = 0;
+    OpusEncoder *enc = opus_encoder_create(48000,1,OPUS_APPLICATION_VOIP,&error);
+    call.decoder = opus_decoder_create(48000,1,&error);
+    assert(enc && call.decoder);
+    int16_t tone[960];
+    for (int i=0;i<960;++i) tone[i] = i%96<48 ? -4200 : 4200;
+    unsigned char packet[1600]{0xb1,PT};
+    packet[11] = 1;
+    packet[19] = 1; // one 32-bit extension word
+    int bytes = opus_encode(enc,tone,960,packet+24,1275);
+    assert(bytes>0);
+    int size = bytes+24+4;
+    packet[size-1] = 4;
+    auto receive = [&](int seq, uint32_t time, int now){
+        packet[2] = (uint8_t)(seq>>8);
+        packet[3] = (uint8_t)seq;
+        for (int i=0;i<4;++i) packet[4+i]=(uint8_t)(time>>(24-8*i));
+        assert(call.receive(packet,size,now));
+    };
+    auto queued_ms = [&](){
+        Media m;
+        call.output.snapshot(m,0);
+        return m.queued_ms;
+    };
+    assert(call.receive(packet,17,1) && !call.received);
+    receive(65534,0u-1920,10);
+    receive(0,0,30);
+    assert(queued_ms()==20 && call.queued==1);
+    receive(65535,0u-960,35);
+    assert(queued_ms()==60 && !call.queued && call.media.reordered==1);
+    receive(0,0,38);
+    assert(queued_ms()==60 && call.media.late==1 && !call.media.lost);
+    receive(2,1920,70);
+    assert(call.release(94) && queued_ms()==60);
+    assert(call.release(95) && queued_ms()==100);
+    assert(call.media.lost==1 && call.media.concealed_ms==20);
+    receive(1,960,96);
+    assert(call.media.late==2 && queued_ms()==100);
+    receive(5,4800,130);
+    assert(call.release(160) && queued_ms()==160);
+    assert(call.media.lost==3 && call.media.concealed_ms==60);
+    // A timestamp gap alone (e.g. DTX) must not manufacture a long tail.
+    receive(6,480000,180);
+    receive(100,960000,200);
+    assert(queued_ms()==200 && call.media.concealed_ms==60);
+    packet[11] = 2;
+    receive(49000,300,220);
+    assert(queued_ms()==220 && call.media.lost==96 && call.media.received==8);
+    // Two CBR frames with an odd payload length pass the duration check
+    // but fail to decode. The missing packet before this one must not be
+    // concealed twice when the next good packet arrives.
+    unsigned char toc = packet[24];
+    int full = size;
+    packet[24] = 0x91; // two 10 ms frames
+    size = 24+2+4;
+    unsigned char original = packet[size-1];
+    packet[size-1] = 4;
+    receive(49002,2220,260);
+    assert(call.release(285) && call.media.lost==97);
+    packet[24] = toc;
+    packet[size-1] = original;
+    size = full;
+    receive(49003,3180,290);
+    assert(call.release(315) && call.media.lost==98);
+    assert(queued_ms()==280 && call.media.concealed_ms==100);
+    receive(49005,5100,320);
+    packet[11] = 1;
+    receive(101,960960,324);
+    assert(call.queued==1 && call.media.late==3);
+    packet[11] = 2;
+    receive(49004,4140,330);
+    assert(!call.queued && queued_ms()==320 && call.media.reordered==2);
+
+    // A continuing stream with gaps can keep a reorder window open after
+    // standby. It must not extend the microphone deadline.
+    static Call idle;
+    idle.decoder = opus_decoder_create(48000,1,&error);
+    assert(idle.decoder);
+    idle.state.resumed = true;
+    idle.state.paused = 10;
+    assert(idle.receive(packet,size,320));
+    for (int i=0;i<8;++i) {
+        packet[3] += 2;
+        assert(idle.receive(packet,size,340+i*20));
+        assert(idle.queued);
+    }
+    assert(idle.finished(480) && !idle.queued);
+    opus_decoder_destroy(idle.decoder);
+    opus_encoder_destroy(enc);
+    opus_decoder_destroy(call.decoder);
+}
+
 bool live::exchange(const char *, const char *offer, char *answer)
 {
     assert(strstr(offer,"opus/48000/2") && strstr(offer,"a=sendrecv"));
@@ -76,18 +174,30 @@ static void stalled_speaker(const char *path)
     pollfd ready{fd,POLLIN,0};
     assert(poll(&ready,1,500)==1);
     poll(nullptr,0,60);
-    char warmup[3841];
+    char warmup[80*192+1];
     ssize_t bytes = read(fd,warmup,sizeof(warmup));
-    assert(bytes>0 && bytes<=3840);
+    assert(bytes>0 && bytes<=80*192);
+#ifdef __linux__
+    // A blocked reader with enough room for a full warmup must have
+    // enough data to survive a Dot engine read (2048 stereo frames).
+    if (fcntl(fd,F_GETPIPE_SZ)>=80*192) assert(bytes>=60*192);
+#endif
     for (int i=0;i<bytes;++i) assert(!warmup[i]);
     // Hold a full bus through two seconds' worth of incoming audio.
-    int16_t pcm[480]{};
+    int16_t pcm[OUTPUT_RATE/50]{};
     while (write(fd,pcm,sizeof(pcm))>0) {}
     assert(errno==EAGAIN);
+    // Two seconds of silent RTP while the speaker is cold must not force
+    // speech to the back of a full FIFO. Standby must still be able to end.
+    for (int i=0;i<100;++i) output.push(pcm,OUTPUT_RATE/50);
+    Media stats;
+    output.snapshot(stats,0);
+    assert(stats.queued_ms==20 && stats.primed_ms==1980 && stats.skipped_ms==0);
+    assert(output.drained());
     int64_t begin = ring_now();
     for (int i=0;i<100;++i) {
         for (auto &sample : pcm) sample = i==99 ? 3000 : -3000;
-        output.push(pcm,480);
+        output.push(pcm,OUTPUT_RATE/50);
     }
     assert(ring_now()-begin<500);
     int16_t last = 0;
@@ -98,6 +208,8 @@ static void stalled_speaker(const char *path)
     }
     output.stop(true);
     assert(last>=2500 && !bus.write_errors);
+    output.snapshot(stats,0);
+    assert(stats.skipped_ms>0 && stats.peak_ms==320 && !stats.queued_ms);
     // At most 16 queued frames plus one already being written.
     assert(bus.frames_written<=17*960);
     le_live_audio_out_close(&bus);
@@ -116,7 +228,15 @@ static void *resume_call(void *arg)
 {
     auto &test = *static_cast<BlockedCall *>(arg);
     char status[3];
-    assert(recv(test.socket,status,3,MSG_WAITALL)==3 && !memcmp(status,"RUA",3));
+    assert(read(test.socket,status,1)==1 && status[0]=='R');
+    int16_t audio[4*FRAME]{};
+    // A silent first frame must arrive too. Preload a burst as if the
+    // worker had been descheduled with a full microphone socket.
+    for (int i=FRAME;i<4*FRAME;i++) audio[i] = i%32<16 ? 3000 : -3000;
+    int64_t start = ring_now();
+    assert(write(test.socket,audio,sizeof(audio))==(ssize_t)sizeof(audio));
+    assert(recv(test.socket,status,2,MSG_WAITALL)==2 && !memcmp(status,"UA",2));
+    assert(ring_now()-start>=30);
     // The peer paused on packet four. Hold the FIFO past the normal 300 ms
     // standby grace period, then speak again before the speaker can drain.
     poll(nullptr,0,550);
@@ -151,6 +271,7 @@ int main(int argc,char **argv)
 {
     alarm(10);
     assert(argc==2);
+    packet_timing();
     stalled_speaker(argv[1]);
     int pair[2];
     assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
@@ -166,10 +287,6 @@ int main(int argc,char **argv)
     while (write(test.sink,padding,sizeof(padding))==(ssize_t)sizeof(padding))
         test.padding += sizeof(padding);
     assert(errno==EAGAIN);
-    int16_t audio[4*FRAME]{};
-    // A silent first frame must also arrive at the peer.
-    for (int i=FRAME;i<4*FRAME;i++) audio[i] = i%32<16 ? 3000 : -3000;
-    assert(write(pair[1],audio,sizeof(audio))==(ssize_t)sizeof(audio));
     rtcInitLogger(RTC_LOG_NONE,nullptr);
     static Call call;
     int reports[2];

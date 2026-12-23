@@ -333,9 +333,13 @@ assert os.getpgrp() == os.getpid()
 sock = socket.socket(fileno=0)
 sock.settimeout(2)
 time.sleep(.12)
+before = time.monotonic()
 sock.sendall(b'R')
-audio = sock.makefile('rb').read(640)
-assert len(audio)==640 and any(audio)
+# Catch up the queued pre-roll in paced 20 ms frames, even after a
+# delayed ready signal. Allow for the sender's integer millisecond clock.
+audio = sock.makefile('rb').read(4*640)
+assert len(audio)==4*640 and any(audio[:640])
+assert time.monotonic()-before >= .028
 reports = socket.socket(fileno=int(os.environ['LE_AGENT_REPORTS']))
 reports.settimeout(1)
 for i, text in enumerate([' private text\\n💬', ' red', ' red']+['"'*900]*4):

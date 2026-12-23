@@ -409,14 +409,31 @@ The worker exchanges an Opus send/receive offer via
 using `POST /v1/live/sessions`, model `gpt-live-1.2` and `store: false`.
 The capture queue holds at most six seconds including history. If setup
 exceeds this limit the agent discards the call. After setup it sends
-20 ms Opus frames, including silence, with 960 RTP ticks per packet.
-Returned Opus is decoded to 24 kHz mono and resampled onto the existing
-48 kHz stereo `audiod` system bus. A separate playback thread warms the
-speaker with silence during negotiation, keeping at most 20 ms queued
-until the first audio packet. If the bus stalls, the worker keeps reading
-the microphone and retains the newest 320 ms of pending playback. The
-parent retries partial or temporarily blocked sends for up to 500 ms per
-frame while continuing to handle mute and Action.
+20 ms Opus frames at a target 48 kbit/s, including silence, with 960 RTP
+ticks per packet. The sender catches up at up to twice real time while
+at least 100 ms remains buffered, then follows capture. The parent retries
+partial or temporarily blocked sends for up to 500 ms per frame while
+continuing to handle mute and Action.
+
+Returned Opus is decoded at 48 kHz and duplicated onto the stereo
+`audiod` system bus. In-order packets go straight to the decoder.
+A sequence gap of up to three packets allows 25 ms for reordering. The
+worker uses [Opus repair or concealment](https://opus-codec.org/docs/opus_api-1.5/group__opus__decoder.html)
+for up to 60 ms of missing audio on the [RTP clock](https://www.rfc-editor.org/rfc/rfc7587.html).
+A timestamp gap alone does not count as loss.
+
+A separate playback thread primes the cold speaker with up to 80 ms
+of silence during negotiation. The Dot can drain 2048 stereo frames
+(about 43 ms) per read. The writer stays open through handoff. During
+priming only, the worker keeps one packet of decoded digital silence
+(within one least significant bit of zero) in addition to the FIFO.
+All audio after that plays normally, including quiet speech and pauses.
+If the bus stalls, the worker keeps reading the microphone and retains
+the newest 320 ms of pending playback. `primed_ms` counts redundant
+startup silence. `skipped_ms` counts actual playback queue overflow.
+`fifo_ms` samples the bytes still in the kernel pipe after a write.
+The first write timestamp measures handoff to the bus. Physical playback
+can occur later.
 
 The `oai-events` channel receives lifecycle and transcript delta events. GPT-Live's
 [speech standby](https://developers.openai.com/api/docs/guides/live-conversations#managing-idle-sessions)

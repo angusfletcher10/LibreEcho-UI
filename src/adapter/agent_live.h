@@ -13,6 +13,7 @@
 namespace live {
 constexpr size_t SDP_SIZE = 16384;
 constexpr int FRAME = 320; // 20 ms at the capture rate
+constexpr int MIN_SEND_MS = 10; // up to twice real time after a stall
 constexpr int START_MS = 6000;
 
 // A private Unix datagram socket carries optional, lossy reports. Its
@@ -31,6 +32,7 @@ struct Media {
     uint32_t sent = 0, received = 0, lost = 0, late = 0, reordered = 0;
     uint32_t concealed_ms = 0, jitter_ms = 0;
     uint32_t queued_ms = 0, peak_ms = 0, skipped_ms = 0, stalls = 0;
+    uint32_t primed_ms = 0, fifo_ms = 0;
     uint32_t mic_peak = 0, mic_rms = 0, limited = 0;
     int32_t first_packet_ms = -1, first_play_ms = -1;
 };

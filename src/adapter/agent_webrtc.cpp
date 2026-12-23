@@ -26,7 +26,7 @@ namespace {
 using namespace live;
 constexpr uint8_t PT = 111;
 constexpr int CLOCK_RATE = 48000;
-constexpr int OUTPUT_RATE = 24000;
+constexpr int OUTPUT_RATE = CLOCK_RATE;
 constexpr int EVENT_MAX = 32768;
 std::atomic<bool> gathered{false}, failed{false};
 
@@ -37,16 +37,17 @@ class Playback {
     int16_t samples[CAP]{};
     int head = 0, count = 0;
     int peak = 0;
-    uint32_t skipped = 0, stalls = 0;
+    uint32_t skipped = 0, stalls = 0, primed = 0, fifo_ms = 0;
     int64_t first_write = 0;
-    bool closing = false, writing = false;
+    bool closing = false, writing = false, started = false;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
     pthread_t thread{};
     le_live_audio_out *bus = nullptr;
 
-    // Opening a FIFO alone doesn't wake the speaker. Keep at most 20 ms
-    // of silence ahead of the first RTP packet, even on a cold start.
+    // The Dot drains ~43 ms at a time. A cold 20 or 40 ms queue can run
+    // dry on every amplifier start. Keep 80 ms in the FIFO, replenishing
+    // 10 ms chunks faster than real time after each burst.
     void warm() {
         struct stat st{};
         if (stat(bus->path,&st) || !S_ISFIFO(st.st_mode)) return;
@@ -55,20 +56,22 @@ class Playback {
         static const int16_t silence[480*2]{};
         for (;;) {
             pthread_mutex_lock(&lock);
-            bool done = closing || count;
+            bool done = closing || started;
             pthread_mutex_unlock(&lock);
             if (done) break;
             int queued = 0;
             if (ioctl(fd,FIONREAD,&queued)) break;
-            if (queued<=(int)sizeof(silence) &&
+            if (queued<=7*(int)sizeof(silence) &&
                 write(fd,silence,sizeof(silence))<0 && errno!=EAGAIN && errno!=EINTR) break;
 #ifdef __APPLE__
             // Darwin reports zero queued bytes on a FIFO writer.
             break;
 #endif
-            poll(nullptr,0,10);
+            poll(nullptr,0,5);
         }
-        close(fd);
+        // Keep the same writer open across the handoff to the audio bus.
+        bus->fd = fd;
+        bus->opened = 1;
     }
 
     void write_loop() {
@@ -77,7 +80,7 @@ class Playback {
         for (;;) {
             pthread_mutex_lock(&lock);
             writing = false;
-            while (!closing && !count) pthread_cond_wait(&changed,&lock);
+            while (!closing && (!started || !count)) pthread_cond_wait(&changed,&lock);
             int n = count<BLOCK ? count : BLOCK;
             for (int i=0;i<n;++i) pcm[i] = samples[(head+i)%CAP];
             head = (head+n)%CAP;
@@ -86,8 +89,11 @@ class Playback {
             pthread_mutex_unlock(&lock);
             if (!n) return;
             int rc = le_live_audio_out_write(bus,pcm,n,OUTPUT_RATE);
+            int bytes = 0;
+            if (bus->opened) (void)ioctl(bus->fd,FIONREAD,&bytes);
             pthread_mutex_lock(&lock);
             stalls = bus->stalls;
+            if (bytes>=0) fifo_ms = (uint32_t)bytes/(4*CLOCK_RATE/1000);
             if (!rc && !first_write) first_write = ring_now();
             pthread_mutex_unlock(&lock);
             if (rc) {
@@ -106,6 +112,18 @@ public:
     }
     void push(const int16_t *pcm,int n) {
         pthread_mutex_lock(&lock);
+        // The peer sends Opus silence while the cold FIFO is still waking.
+        // warm() is already supplying silence. Retain just one packet of
+        // digital zero (including one LSB of decoder rounding). After any
+        // other sample, queue every packet unchanged, including pauses.
+        if (!started) {
+            for (int i=0;i<n;++i)
+                if (pcm[i]>1 || pcm[i]<-1) { started = true; break; }
+            if (!started && count+n>BLOCK) {
+                primed += count+n-BLOCK;
+                n = BLOCK-count;
+            }
+        }
         // Prefer current speech to delayed audio after a speaker stall.
         if (count+n>CAP) {
             skipped += count+n-CAP;
@@ -123,24 +141,36 @@ public:
         media.queued_ms = count/(OUTPUT_RATE/1000);
         media.peak_ms = peak/(OUTPUT_RATE/1000);
         media.skipped_ms = skipped/(OUTPUT_RATE/1000);
+        media.primed_ms = primed/(OUTPUT_RATE/1000);
+        media.fifo_ms = fifo_ms;
         media.stalls = stalls;
         if (first_write) media.first_play_ms = (int32_t)(first_write-origin);
         pthread_mutex_unlock(&lock);
     }
     bool drained() {
         pthread_mutex_lock(&lock);
-        bool idle = !count && !writing;
+        bool idle = (!started || !count) && !writing;
         pthread_mutex_unlock(&lock);
         return idle;
     }
     void stop(bool drain) {
         pthread_mutex_lock(&lock);
         closing = true;
-        if (!drain) count = 0;
+        if (!drain || !started) count = 0;
         pthread_cond_signal(&changed);
         pthread_mutex_unlock(&lock);
         pthread_join(thread,nullptr);
     }
+};
+
+// Packets normally go straight to the decoder. Only a hole in the RTP
+// sequence opens a small reorder window. Five slots also bound a burst
+// from a peer whose timestamps or sequence numbers jump.
+struct Packet {
+    int64_t arrived;
+    uint32_t timestamp;
+    uint16_t sequence, bytes;
+    unsigned char payload[2048];
 };
 
 struct Call {
@@ -151,12 +181,17 @@ struct Call {
     le_live_audio_out bus{};
     Playback output;
     Standby state{};
-    int64_t playback_until = 0;
+    int64_t playback_until = 0, next_send = 0;
     int16_t mic[FRAME]{};
     size_t used = 0;
     bool received = false;
     char reported = 0;
-    uint16_t last = 0;
+    Packet pending[5]{};
+    int queued = 0;
+    uint16_t expected = 0;
+    uint32_t remote_ssrc = 0, next_sample = 0;
+    uint32_t previous_ssrc = 0;
+    int64_t switched = -1;
     int reports = -1;
     Media media;
     int64_t origin = 0, next_report = 0, arrival = 0;
@@ -168,6 +203,10 @@ struct Call {
     void report(int64_t now, bool final = false);
     bool control();
     bool transmit();
+    bool receive(const unsigned char *p, int size, int64_t now);
+    bool release(int64_t now);
+    bool finished(int64_t now);
+    void play(const int16_t *pcm, int frames, int64_t now);
     bool playback();
     bool stream();
     bool run(const char *path, const char *curl_path);
@@ -270,63 +309,148 @@ bool Call::transmit()
         mic_energy += sample*sample;
         unsigned level = (unsigned)abs(sample);
         if (level>media.mic_peak) media.mic_peak = level;
+        if (level>=32767) ++media.limited;
     }
     unsigned char packet[1275];
     int bytes = opus_encode(encoder,mic,FRAME,packet,sizeof(packet));
     if (bytes<=0 || rtcSetTrackRtpTimestamp(track,timestamp)<0 ||
         rtcSendMessage(track,reinterpret_cast<char *>(packet),bytes)<0) return false;
     timestamp += CLOCK_RATE/50;
+    next_send = ring_now()+MIN_SEND_MS;
     ++media.sent;
     return true;
 }
 
 static unsigned word(const unsigned char *p) { return p[0]*256u+p[1]; }
 
-bool Call::playback()
+void Call::play(const int16_t *pcm, int frames, int64_t now)
 {
-    unsigned char p[2048];
-    int size = sizeof(p);
-    int rc = rtcReceiveMessage(track,reinterpret_cast<char *>(p),&size);
-    if (rc==RTC_ERR_NOT_AVAIL) return true;
-    if (rc || size<12 || (p[0]>>6)!=2) return false;
-    if ((p[1]&127)!=PT) return true;
-    // Skip CSRCs, header extensions and optional RTP padding.
-    int offset = 12+4*(p[0]&15);
-    if (p[0]&16) {
-        if (size<offset+4) return false;
-        offset += 4+4*word(p+offset+2);
-    }
-    if (p[0]&32) size -= p[size-1];
-    if (offset>=size) return false;
-    uint16_t seq = (uint16_t)word(p+2);
-    int64_t now = ring_now();
-    uint32_t rtp = word(p+4)<<16 | word(p+6);
-    if (received) {
-        int distance = (int16_t)(seq-last);
-        if (distance<=0) {
-            ++media.late;
-            return true;
-        }
-        media.lost += distance-1;
-        double gap = (now-arrival)-(uint32_t)(rtp-stamp)/48.;
-        if (fabs(gap)<2000) jitter += (fabs(gap)-jitter)/16;
-        media.jitter_ms = (uint32_t)round(jitter);
-    } else media.first_packet_ms = (int32_t)(now-origin);
-    stamp = rtp;
-    arrival = now;
-    ++media.received;
-    received = true;
-    last = seq;
-    int16_t pcm[OUTPUT_RATE*120/1000];
-    int frames = opus_decode(decoder,p+offset,size-offset,pcm,OUTPUT_RATE*120/1000,0);
-    if (frames<=0) return false;
     // Silent RTP can continue after standby. Consume it without extending
     // the drain. A resume event reopens playback on the next packet.
-    if (state.expired(now,playback_until)) return true;
+    if (state.expired(now,playback_until)) return;
     if (playback_until<now) playback_until = now;
     playback_until += frames*1000/OUTPUT_RATE;
     output.push(pcm,frames);
+}
+
+bool Call::release(int64_t now)
+{
+    int16_t pcm[OUTPUT_RATE*120/1000];
+    while (queued) {
+        int first = 0;
+        int64_t oldest = pending[0].arrived;
+        for (int i=1;i<queued;++i) {
+            if ((uint16_t)(pending[i].sequence-expected) <
+                (uint16_t)(pending[first].sequence-expected)) first = i;
+            if (pending[i].arrived<oldest) oldest = pending[i].arrived;
+        }
+        const Packet &p = pending[first];
+        unsigned missing = (uint16_t)(p.sequence-expected);
+        if (missing) {
+            if (missing<=3 && queued<5 && now-oldest<25) break;
+            media.lost += missing;
+            // RTP timestamps use 48 kHz even for a narrowband source.
+            // Recover the exact missing interval, including timestamp wrap.
+            // Opus falls back to concealment if the next packet has no FEC.
+            uint32_t gap = p.timestamp-next_sample;
+            if (missing<=3 && gap>=missing*120 && gap<=2880 && !(gap%120)) {
+                int frames = opus_decode(decoder,missing==1 ? p.payload : nullptr,
+                    missing==1 ? p.bytes : 0,pcm,(int)gap,missing==1);
+                if (frames<0 && missing==1)
+                    frames = opus_decode(decoder,nullptr,0,pcm,(int)gap,0);
+                if (frames>0) {
+                    play(pcm,frames,now);
+                    media.concealed_ms += frames*1000/OUTPUT_RATE;
+                }
+            } else if (opus_decoder_ctl(decoder,OPUS_RESET_STATE)) return false;
+            // The gap is consumed even if this packet turns out to be
+            // undecodable. Only its own duration is missing on the next pass.
+            expected = p.sequence;
+            next_sample = p.timestamp;
+        }
+        int frames = opus_decode(decoder,p.payload,p.bytes,pcm,OUTPUT_RATE*120/1000,0);
+        if (frames>0) {
+            play(pcm,frames,now);
+            expected = (uint16_t)(p.sequence+1);
+            next_sample = p.timestamp+(uint32_t)frames;
+        }
+        --queued;
+        if (first!=queued) pending[first] = pending[queued];
+    }
     return true;
+}
+
+bool Call::receive(const unsigned char *p, int size, int64_t now)
+{
+    if (size<12 || size>2048 || (p[0]>>6)!=2 || (p[1]&127)!=PT) return true;
+    // Skip CSRCs, header extensions and optional RTP padding.
+    int offset = 12+4*(p[0]&15);
+    if (p[0]&16) {
+        if (size<offset+4) return true;
+        offset += 4+4*word(p+offset+2);
+    }
+    if (p[0]&32) {
+        if (!p[size-1]) return true;
+        size -= p[size-1];
+    }
+    if (offset>=size || opus_packet_get_nb_samples(p+offset,size-offset,OUTPUT_RATE)<=0) return true;
+    uint16_t seq = (uint16_t)word(p+2);
+    uint32_t rtp = word(p+4)<<16 | word(p+6);
+    uint32_t ssrc = word(p+8)<<16 | word(p+10);
+    if (received && ssrc==remote_ssrc) {
+        bool duplicate = (int16_t)(seq-expected)<0;
+        for (int i=0;i<queued;++i) duplicate |= pending[i].sequence==seq;
+        if (duplicate) {
+            ++media.late;
+            return true;
+        }
+        if (seq==expected && queued) ++media.reordered;
+        double gap = (now-arrival)-(int32_t)(rtp-stamp)/48.;
+        if (fabs(gap)<2000) jitter += (fabs(gap)-jitter)/16;
+        media.jitter_ms = (uint32_t)round(jitter);
+    } else {
+        if (!received) media.first_packet_ms = (int32_t)(now-origin);
+        else {
+            // A delayed packet on the old SSRC must not discard pending
+            // audio from its replacement. Allow reuse after the transition.
+            if (switched>=0 && now-switched<1000 && ssrc==previous_ssrc) {
+                ++media.late;
+                return true;
+            }
+            if (opus_decoder_ctl(decoder,OPUS_RESET_STATE)) return false;
+            switched = now;
+            previous_ssrc = remote_ssrc;
+        }
+        received = true;
+        queued = 0;
+        expected = seq;
+        remote_ssrc = ssrc;
+        next_sample = rtp;
+        jitter = 0;
+        media.jitter_ms = 0;
+    }
+    stamp = rtp;
+    arrival = now;
+    ++media.received;
+    Packet &packet = pending[queued++];
+    packet.arrived = now;
+    packet.timestamp = rtp;
+    packet.sequence = seq;
+    packet.bytes = (uint16_t)(size-offset);
+    memcpy(packet.payload,p+offset,packet.bytes);
+    return release(now);
+}
+
+bool Call::playback()
+{
+    unsigned char p[2048];
+    for (int i=0;i<8;++i) {
+        int size = sizeof(p);
+        int rc = rtcReceiveMessage(track,reinterpret_cast<char *>(p),&size);
+        if (rc==RTC_ERR_NOT_AVAIL) break;
+        if (rc || !receive(p,size,ring_now())) return false;
+    }
+    return release(ring_now());
 }
 
 bool Call::run(const char *path, const char *curl_path)
@@ -336,12 +460,22 @@ bool Call::run(const char *path, const char *curl_path)
     int error;
     encoder = opus_encoder_create(16000,1,OPUS_APPLICATION_VOIP,&error);
     decoder = opus_decoder_create(OUTPUT_RATE,1,&error);
-    if (!encoder || !decoder || opus_encoder_ctl(encoder,OPUS_SET_BITRATE(24000)) ||
+    if (!encoder || !decoder || opus_encoder_ctl(encoder,OPUS_SET_BITRATE(48000)) ||
         !output.start(&bus)) return false;
     bool idle = connect_peer(curl_path) && stream();
     output.stop(idle);
     report(ring_now(),true);
     return idle && !failed && send(0,"I",1,0)==1;
+}
+
+bool Call::finished(int64_t now)
+{
+    if (!state.expired(now,playback_until)) return false;
+    // Once the grace period expires, play() drops further packets. Loss
+    // in a continuing silence stream must not keep the microphone open
+    // by perpetually leaving a packet in the reorder window.
+    queued = 0;
+    return output.drained();
 }
 
 bool Call::stream()
@@ -361,10 +495,13 @@ bool Call::stream()
             if (!playback()) return false;
             // Keep accepting speech and resume events while the writer has
             // queued audio or is blocked in a write to the speaker FIFO.
-            if (state.expired(ring_now(),playback_until) && output.drained()) return true;
+            if (finished(ring_now())) return true;
         }
-        pollfd input{0,(short)(ready ? POLLIN : 0),0};
-        int rc = poll(&input,1,5);
+        // A delayed worker can find several frames already in the Unix
+        // socket. Pace the wire too, without blocking control or playback.
+        int64_t wait = next_send-ring_now();
+        pollfd input{0,(short)(ready && wait<=0 ? POLLIN : 0),0};
+        int rc = poll(&input,1,wait>0 && wait<5 ? (int)wait : 5);
         if (rc<0 && errno==EINTR) continue;
         if (rc<0 || (input.revents&(POLLHUP|POLLERR|POLLNVAL))) return false;
         if ((input.revents&POLLIN) && !transmit()) return false;
