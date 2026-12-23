@@ -503,8 +503,12 @@ Each caller delta advances the transcript revision. Agentd drains queued
 corrections before returning an answer, cancels the old HTTP request
 when superseded, and rejects repeated IDs. The final two contiguous
 200 ms transcript blocks can straddle the Live timestamp. A delayed tail
-can complete a pending question during the settling window. Fresh
-speech needs a new delegation. Up to 32 requests can be
+can complete a pending question during the 400 ms settling window.
+When a marker arrives first, the Dot waits up to 1.2 seconds for matching
+speech. A marker more than 1.2 seconds beyond the last caller block or
+more than 400 ms after an intervening reply needs fresh caller text.
+A missing fragment invalidates that turn for actions. Fresh speech
+after the settling window needs a new delegation. Up to 32 requests can be
 handled in one call. The monitor shows a local request number, model
 start and completion, cancellation, submission, and acknowledgement.
 An acknowledgement confirms receipt by Live. It does not prove playback.

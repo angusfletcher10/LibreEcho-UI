@@ -60,7 +60,8 @@ bool live::post(Task &task, Endpoint api, const char *body, char *out, size_t ca
             assert(q.get("type").is("predicate"));
             bool yes = name=="change" || name==selected || name=="explicit" || name=="duration" ||
                        name=="clear" || name=="tomorrow" || name==scenario;
-            if ((scenario=="conflict" || scenario=="early_ack") && name=="change") yes = false;
+            if ((scenario=="conflict" || scenario=="early_ack" || scenario=="marker_first" ||
+                 scenario=="missing_prefix") && name=="change") yes = false;
             if (scenario=="wrong_action" && name=="explicit") {
                 assert(strstr(body,"pause the current radio stream"));
                 yes = false;
@@ -93,13 +94,13 @@ struct Call {
         });
     }
     int saw(Signal signal) const { return events[(int)signal]; }
-    void say(const char *text, int start, int end, char role='U') {
+    void say(const char *text, int start, int end, char role='U', int received=0) {
         Delta part;
         part.role = role;
         part.start_ms = start;
         part.end_ms = end;
         strcpy(part.text,text);
-        d.ingest("{}",Signal::None,part,end);
+        d.ingest("{}",Signal::None,part,received ? received : end);
     }
     void request(const char *id, int offset) {
         char event[256];
@@ -198,7 +199,32 @@ int main(int argc, char **argv)
     Call call;
     call.say("earlier command",0,100);
     call.say("an ordinary reply",100,200,'A');
-    if (scenario=="early_ack") {
+    if (scenario=="stale_turn" || scenario=="stale_clock") {
+        // A delegation may arrive before its transcript. Never reuse a
+        // previous spoken request when the new caller audio never arrives.
+        if (scenario=="stale_clock") call.say("Start a timer for fifteen minutes.",300,500);
+        call.request(argv[3],scenario=="stale_clock" ? 4500 : 800);
+        call.drain();
+        assert(!call.saw(Signal::Deciding) && !call.saw(Signal::Recorded) &&
+               !call.saw(Signal::Dispatched) && call.saw(Signal::Rejected)==1);
+        return 0;
+    } else if (scenario=="missing_prefix") {
+        // The missing part could be "don't". A later fragment from the
+        // same turn must not become an independent command.
+        call.say("",300,500);
+        call.say("start a timer for fifteen minutes.",500,700);
+        call.request("partial",800);
+        call.drain();
+        assert(!call.saw(Signal::Deciding) && !call.saw(Signal::Recorded) &&
+               !call.saw(Signal::Dispatched) && call.saw(Signal::Rejected)==1);
+        call.say("Please repeat that.",1400,1600,'A');
+        call.say("How many timers are running?",1800,2300);
+        call.request(argv[3],2400);
+    } else if (scenario=="marker_first") {
+        call.request(argv[3],800);
+        call.d.advance(1250);
+        call.say("How many timers are running?",300,600,'U',1300);
+    } else if (scenario=="early_ack") {
         // Observed Live order: output begins at the last caller block's
         // end, then the client delegation arrives a second later.
         call.say("How many timers are running?",800,3600);
@@ -244,8 +270,9 @@ int main(int argc, char **argv)
     call.drain();
     using S = Signal;
     auto count = [&](S signal) { return call.saw(signal); };
-    if (scenario=="early_ack") {
-        assert(count(S::ReadTimers)==1 && count(S::Verified)==1 && call.count==1);
+    if (scenario=="early_ack" || scenario=="marker_first" || scenario=="missing_prefix") {
+        assert(count(S::ReadTimers)==1 && count(S::Verified)==1 &&
+               call.count==(scenario=="missing_prefix" ? 2 : 1));
         assert(!count(S::Dispatched) && strstr(call.result,"zero timers"));
     } else if (scenario=="corrected") {
         assert(count(S::Superseded)==1 && count(S::Dispatched)==1 && count(S::Recorded)==1);

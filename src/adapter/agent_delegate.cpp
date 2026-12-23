@@ -10,6 +10,7 @@ namespace live {
 
 // Keep the same two-block window for late speech and job dispatch.
 constexpr int TAIL_MS = 400;
+constexpr int TRANSCRIPT_WAIT_MS = 1200;
 
 static void extend(Turn &turn, const Delta &part)
 {
@@ -232,7 +233,8 @@ void Delegate::ingest(const char *event, Signal signal, const Delta &part, int64
     // Live can acknowledge a question aloud before creating its delegation.
     // An intervening reply separates successive caller turns, but cannot
     // erase a question still waiting for its first request marker.
-    if (part.role=='A' && !current && part.start_ms>=last_user.end_ms) replied = true;
+    if (part.role=='A' && !current && part.start_ms>=last_user.end_ms &&
+        part.end_ms>reply_end) reply_end = part.end_ms;
     if (part.role=='U') {
         // A new delta invalidates the in-flight result even when the model
         // finishes before the next pass through the control queue.
@@ -246,15 +248,19 @@ void Delegate::ingest(const char *event, Signal signal, const Delta &part, int64
             gap.role = 'U';
             history.append(gap);
             request.valid = false;
+            // This gap consumes the preceding turn boundary. A suffix
+            // following an omitted "don't" must not start a fresh request.
+            reply_end = -1;
+            changed = now;
             return;
         }
         // Live timestamps deltas in 200 ms blocks. The final two blocks
         // can straddle the request marker. Allow a contiguous tail while
         // settling, never a later utterance or a change during the job.
-        bool new_turn = replied && !current;
-        replied = false;
-        bool tail = part.start_ms==last_user.end_ms && now-received<=TAIL_MS &&
+        bool tail = current && part.start_ms==last_user.end_ms && now-received<=TAIL_MS &&
                     part.end_ms<=int64_t(last_offset)+TAIL_MS;
+        bool new_turn = reply_end>=0 && !tail;
+        reply_end = -1;
         if (current && ((active && current==job.number) || now-received>2000 ||
                         part.end_ms>int64_t(last_offset)+TAIL_MS ||
                         (part.start_ms>=last_offset && !tail))) stop();
@@ -328,8 +334,13 @@ void Delegate::advance(int64_t now)
             finish(job.answer[0] ? job.answer : "I couldn't get a reliable answer. Please say so briefly.");
     }
     if (!current || now-received<TAIL_MS || now-changed<340) return;
-    bool waiting = revision==used || last_user.end_ms<=used_until;
-    if (waiting && now-received<1200) return;
+    // A request marker may arrive before the matching caller text.
+    // Compare positions on the Live clock even after a burst of events.
+    // A short acknowledgement directly before the marker is still valid.
+    bool waiting = revision==used || last_user.end_ms<=used_until ||
+                   last_offset>int64_t(last_user.end_ms)+TRANSCRIPT_WAIT_MS ||
+                   (reply_end>=0 && last_offset>int64_t(reply_end)+TAIL_MS);
+    if (waiting && now-received<TRANSCRIPT_WAIT_MS) return;
     if (waiting || !request.valid || !request.text[0] ||
         now-changed>8000 || now-received>4500) {
         notice(owner,Signal::Rejected,current);

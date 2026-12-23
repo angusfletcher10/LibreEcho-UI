@@ -61,11 +61,11 @@ class Delegate {
     int64_t waiting_since = 0;
     char ids[REQUEST_LIMIT][MAX_ID]{};
     int seen = 0, current = 0, revision = 0, used = 0, delivered = 0;
-    int last_offset = -1, used_until = -1;
+    int last_offset = -1, used_until = -1, reply_end = -1;
     Delta last_user;
     bool awaiting_ack[REQUEST_LIMIT]{};
     int64_t received = 0, changed = 0;
-    bool active = false, hold_write = false, replied = false;
+    bool active = false, hold_write = false;
     Task job;
     pthread_t worker{};
 

@@ -88,6 +88,10 @@ def run(scenario, tool="start_timer", key=None):
 def check():
     run("home_policy")
     run("early_ack", "timers")
+    run("stale_turn")
+    run("stale_clock")
+    run("marker_first", "timers")
+    run("missing_prefix", "timers")
     for case in ("out_of_range", "conflict", "ambiguous", "withdrawn", "multiple",
                  "example", "fraction", "unlisted", "invalid_amount", "units", "unsure",
                  "revoke", "abort"):
