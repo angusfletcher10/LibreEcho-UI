@@ -371,12 +371,14 @@ exceeds this limit the agent discards the call. After setup it sends
 Returned Opus is decoded to 24 kHz mono and resampled onto the existing
 48 kHz stereo `audiod` system bus.
 
-The `oai-events` channel receives lifecycle events only. GPT-Live's
+The `oai-events` channel receives lifecycle and transcript delta events. GPT-Live's
 [speech standby](https://developers.openai.com/api/docs/guides/live-conversations#managing-idle-sessions)
-handles turn-taking. Allow 20 seconds for the first `session.resumed`.
+handles turn-taking. Allow 20 seconds for the first resume or input or
+output transcript delta. An active call can begin without a resume event.
+Only the event type is used. The worker does not log or save transcript text.
 After a 20-second server idle timeout, `session.paused` starts a drain
-window. A resume cancels the pending close. Drain uses received audio
-duration and a short allowance for late packets. There is no per-turn
+window. A resume or new speech cancels the pending close. Drain uses received
+audio duration, capped at 1.5 seconds in case silent RTP continues. There is no per-turn
 commit, local speech gate, tool dispatch or WebSocket fallback.
 
 Keep a single raw device key in `/data/libreecho/agentd/openai.key`

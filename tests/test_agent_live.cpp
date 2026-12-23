@@ -46,6 +46,8 @@ int main(int argc, char **argv)
     assert(json_get_text(request,"sdp",sdp,sizeof(sdp))==1 && !strcmp(sdp,offer));
     assert(strstr(request,"\"idle_timeout_s\":20") && strstr(request,"\"type\":\"speech\""));
     assert(!strstr(request,"delegation") && !strstr(request,"\"tools\""));
+    assert(strstr(request,"session.input_transcript.delta"));
+    assert(strstr(request,"session.output_transcript.delta"));
     auto parse = [&](const char *body) { return read_answer(body,strlen(body),sdp); };
     assert(parse("{\"session\":{\"id\":\"test\"},\"transport\":{\"type\":\"webrtc\","
                  "\"sdp\":\"v=0\\r\\na=sendrecv\\r\\n\"}}"));
@@ -78,6 +80,17 @@ int main(int argc, char **argv)
     assert(!state.expired(69299,47000) && state.expired(69300,47000));
     assert(!state.event("{\"type\":\"error\"}",70000));
     assert(!state.event("{\"type\":\"session.closed\"}",70000));
+
+    Standby conversation{};
+    conversation.first_deadline = 20000;
+    assert(conversation.event("{\"type\":\"session.started\"}",10));
+    assert(conversation.event("{\"type\":\"session.input_transcript.delta\"}",3000));
+    assert(!conversation.expired(21000,0));
+    assert(conversation.event("{\"type\":\"session.paused\"}",24000));
+    assert(conversation.event("{\"type\":\"session.output_transcript.delta\"}",24200));
+    assert(!conversation.expired(44000,0));
+    assert(conversation.event("{\"type\":\"session.paused\"}",45000));
+    assert(!conversation.expired(46499,46500) && conversation.expired(46500,46520));
 
     char path[] = "agent-key-XXXXXX", key[32];
     int fd = mkstemp(path);

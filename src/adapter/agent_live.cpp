@@ -16,7 +16,11 @@ bool Standby::event(const char *json, int64_t now)
     if (!json_valid_object(json,strlen(json)) ||
         json_get_string_top_level(json,"type",type,sizeof(type))!=1) return false;
     if (!strcmp(type,"session.started")) started = true;
-    if (!strcmp(type,"session.resumed")) {
+    // A session may start active without sending an initial resume. Only
+    // inspect event types. RTP can carry silence for the entire session.
+    if (!strcmp(type,"session.resumed") ||
+        !strcmp(type,"session.input_transcript.delta") ||
+        !strcmp(type,"session.output_transcript.delta")) {
         resumed = true;
         paused = 0;
     }
@@ -36,6 +40,8 @@ bool request_body(const char *offer, char *out, size_t capacity)
         "\"wake_policy\":{\"type\":\"speech\"},\"idle_timeout_s\":20,"
         "\"client\":{\"data_channel\":{\"allowed_client_events\":[],"
         "\"allowed_server_events\":[{\"type\":\"session.started\"},"
+        "{\"type\":\"session.input_transcript.delta\"},"
+        "{\"type\":\"session.output_transcript.delta\"},"
         "{\"type\":\"session.resumed\"},{\"type\":\"session.paused\"},"
         "{\"type\":\"session.closed\"},{\"type\":\"error\"}]}}},"
         "\"transport\":{\"type\":\"webrtc\",\"sdp\":\"%s\"}}",escaped);

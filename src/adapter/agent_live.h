@@ -26,7 +26,9 @@ struct Standby {
         if (!resumed && now >= first_deadline) return true;
         // Media and control travel independently. Allow late audio and a
         // resume during drain before closing the microphone.
-        return paused && now >= paused+300 && now >= playback_until+100;
+        // Some peers continue sending silent RTP after a pause.
+        return paused && now >= paused+300 &&
+            (now >= playback_until+100 || now >= paused+1500);
     }
 };
 

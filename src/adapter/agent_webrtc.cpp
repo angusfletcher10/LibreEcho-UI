@@ -41,7 +41,7 @@ struct Call {
     bool connect_peer(const char *curl_path);
     bool control();
     bool transmit();
-    bool playback(bool &empty);
+    bool playback();
     bool run(const char *path, const char *curl_path);
 };
 
@@ -130,12 +130,11 @@ bool Call::transmit()
 
 static unsigned word(const unsigned char *p) { return p[0]*256u+p[1]; }
 
-bool Call::playback(bool &empty)
+bool Call::playback()
 {
     unsigned char p[2048];
     int size = sizeof(p);
     int rc = rtcReceiveMessage(track,reinterpret_cast<char *>(p),&size);
-    empty = rc==RTC_ERR_NOT_AVAIL;
     if (rc==RTC_ERR_NOT_AVAIL) return true;
     if (rc || size<12 || (p[0]>>6)!=2) return false;
     if ((p[1]&127)!=PT) return true;
@@ -186,9 +185,8 @@ bool Call::run(const char *path, const char *curl_path)
             state.first_deadline = ring_now()+20000;
         }
         if (ready) {
-            bool empty;
-            if (!playback(empty)) return false;
-            if (state.expired(ring_now(),playback_until) && (empty || !state.resumed))
+            if (!playback()) return false;
+            if (state.expired(ring_now(),playback_until))
                 return send(0,"I",1,0)==1;
         }
         pollfd input{0,(short)(ready ? POLLIN : 0),0};
