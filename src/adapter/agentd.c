@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "adapter.h"
+#include "agent_session.h"
 #include "spoken_time.h"
 #include "llm_http.h"
 #include "llm_provider.h"
@@ -21,11 +22,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <semaphore.h>
 #include <time.h>
@@ -2725,8 +2728,18 @@ int main(int argc, char **argv)
     int client_in_use[LE_AGENT_CLIENT_WORKERS] = {0};
     int client_done[LE_AGENT_CLIENT_WORKERS] = {0};
     pthread_mutex_t client_mutex;
+    const char *led_socket = LE_ADAPTER_LED_SOCK;
+#ifdef __APPLE__
+    /* Darwin has no unnamed POSIX semaphores. Unlink immediately so the
+     * worker limit has the same lifetime as the Linux in-process semaphore. */
+    char slot_name[32];
+    sem_t *slots;
+#else
     sem_t client_slots;
+    sem_t *slots = &client_slots;
+#endif
 
+    setvbuf(stdout, NULL, _IOLBF, 0);
     memset(&state, 0, sizeof(state));
     le_voice_history_init(&state.voice_history);
     strcpy(state.socket_path, DEFAULT_AGENT_SOCKET);
@@ -2759,6 +2772,8 @@ int main(int argc, char **argv)
             snprintf(state.credentials_path,
                      sizeof(state.credentials_path), "%s", argv[++i]);
         } else if (!strcmp(argv[i], "--curl") && value) {
+            if (strlen(value) >= sizeof(state.curl_path))
+                return 2;
             snprintf(state.curl_path, sizeof(state.curl_path),
                      "%s", argv[++i]);
         } else if (!strcmp(argv[i], "--audio-socket") && value) {
@@ -2777,6 +2792,10 @@ int main(int argc, char **argv)
         } else if (!strcmp(argv[i], "--tts-socket") && value) {
             snprintf(state.tts_socket, sizeof(state.tts_socket),
                      "%s", argv[++i]);
+        } else if (!strcmp(argv[i], "--led-socket") && value) {
+            if (!*value || strlen(value) >= sizeof(((struct sockaddr_un *)0)->sun_path))
+                return 2;
+            led_socket = argv[++i];
         } else if (!strcmp(argv[i], "--wake-socket") && value) {
             snprintf(state.wake_socket, sizeof(state.wake_socket),
                      "%s", argv[++i]);
@@ -2792,7 +2811,7 @@ int main(int argc, char **argv)
                     "usage: %s [--socket PATH] [--config PATH] "
                     "[--credentials PATH] [--curl PATH] "
                     "[--audio-socket PATH] [--tts-socket PATH] "
-                    "[--wake-socket PATH] [--stt-socket PATH] "
+                    "[--wake-socket PATH] [--led-socket PATH] [--stt-socket PATH] "
                     "[--timer-socket PATH] [--radio-socket PATH] "
                     "[--media-status PATH] "
                     "[--tts-first-pcm-file PATH]\n",
@@ -2870,7 +2889,15 @@ int main(int argc, char **argv)
         pthread_mutex_destroy(&state.control_mutex);
         return 1;
     }
-    if (sem_init(&client_slots, 0, LE_AGENT_CLIENT_WORKERS) != 0) {
+#ifdef __APPLE__
+    snprintf(slot_name, sizeof(slot_name), "/le-agent-%ld", (long)getpid());
+    slots = sem_open(slot_name, O_CREAT | O_EXCL, 0600, LE_AGENT_CLIENT_WORKERS);
+    if (slots != SEM_FAILED)
+        sem_unlink(slot_name);
+    if (slots == SEM_FAILED) {
+#else
+    if (sem_init(slots, 0, LE_AGENT_CLIENT_WORKERS) != 0) {
+#endif
         pthread_mutex_destroy(&client_mutex);
         pthread_mutex_destroy(&state.metrics_mutex);
         pthread_mutex_destroy(&state.control_mutex);
@@ -2885,9 +2912,9 @@ int main(int argc, char **argv)
         le_voice_playback_stop(&state.playback);
         goto fail_mutex;
     }
-    state.voice_pipeline = le_voice_pipeline_start(
+    state.voice_pipeline = le_voice_pipeline_start_agent(
         state.wake_socket, state.stt_socket,
-        voice_transcript, &state);
+        voice_transcript, &state, le_agent_session, led_socket, state.curl_path);
     if (!state.voice_pipeline) {
         close(listener);
         unlink(state.socket_path);
@@ -2927,6 +2954,13 @@ int main(int argc, char **argv)
     le_log_info("agentd: ready socket=%s provider=%s",
                 state.socket_path, state.provider->id);
     while (running) {
+        /* A signal delivered to another thread won't interrupt accept().
+         * Bound the wait so shutdown always releases an active audio turn. */
+        struct pollfd control = {listener, POLLIN, 0};
+        int ready = poll(&control, 1, 100);
+        if (!running) break;
+        if (ready == 0 || (ready < 0 && errno == EINTR)) continue;
+        if (ready < 0 || !(control.revents & POLLIN)) break;
         int client_fd = le_adapter_accept(listener);
         int slot = -1;
 
@@ -2938,7 +2972,7 @@ int main(int argc, char **argv)
         {
             int slot_wait;
             do
-                slot_wait = sem_wait(&client_slots);
+                slot_wait = sem_wait(slots);
             while (slot_wait < 0 && errno == EINTR && running);
             if (slot_wait < 0 || !running) {
                 close(client_fd);
@@ -2967,7 +3001,7 @@ int main(int argc, char **argv)
         pthread_mutex_unlock(&client_mutex);
         if (slot < 0) {
             close(client_fd);
-            sem_post(&client_slots);
+            sem_post(slots);
             continue;
         }
         {
@@ -2977,12 +3011,12 @@ int main(int argc, char **argv)
                 client_in_use[slot] = 0;
                 pthread_mutex_unlock(&client_mutex);
                 close(client_fd);
-                sem_post(&client_slots);
+                sem_post(slots);
                 continue;
             }
             job->state = &state;
             job->client_fd = client_fd;
-            job->slots = &client_slots;
+            job->slots = slots;
             job->mutex = &client_mutex;
             job->done = client_done;
             job->slot = slot;
@@ -2993,7 +3027,7 @@ int main(int argc, char **argv)
                 client_in_use[slot] = 0;
                 pthread_mutex_unlock(&client_mutex);
                 close(client_fd);
-                sem_post(&client_slots);
+                sem_post(slots);
             }
         }
     }
@@ -3002,7 +3036,11 @@ int main(int argc, char **argv)
     for (i = 0; i < LE_AGENT_CLIENT_WORKERS; ++i)
         if (client_in_use[i])
             pthread_join(client_threads[i], NULL);
-    sem_destroy(&client_slots);
+#ifdef __APPLE__
+    sem_close(slots);
+#else
+    sem_destroy(slots);
+#endif
     pthread_mutex_destroy(&client_mutex);
     if (state.stop_thread_started) {
         pthread_mutex_lock(&state.stop_mutex);
@@ -3022,7 +3060,11 @@ int main(int argc, char **argv)
     return running ? 1 : 0;
 
 fail_mutex:
-    sem_destroy(&client_slots);
+#ifdef __APPLE__
+    sem_close(slots);
+#else
+    sem_destroy(slots);
+#endif
     pthread_mutex_destroy(&client_mutex);
     pthread_mutex_destroy(&state.metrics_mutex);
     pthread_mutex_destroy(&state.control_mutex);

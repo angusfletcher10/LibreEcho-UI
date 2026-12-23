@@ -91,17 +91,19 @@ flowchart LR
   A --> D["Center and background-suppressed discovery audio"]
   S --> W["waked · Alexa on discovery plus up to two sources"]
   D --> W
-  W -->|Wake event| G["Future agentd consumer"]
-  R -->|History on request| G
-  W -->|Optional wakeword.sock events and indexed mono audio| V["LibreEcho agentd"]
+  W -->|Wake event and capture ID| G["agentd"]
+  W -->|Optional indexed mono audio| V["Legacy clients"]
   W -->|Track bearings, focus and wake| L["ringd"]
   L -->|RGB frames| LED["LibreEcho ledd"]
-  G -->|Subscribe by ID or direction| A
-  A -->|Command audio| G
+  G -->|Subscribe from the wake sample with pre-roll| A
+  R -->|Steered history| G
+  A -->|Live command audio| G
 ```
 
 The listener gets a fixed-size [versioned packet](../../src/adapter/tracking/listener.h) each 16 ms
-over `subscribe_listener`. The center and source streams correspond to
+over `subscribe_listener`. With `--libreecho` it uses `subscribe_detector`,
+which prefixes the same packets with one 64-bit capture ID per connection.
+The center and source streams correspond to
 `sample`. The discovery stream finishes one hop later and represents
 `sample - 256`. Its bearing comes from spatial evidence in the recent
 audio. Each stream has independent model history and speech gating.
@@ -109,8 +111,8 @@ Only `micd` knows microphone geometry and beamforming weights.
 
 Between conversations, the default policy hears Discovery even when
 there are no tracked sources. It also hears at most one isolated source
-while sources compete. The model never hears the center stream. The agent
-endpoint uses it for command audio.
+while sources compete. The model never hears the center stream. The Action
+button and compatibility stream use it for command audio.
 
 By default, two sources at least 40° apart must have recent
 audio above 32 RMS on the PCM16 scale. Every 80 ms, the listener compares each
@@ -198,16 +200,21 @@ While the microphone is live, each of the Dot’s 12 LEDs shows a direction.
 Empty directions are pale blue (#99D9FF at 70%). Tracked sources are red at
 100%. Each source lights the nearest LED, or both LEDs at an exact boundary.
 
-Every Alexa detection flashes the whole ring green at 100% for 200 ms.
-After the flash, a mapped source stays green at 100% while selected for
-command audio, for up to five seconds. Green wins if sources share an LED.
-A wake can have a bearing but no unique track ID. In that case, or if the
-ID disappears, only the normal blue and red display remains after the flash.
+An Alexa detection flashes the ring green for up to 200 ms. The legacy
+audio stream highlights a selected source in green for up to five seconds.
+
+An open `agentd` call takes precedence over both effects. The background
+turns yellow, the live beam direction turns green and other sources stay
+red. Green wins if directions share an LED. The beam can move and stays
+visible even without a track ID. Action starts use the centre microphone,
+so there is no green direction. Closing the call returns the ring to blue.
 
 This requires a LibreEcho-UI LED daemon with the local `visualizer` action
 `rgb` and `visualizer_rgb_supported` in its status. Stock 0.14.7 only accepts
-music levels. On an older daemon this display stays inactive. Build `waked`
-and `ringd` together because they share the private v2 ring protocol.
+music levels. On an older daemon this display stays inactive. Build `micd`,
+`waked`, `agentd` and `ringd` together for the call display. The private v3
+ring snapshot carries the call direction. `ringd` also accepts v2 snapshots
+from older listeners.
 
 Build with `make all waked` using the [local ONNX assets](eval/ALEXA.md).
 Run alongside [the private audio server](#serve-live-audio-without-recording)
@@ -268,8 +275,13 @@ With `--libreecho /run/libreecho/wakeword.sock`, the listener provides v1
 `status`, `listen`, `subscribe` and `stream_audio`. The private `subscribe_trace`
 command sends a JSON line per 80 ms block with the active policy, sample
 index, scores, selection and decision. It sends no audio. Mute closes the
-subscription. The existing agent reconnects to the event and audio sockets automatically. The stream is
-indexed 16 kHz mono PCM16 with a 24-byte LVS1 header. The agent buffers
+subscription. The current
+[agentd](../../docs/architecture/micd.md#agentd-conversation-audio) gets
+the tracking socket through `subscribe` and requests its own directional
+turn directly from `micd`. Phase 1 consumes this audio locally.
+
+The compatibility stream shown by Dot Monitor is indexed 16 kHz mono
+PCM16 with a 24-byte LVS1 header. The older installed agent buffers
 center-mic audio up to the decision. On a wake with a known source, the
 next five seconds use that source while it exists. If the ID disappears
 or is unknown, audio falls back to the center mic. Mute closes the stream

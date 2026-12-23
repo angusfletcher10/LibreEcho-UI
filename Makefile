@@ -124,7 +124,7 @@ BTD_OBJECTS = $(BTD_SOURCES:src/%.c=$(BUILD)/%.o)
 AIRPLAYD_OBJECTS = $(AIRPLAYD_SOURCES:src/%.c=$(BUILD)/%.o)
 TTSD_OBJECTS = $(TTSD_SOURCES:src/%.c=$(BUILD)/%.o)
 STTD_OBJECTS = $(STTD_SOURCES:src/%.c=$(BUILD)/%.o)
-AGENTD_OBJECTS = $(AGENTD_SOURCES:src/%.c=$(BUILD)/%.o)
+AGENTD_OBJECTS = $(AGENTD_SOURCES:src/%.c=$(BUILD)/%.o) $(BUILD)/adapter/agent_session.o
 ESPHOMED_OBJECTS = $(ESPHOMED_SOURCES:src/%.c=$(BUILD)/%.o)
 LIVED_OBJECTS = $(LIVED_SOURCES:src/%.c=$(BUILD)/%.o)
 LOGD_OBJECTS = $(LOGD_SOURCES:src/%.c=$(BUILD)/%.o)
@@ -229,9 +229,43 @@ $(BUILD)/libreecho-ttsd: $(TTSD_OBJECTS)
 $(BUILD)/libreecho-sttd: $(STTD_OBJECTS)
 	$(CROSS_COMPILE)$(CC) $(CFLAGS) $(STTD_OBJECTS) $(LDFLAGS) -o $@
 
+# Keep C++ local to the conversation loop. No C++ runtime dependencies.
+$(BUILD)/adapter/agent_session.o: src/adapter/agent_session.cpp src/adapter/agent_session.h
+	@mkdir -p $(@D)
+	$(CROSS_COMPILE)$(CXX) $(CPPFLAGS) $(filter-out -std=%,$(CFLAGS)) $(CXXFLAGS) \
+		-std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -MMD -MP -Isrc -c $< -o $@
+
 $(BUILD)/libreecho-agentd: $(AGENTD_OBJECTS)
 	$(CROSS_COMPILE)$(CC) $(CFLAGS) $(AGENTD_OBJECTS) $(LDFLAGS) \
 		-lpthread -lm -o $@
+
+# The per-call media process owns the native WebRTC dependencies. Neither
+# the HTTP daemon nor the capture loop needs their headers or runtime.
+AGENT_RTC_LIBS ?= -ldatachannel -lopus -lpthread -lm
+AGENT_RTC_FLAGS = $(CPPFLAGS) $(filter-out -std=%,$(CFLAGS)) $(CXXFLAGS) \
+	-std=c++17 -Wall -Wextra -Werror -Isrc $(AGENT_RTC_CPPFLAGS)
+AGENT_RTC_COMMON = src/adapter/agent_live.cpp $(BUILD)/json.o \
+	$(BUILD)/adapter/live_audio_out.o $(BUILD)/adapter/radio_resample.o
+
+.PHONY: agent-webrtc install-agent-webrtc
+agent-webrtc: $(BUILD)/libreecho-agentd $(BUILD)/libreecho-agent-webrtc
+
+install-agent-webrtc: agent-webrtc
+	install -d $(DESTDIR)$(PREFIX)/sbin $(DESTDIR)$(PREFIX)/libexec
+	install -m 0755 $(BUILD)/libreecho-agentd $(DESTDIR)$(PREFIX)/sbin/
+	install -m 0755 $(BUILD)/libreecho-agent-webrtc $(DESTDIR)$(PREFIX)/libexec/
+
+$(BUILD)/libreecho-agent-webrtc: src/adapter/agent_webrtc.cpp src/adapter/agent_signaling.cpp \
+		$(AGENT_RTC_COMMON) $(BUILD)/adapter/llm_http.o src/adapter/agent_live.h
+	$(CROSS_COMPILE)$(CXX) $(AGENT_RTC_FLAGS) $(filter-out %.h,$^) $(LDFLAGS) $(AGENT_RTC_LIBS) -o $@
+
+.PHONY: test-agent-webrtc
+test-agent-webrtc: $(BUILD)/test-agent-webrtc
+	@bus=$$(mktemp) && trap 'rm -f "$$bus"' EXIT && $< "$$bus"
+
+$(BUILD)/test-agent-webrtc: tests/test_agent_webrtc.cpp $(AGENT_RTC_COMMON) \
+		src/adapter/agent_webrtc.cpp src/adapter/agent_live.h
+	$(CROSS_COMPILE)$(CXX) $(AGENT_RTC_FLAGS) $< $(AGENT_RTC_COMMON) $(LDFLAGS) $(AGENT_RTC_LIBS) -o $@
 
 # The shared supervisor ships in the image like the other daemons, so it is
 # built with the same language level, warnings and feature macros rather than a

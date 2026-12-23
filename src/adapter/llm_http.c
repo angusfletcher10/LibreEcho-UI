@@ -109,13 +109,23 @@ static int build_config(const struct le_llm_http_request *request,
                           ca_bundle) < 0)
             return -1;
     }
+    if (request->timeout_ms) {
+        char seconds[24];
+        if (request->timeout_ms > 45000U)
+            return -1;
+        snprintf(seconds, sizeof(seconds), "%u.%03u",
+                 request->timeout_ms / 1000U, request->timeout_ms % 1000U);
+        if (append_config(config, size, &used, "max-time = %s\n", seconds) < 0)
+            return -1;
+    }
     if (used >= size ||
         snprintf(config + used, size - used,
                  "silent\nshow-error\nno-buffer\n"
-                 "connect-timeout = 10\nmax-time = 45\n"
+                 "connect-timeout = 10\n%s"
                  "proto = \"=%s\"\nproto-redir = \"=%s\"\n"
                  "%s"
                  "write-out = \"\\n%s%%{http_code}\\n\"\n",
+                 request->timeout_ms ? "" : "max-time = 45\n",
                  request->allow_insecure_http ? "http,https" : "https",
                  request->allow_insecure_http ? "http,https" : "https",
                  request->allow_insecure_http ? "" : "tlsv1.2\n",
@@ -265,9 +275,12 @@ int le_llm_http_execute(const char *curl_path,
         }
         close(body_pipe[0]);
         close(output_pipe[1]);
-        snprintf(config_path, sizeof(config_path),
-                 "/proc/self/fd/%d", config_pipe[0]);
-        execl(curl_path, curl_path, "--config", config_path,
+#ifdef __APPLE__
+        snprintf(config_path, sizeof(config_path), "/dev/fd/%d", config_pipe[0]);
+#else
+        snprintf(config_path, sizeof(config_path), "/proc/self/fd/%d", config_pipe[0]);
+#endif
+        execl(curl_path, curl_path, "--disable", "--config", config_path,
               "--data-binary", "@-", (char *)NULL);
         _exit(127);
     }
@@ -277,12 +290,14 @@ int le_llm_http_execute(const char *curl_path,
     body_pipe[0] = -1;
     close(output_pipe[1]);
     output_pipe[1] = -1;
-    if (write_all(config_pipe[1], config, strlen(config)) < 0 ||
-        write_all(body_pipe[1], request->body,
-                  strlen(request->body)) < 0)
+    /* curl needs EOF on --config before it starts draining stdin. An SDP
+     * offer can exceed the capacity of the body pipe. */
+    if (write_all(config_pipe[1], config, strlen(config)) < 0)
         goto cleanup;
     close(config_pipe[1]);
     config_pipe[1] = -1;
+    if (write_all(body_pipe[1], request->body, strlen(request->body)) < 0)
+        goto cleanup;
     close(body_pipe[1]);
     body_pipe[1] = -1;
     if (read_output(output_pipe[0], request, event_fn, event_context,

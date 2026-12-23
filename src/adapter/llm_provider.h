@@ -20,6 +20,8 @@ struct le_llm_http_request {
     int accept_sse;
     /* Set only after endpoint validation permits a configured LAN HTTP URL. */
     int allow_insecure_http;
+    /* Zero keeps the provider default. A shorter deadline can bound setup. */
+    unsigned int timeout_ms;
 };
 
 struct le_llm_auth_session {

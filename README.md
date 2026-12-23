@@ -26,6 +26,14 @@ See the [signal path](docs/architecture/micd.md), [Dot Monitor](tools/micd/monit
 and [audio regression tests](tools/micd/README.md#build-and-validation).
 The host tests require Python 3 with NumPy and Node.js.
 
+The standard `libreecho-agentd` build includes the
+[C++17 conversation loop](docs/architecture/micd.md#agentd-conversation-audio).
+With the tracking listener it consumes directional audio locally until a
+device key is provisioned. The [Phase 2 WebRTC build](docs/architecture/micd.md#gpt-live-webrtc)
+adds GPT-Live conversations through the shared audio bus. Test capture with
+`python3 -B tests/test_tracking_agent.py`. The test supplies its own audio,
+wake scores and private sockets. No API key or device is required.
+
 ## Current state at a glance
 
 The project has several different evidence levels. They must not be confused:

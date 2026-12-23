@@ -34,7 +34,8 @@ flowchart LR
   WAK -->|"hold_source"| AUD
   WAK -->|"direction snapshots<br/>no audio"| RNG["ringd"]
   RNG -->|"visualizer frames"| LED["ledd and the 12-pixel ring"]
-  WAK -->|"wake event and<br/>command audio"| AGT["LibreEcho agent"]
+  WAK -->|"wake event and capture ID"| AGT["agentd"]
+  AUD -->|"directional history and live PCM"| AGT
   PRIV["Mute switch and<br/>software mute"] -.->|"checked on every read"| AUD
 ```
 
@@ -206,6 +207,8 @@ reads too slowly loses its own connection and cannot hold up anyone else.
 | Request | Returns |
 |---|---|
 | `subscribe_listener` | One fixed-size packet per hop for `waked` with the centre microphone, discovery beam, each confirmed source, IDs, angles and growth directions. |
+| `subscribe_detector` | A little-endian 64-bit capture ID followed by the same listener packets. |
+| `subscribe_turn(capture_id, first, azimuth)` | Steered history from the specified sample followed by live mono PCM. A button request replaces `azimuth` with `button:true`. |
 | `subscribe_source(id)` | The audio of one source. Ends if that ID goes away, and never switches to another source. |
 | `subscribe_direction(azimuth, follow)` | A beam at a fixed angle, or one that follows nearby speech. |
 | `subscribe_raw` | The raw nine-lane frames. |
@@ -318,7 +321,110 @@ Here is an example of a wake event on standard output.
 for the extra source. An unknown source ID is `null` on standard output
 and `0` in `wake_detected` on the agent socket. Every wake has an angle.
 
-## Standing in for the stock listener
+## agentd conversation audio
+
+Build the standard agent with `make build/libreecho-agentd`. The
+[C++17 session loop](../../src/adapter/agent_session.cpp) runs in its
+capture worker. The hybrid listener's subscription reply supplies the
+private tracking socket. This replaces the speech-recognition path for
+that connection. The existing control API remains available. There is
+no second agent process or feature switch.
+
+1. Hybrid `waked` reads the capture ID from `subscribe_detector`. Each wake
+   carries that ID, the trigger and delivery samples, angle and optional
+   source ID. Build tracking `micd` and hybrid `waked` together.
+2. The agent requests `subscribe_turn` from 160 ms before the trigger.
+   A missing source ID is fine. An acoustic wake without a valid angle
+   is rejected. An Action press requests the calibrated centre mic from
+   the press onward. A second press ends listening.
+3. `micd` checks the capture ID and three-second history boundary. It
+   queues the steered history, then follows the selected bearing. The
+   first spatial output overlaps the history by one 16 ms hop, so it
+   is discarded. The stream stays directional beyond the old five-second
+   hold. Directional tracking cannot guarantee speaker identity.
+4. The first complete frame triggers two short cyan flashes through
+   `ledd` when no directional ring is configured. With `--ring`, the
+   listener sets `call_ring` on the wake event. The agent marks its
+   `subscribe_turn` request with `"call":true` and leaves feedback to
+   `ringd`. Without a device key the agent consumes PCM locally and
+   reports sample counts. Silent frames count as live capture. The session loop does
+   no local voice activity detection. A 120-second cap, 1.2 seconds
+   without a complete frame, mute or socket loss ends the turn. A new
+   capture rejects outstanding requests from the old sample clock.
+
+Run `python3 -B tests/test_tracking_agent.py` from the repository root
+for a paced three-daemon test with simulated hardware and classifier.
+
+### GPT-Live WebRTC
+
+The first complete frame starts a single-use C++ media worker when a device
+key is present. The listener must advertise `call_ring`. This checks the
+configuration only. It cannot confirm that the physical LEDs are lit.
+The worker has no microphone device access through the agent protocol.
+It receives only the selected PCM stream over a private socket. Mute,
+Action, lost capture and shutdown terminate the worker even during DNS,
+HTTPS or playback. The agent clears its queue before returning to idle.
+Samples already handed to the system playback FIFO may still drain.
+
+The worker exchanges an Opus send/receive offer via
+[GPT-Live WebRTC](https://developers.openai.com/api/docs/guides/voice-webrtc)
+using `POST /v1/live/sessions`, model `gpt-live-1.2` and `store: false`.
+The capture queue holds at most six seconds including history. If setup
+exceeds this limit the agent discards the call. After setup it sends
+20 ms Opus frames, including silence, with 960 RTP ticks per packet.
+Returned Opus is decoded to 24 kHz mono and resampled onto the existing
+48 kHz stereo `audiod` system bus.
+
+The `oai-events` channel receives lifecycle and transcript delta events. GPT-Live's
+[speech standby](https://developers.openai.com/api/docs/guides/live-conversations#managing-idle-sessions)
+handles turn-taking. Allow 20 seconds for the first resume or input or
+output transcript delta. An active call can begin without a resume event.
+Only the event type is used. The worker does not log or save transcript text.
+After a 20-second server idle timeout, `session.paused` starts a drain
+window. A resume or new speech cancels the pending close. Drain uses received
+audio duration, capped at 1.5 seconds in case silent RTP continues. There is no per-turn
+commit, local speech gate, tool dispatch or WebSocket fallback.
+
+Keep a single raw device key in `/data/libreecho/agentd/openai.key`
+under a service-private directory. The file must be owned by the service
+user, mode 0600, with one link. Replace it atomically to rotate it or
+remove it to disable future connections. End any current call first.
+The key is read afresh by each worker. Never package it or pass it on
+the command line. The worker reuses the provider HTTP helper and the
+executable selected by `agentd --curl`. The helper passes the bearer header
+through a private config pipe and the offer through stdin. It uses
+`LE_AGENT_CA_BUNDLE` for trust and a 4.5-second request deadline.
+Cancelling the call stops the worker and any outstanding curl process.
+
+#### Build and verify
+
+Use CMake, OpenSSL and Opus development files for the build
+target. Stage libdatachannel with media enabled. For a native Linux build
+with Opus in the system paths, run the following from the UI root.
+
+```sh
+prefix="$PWD/build/rtc/install"
+git clone --branch v0.24.0 --depth 1 --recurse-submodules --shallow-submodules \
+    https://github.com/paullouisageneau/libdatachannel.git build/rtc/libdatachannel
+test "$(git -C build/rtc/libdatachannel rev-parse HEAD)" = 8c31097ea78f051e857d0aa1b2f6efb26cd12b7e || exit 1
+cmake -S build/rtc/libdatachannel -B build/rtc/obj -DNO_WEBSOCKET=ON \
+    -DNO_EXAMPLES=ON -DNO_TESTS=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$prefix"
+cmake --build build/rtc/obj --target install -j4
+export AGENT_RTC_CPPFLAGS="-I$prefix/include"
+export LDFLAGS="-L$prefix/lib -Wl,-rpath,$prefix/lib"
+make agent-webrtc test-agent-webrtc
+sh tests/test_agent_live.sh
+```
+
+The loopback test replaces HTTPS with a local peer and uses synthetic
+audio. No test needs an API key. For a target build, use ARM libraries,
+set `AGENT_RTC_LIBS` for the target linker and omit the host rpath.
+`make install-agent-webrtc DESTDIR=...` stages both binaries inside
+the assistant payload. Include their runtime libraries separately.
+Hardware acceptance still needs an authenticated call, follow-on speech
+without another wake, LED verification, idle close and physical mute.
+
+## Compatibility with the stock listener
 
 `waked` can also serve LibreEcho's existing
 `/run/libreecho/wakeword.sock`, so the installed agent connects to it
@@ -326,7 +432,7 @@ without changes. It answers `status`, `subscribe`, `listen` and
 `stream_audio`, and sends `wake_detected` events carrying the source ID and
 angle.
 
-The audio stream it gives the agent is the centre microphone until a wake
+The compatibility `stream_audio` feed for older clients uses the centre microphone until a wake
 with a known source, then that source's cleaned-up stream for five seconds,
 then the centre again. It never switches to a different speaker who happens
 to take over the same slot. On mute the audio clients are disconnected so
@@ -344,11 +450,15 @@ through the device speaker can trigger a false wake.
 command audio about every 48 ms, plus updates on focus changes, changes in
 track count and wake events. These messages contain no audio.
 
-- Empty directions are pale blue at 70%. Tracked sources are red at 100%.
-- An Alexa detection flashes the whole ring green at 100% for 200 ms,
-  including detections without an assigned source.
-- A mapped source stays green while selected for command audio, for up to
-  five seconds. A missing or unassigned source leaves just blue and red.
+- While idle, empty directions are pale blue at 70%. Tracked sources are
+  red at 100%. A wake flashes green for up to 200 ms. The legacy stream
+  highlights its selected source for up to five seconds.
+- During a conversation the background is yellow. Green follows the live
+  microphone beam, including when the wake has no source ID. Other sources
+  are red. An Action start uses the centre microphone and has no green target.
+  The call display takes precedence over wake flashes and legacy focus.
+- `micd` includes the call bearing in each listener packet while the marked
+  stream is open. Closing it restores the idle display. Muting releases the ring.
 
 `ringd` submits RGB frames to `ledd` through `/run/libreecho/led.sock`.
 Brightness is relative to the lower of the global and listening limits.

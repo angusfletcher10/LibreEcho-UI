@@ -29,8 +29,9 @@ inline int focus_slot(Focus focus, const Listener *p)
 class Stock {
 public:
     /* Bind a new socket. Null, with errno set, if the path is taken. */
-    static std::unique_ptr<Stock> open(const char *path);
+    static std::unique_ptr<Stock> open(const char *path, const char *tracking, bool call_ring);
     ~Stock();
+    void start_capture(uint64_t id) { capture_id = id; }
     /* Accept and answer clients, and stream this packet's command audio.
      * A null packet only serves clients, for use while muted. Returns the
      * one-based source slot actually used for command audio, or zero. */
@@ -49,7 +50,8 @@ private:
         size_t used = 0;
         char line[256] = {};
     };
-    explicit Stock(const char *path) : path(path) {}
+    Stock(const char *path, const char *tracking, bool call_ring)
+        : path(path), tracking(tracking), call_ring(call_ring) {}
     void broadcast(Mode mode, const void *buf, size_t size);
     void notify(const Detection &hit, const char *model);
     void status(char out[768]) const;
@@ -57,9 +59,11 @@ private:
 
     int fd = -1;
     const char *path;
+    const char *tracking;
+    bool call_ring;
     struct stat node = {};
     Client clients[CLIENTS];
-    uint64_t next = 0, frames = 0, detections = 0;
+    uint64_t next = 0, frames = 0, detections = 0, capture_id = 0;
     Focus focus;
     int sources = 0;
     bool conversation = false;

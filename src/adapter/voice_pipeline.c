@@ -69,6 +69,9 @@ struct le_voice_pipeline {
     int running;
     char wake_socket[LE_ADAPTER_PATH_MAX];
     char stt_socket[LE_ADAPTER_PATH_MAX];
+    le_agent_session_fn session;
+    const char *led;
+    const char *curl_path;
     le_voice_pipeline_transcript_fn transcript_callback;
     void *callback_context;
     le_voice_pipeline_outcome_fn outcome_callback;
@@ -257,7 +260,7 @@ static int connect_socket(const char *path)
     return fd;
 }
 
-static int subscribe(const char *path, const char *command)
+static int subscribe(const char *path, const char *command, char *tracking)
 {
     char request[192];
     char response[LE_ADAPTER_MSG_MAX];
@@ -274,6 +277,12 @@ static int subscribe(const char *path, const char *command)
         write_all(fd, request, (size_t)length) < 0 ||
         read_line(fd, response, sizeof(response)) < 0 ||
         !strstr(response, "\"ok\":true")) {
+        close(fd);
+        return -1;
+    }
+    if (tracking && strstr(response,"\"tracking_socket\"") &&
+        (json_get_string(response,"tracking_socket",tracking,LE_ADAPTER_PATH_MAX)!=1 ||
+         !tracking[0])) {
         close(fd);
         return -1;
     }
@@ -425,7 +434,7 @@ static int start_recognition(struct le_voice_pipeline *pipeline,
      */
     if (!stop_window)
         emit_turn_begin(pipeline, detection_sample);
-    fd = subscribe(pipeline->stt_socket, "recognize_stream");
+    fd = subscribe(pipeline->stt_socket, "recognize_stream", NULL);
 
     /* Non-blocking: while sttd is busy transcribing it stops reading, and a
        blocking write here would stall the loop that has to collect the
@@ -597,6 +606,19 @@ static uint64_t env_milliseconds(const char *name, uint64_t fallback,
     return !*end && value >= minimum && value <= 600000UL ? value : fallback;
 }
 
+int le_voice_session_running(struct le_voice_pipeline *pipeline)
+{
+    return pipeline_running(pipeline);
+}
+
+void le_voice_session_audio(struct le_voice_pipeline *pipeline, int active)
+{
+    pthread_mutex_lock(&pipeline->mutex);
+    pipeline->metrics.audio_connected = active;
+    if (active) ++pipeline->metrics.wake_events;
+    pthread_mutex_unlock(&pipeline->mutex);
+}
+
 static void *capture_worker(void *opaque)
 {
     struct le_voice_pipeline *pipeline = opaque;
@@ -619,12 +641,24 @@ static void *capture_worker(void *opaque)
         int poll_result;
 
         if (wake_fd < 0) {
-            wake_fd = subscribe(pipeline->wake_socket, "subscribe");
+            char tracking[LE_ADAPTER_PATH_MAX] = {0};
+            wake_fd = subscribe(pipeline->wake_socket, "subscribe", tracking);
             set_connection_metric(pipeline, 1, wake_fd >= 0);
+            if (wake_fd >= 0 && tracking[0] && pipeline->session) {
+                close_connection(pipeline, &audio_fd, 0);
+                if (stt_fd >= 0) close_recognition(pipeline, &stt_fd);
+                recognition_active = 0;
+                pipeline->ring_count = 0;
+                memset(pipeline->pcm_ring, 0, sizeof(pipeline->pcm_ring));
+                pipeline->session(wake_fd, tracking, pipeline->led,
+                                  pipeline->curl_path, pipeline);
+                close_connection(pipeline, &wake_fd, 1);
+                continue;
+            }
         }
-        if (audio_fd < 0) {
+        if (wake_fd >= 0 && audio_fd < 0) {
             audio_fd = subscribe(
-                pipeline->wake_socket, "stream_audio");
+                pipeline->wake_socket, "stream_audio", NULL);
             set_connection_metric(pipeline, 0, audio_fd >= 0);
         }
         if (wake_fd < 0 || audio_fd < 0) {
@@ -967,6 +1001,15 @@ struct le_voice_pipeline *le_voice_pipeline_start(
     const char *wake_socket, const char *stt_socket,
     le_voice_pipeline_transcript_fn transcript, void *context)
 {
+    return le_voice_pipeline_start_agent(wake_socket, stt_socket, transcript,
+                                         context, NULL, NULL, NULL);
+}
+
+struct le_voice_pipeline *le_voice_pipeline_start_agent(
+    const char *wake_socket, const char *stt_socket,
+    le_voice_pipeline_transcript_fn transcript, void *context,
+    le_agent_session_fn session, const char *led, const char *curl_path)
+{
     struct le_voice_pipeline *pipeline;
 
     if (!wake_socket || !stt_socket || !transcript ||
@@ -979,6 +1022,9 @@ struct le_voice_pipeline *le_voice_pipeline_start(
     strcpy(pipeline->wake_socket, wake_socket);
     strcpy(pipeline->stt_socket, stt_socket);
     pipeline->transcript_callback = transcript;
+    pipeline->session = session;
+    pipeline->led = led;
+    pipeline->curl_path = curl_path;
     pipeline->callback_context = context;
     pipeline->recognition_timeout_ms = RECOGNITION_TIMEOUT_MS;
     /* Tests shorten the stop window and its grace to exercise the

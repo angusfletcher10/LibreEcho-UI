@@ -1,0 +1,95 @@
+#define _POSIX_C_SOURCE 200809L
+#include "agent_live.h"
+extern "C" {
+#include "json.h"
+}
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace live {
+bool Standby::event(const char *json, int64_t now)
+{
+    char type[80];
+    if (!json_valid_object(json,strlen(json)) ||
+        json_get_string_top_level(json,"type",type,sizeof(type))!=1) return false;
+    if (!strcmp(type,"session.started")) started = true;
+    // A session may start active without sending an initial resume. Only
+    // inspect event types. RTP can carry silence for the entire session.
+    if (!strcmp(type,"session.resumed") ||
+        !strcmp(type,"session.input_transcript.delta") ||
+        !strcmp(type,"session.output_transcript.delta")) {
+        resumed = true;
+        paused = 0;
+    }
+    if (!strcmp(type,"session.paused")) paused = now;
+    return strcmp(type,"error") && strcmp(type,"session.closed");
+}
+
+bool request_body(const char *offer, char *out, size_t capacity)
+{
+    static char escaped[SDP_SIZE*6];
+    if (!offer || strncmp(offer,"v=0",3) || strlen(offer)>=SDP_SIZE) return false;
+    json_escape(escaped,sizeof(escaped),offer);
+    int n = snprintf(out,capacity,
+        "{\"session\":{\"model\":\"gpt-live-1.2\",\"store\":false,"
+        "\"instructions\":\"Answer conversationally and concisely. You have no tools. "
+        "Do not delegate or claim to perform actions.\","
+        "\"wake_policy\":{\"type\":\"speech\"},\"idle_timeout_s\":20,"
+        "\"client\":{\"data_channel\":{\"allowed_client_events\":[],"
+        "\"allowed_server_events\":[{\"type\":\"session.started\"},"
+        "{\"type\":\"session.input_transcript.delta\"},"
+        "{\"type\":\"session.output_transcript.delta\"},"
+        "{\"type\":\"session.resumed\"},{\"type\":\"session.paused\"},"
+        "{\"type\":\"session.closed\"},{\"type\":\"error\"}]}}},"
+        "\"transport\":{\"type\":\"webrtc\",\"sdp\":\"%s\"}}",escaped);
+    return n>0 && (size_t)n<capacity;
+}
+
+static bool member(const char *&s, size_t &n, const char *name)
+{
+    json_member fields[16];
+    size_t count;
+    if (json_object_members(s,n,fields,16,&count)) return false;
+    bool found = false;
+    for (size_t i=0;i<count;++i) {
+        const auto &f = fields[i];
+        if (f.name_len!=strlen(name) || memcmp(f.name,name,f.name_len)) continue;
+        if (found) return false;
+        found = true;
+        s = f.value;
+        n = f.value_len;
+    }
+    return found;
+}
+
+bool read_answer(const char *body, size_t length, char *sdp)
+{
+    // SDP contains escaped CRLF, which the single-line getters reject.
+    static char wrapped[SDP_SIZE*2+64];
+    if (!member(body,length,"transport") || !member(body,length,"sdp") ||
+        !length || *body!='"' || length>sizeof(wrapped)-16) return false;
+    snprintf(wrapped,sizeof(wrapped),"{\"sdp\":%.*s}",(int)length,body);
+    return json_get_text(wrapped,"sdp",sdp,SDP_SIZE)==1 && !strncmp(sdp,"v=0\r\n",5);
+}
+
+bool read_key(const char *path, char *key, size_t capacity)
+{
+    int fd = open(path,O_RDONLY|O_NONBLOCK|O_CLOEXEC|O_NOFOLLOW);
+    if (fd<0) return false;
+    struct stat st{};
+    bool ok = !fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_uid==geteuid() &&
+        (st.st_mode&07777)==0600 && st.st_nlink==1 && st.st_size>0 &&
+        (uint64_t)st.st_size<capacity && read(fd,key,capacity)==st.st_size;
+    close(fd);
+    if (!ok) return false;
+    size_t n = (size_t)st.st_size;
+    if (key[n-1]=='\n') --n;
+    key[n] = 0;
+    for (size_t i=0;i<n;i++)
+        if ((unsigned char)key[i]<33 || (unsigned char)key[i]>126) return false;
+    return n>0;
+}
+} // namespace live

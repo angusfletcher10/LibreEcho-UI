@@ -1,0 +1,275 @@
+"""Exercise actual tracking micd, waked and agentd with a synthetic wake score."""
+from contextlib import contextmanager, ExitStack
+import os
+from pathlib import Path
+import json
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+from test_mic_tracking import audio_status, call, request, wait_for
+
+
+@contextmanager
+def child(argv):
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, bufsize=0, start_new_session=True)
+    try:
+        yield proc
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=2)
+        proc.stdout.close()
+
+
+def expect(proc, prefix):
+    assert select.select([proc.stdout], [], [], 4)[0], f'timed out waiting for {prefix}'
+    line = proc.stdout.readline().decode().strip()
+    assert line.startswith(prefix), (prefix, line, proc.poll())
+    return dict(field.split('=') for field in line.split()[1:])
+
+
+def feedback(server, name):
+    with server.accept()[0] as conn:
+        conn.settimeout(1)
+        with conn.makefile('rb') as stream:
+            msg = json.loads(stream.readline())
+        assert msg['cmd'] == 'pattern'
+        assert msg['args']['owner'] == 'agent-session'
+        assert msg['args']['name'] == name
+
+
+def build(root):
+    flags = ['CFLAGS=-O2 -D_DARWIN_C_SOURCE -Dst_mtim=st_mtimespec'] if sys.platform == 'darwin' else []
+    subprocess.run(['make', '-j4', f'BUILD={root}', f'TRACKING_CPPFLAGS=-DPATH_ROOT=\\"{root}\\"',
+                    f'CXXFLAGS=-DLE_AGENT_KEY=\\"{root}/key\\" -DLE_AGENT_RTC=\\"{root}/rtc\\"',
+                    *flags, 'tracking-micd', f'{root}/libreecho-agentd'], check=True, timeout=90)
+    # Replace only the ONNX classifier. Real detector still requires sustained
+    # audio, multiple supporting scores and the normal arbitration interval.
+    model = root/'model.cpp'
+    model.write_text("""
+#include "model.h"
+struct TestModel final : Model {
+    void reset(History &h) const override { h = {}; }
+    float score(History &h, const int16_t *) override {
+        ++h.frames;
+        return h.frames == 7 || h.frames == 8 ? .95f : 0.f;
+    }
+};
+std::unique_ptr<Model> model_open(const char *, const char *) {
+    return std::make_unique<TestModel>();
+}
+""")
+    wake = Path('src/adapter/tracking/wake')
+    sources = [src for src in sorted(wake.glob('*.cpp')) if src.name != 'model.cpp']
+    subprocess.run(['c++', '-std=c++20', '-Wall', '-Wextra', '-Werror', '-D_DARWIN_C_SOURCE',
+                    '-D_POSIX_C_SOURCE=200809L', f'-DPATH_ROOT="{root}"', '-I', wake,
+                    *sources, wake.parent/'capture.cpp', model, '-pthread', '-lm', '-o', root/'waked'],
+                   check=True, timeout=45)
+
+
+def check_call_display(agent, wake, led, display, muted):
+    root = wake.parent.parent
+
+    def worker():
+        marker = root/'streaming'
+        wait_for(marker.exists)
+        pid = int(marker.read_text())
+        marker.unlink()
+        return pid
+
+    def stopped(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        raise AssertionError('WebRTC worker survived capture shutdown')
+
+    # Observe the real micd -> waked -> ringd datagrams. Keep the LED
+    # fallback socket open to catch patterns that would hide the call.
+    def snapshot(predicate):
+        deadline = time.monotonic()+3
+        while time.monotonic() < deadline:
+            _, version, count, *fields = struct.unpack('<q10i', display.recv(64))
+            assert version == 0x52494e03
+            if predicate(count, fields[-2]):
+                return
+        raise AssertionError('missing ring update')
+
+    snapshot(lambda count, call: 1 <= call <= 36)
+    first = worker()
+    assert not select.select([led], [], [], 0)[0], 'cyan pattern obscures the call'
+    assert call(wake, 'listen')['listening']
+    expect(agent, 'idle reason=button')
+    stopped(first)
+    snapshot(lambda count, call: count >= 0 and call == 0)
+    assert call(wake, 'listen')['listening']
+    expect(agent, 'connecting')
+    expect(agent, 'active')
+    snapshot(lambda count, call: call == 37)
+    second = worker()
+    muted.set()
+    expect(agent, 'idle reason=capture-ended')
+    stopped(second)
+    snapshot(lambda count, call: count == -1 and call == 0)
+    assert not select.select([led], [], [], 0)[0]
+
+
+def exercise(binaries, muted, directional=False):
+    root = binaries/('ring' if directional else 'fallback')
+    root.mkdir(mode=0o700)
+    fake = root/'tinycap'
+    fake.write_text("""#!/usr/bin/env python3
+import math, os, struct, time
+from pathlib import Path
+quiet = Path(__file__).with_name('quiet')
+# A single broadside tone on all lanes, with a different level each hop.
+for hop in range(2400):
+    if quiet.exists():
+        os.write(1, bytes(256*9*3))
+        time.sleep(.016)
+        continue
+    level = 2000 + (hop % 70)*120
+    block = b''.join((b'\\0'+struct.pack('<h', round(level*math.sin(i*math.pi/8))))*9
+                     for i in range(256))
+    os.write(1, block)
+    time.sleep(.016)
+""")
+    fake.chmod(0o700)
+    mic, tracking, wake, led = (root/name for name in ('mic', 'tracking.sock', 'wake', 'led'))
+    with ExitStack() as stack:
+        options = []
+        if directional:
+            display = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+            display.bind(str(root/'ring'))
+            display.settimeout(3)
+            options = ['--ring', root/'ring', '--priority']
+        ring = stack.enter_context(socket.socket(socket.AF_UNIX))
+        ring.bind(str(led))
+        ring.settimeout(3)
+        ring.listen()
+        stack.enter_context(child([binaries/'tracking/libreecho-micd', '--socket', mic,
+            '--tracking-socket', tracking, '--idme-dir', root, '--dt-idme-dir', root,
+            '--pcm-path', '/dev/null', '--capture-bin', fake, '--mixer-bin', '/usr/bin/true']))
+        wait_for(tracking.is_socket)
+        agent = stack.enter_context(child([binaries/'libreecho-agentd', '--wake-socket', wake,
+            '--curl', binaries/'test-curl',
+            '--socket', root/'agent', '--config', root/'cfg', '--credentials', root/'creds',
+            '--web-config', root/'web', '--timer-socket', root/'timer', '--led-socket', led]))
+        detector = stack.enter_context(child([binaries/'waked', '--socket', tracking,
+            '--runtime', 'mock', '--models', 'mock',
+            '--libreecho', wake, *options]))
+        expect(agent, 'idle')
+        events = stack.enter_context(request(wake, 'subscribe'))
+        subscription = json.loads(events.readline())
+        assert subscription['ok'] and subscription['data']['tracking_socket'] == str(tracking)
+        data = json.loads(events.readline())['data']
+        assert data['emitted_sample'] > data['detection_sample']
+        first = data['detection_sample'] - 2560
+        start = expect(agent, 'connecting')
+        assert int(start['first']) == first and int(start['angle']) == data['azimuth_deg']
+        expect(agent, 'active')
+        if directional:
+            check_call_display(agent, wake, ring, display, muted)
+            return
+        feedback(ring, 'flash')
+        status = call(root/'agent', 'status')
+        assert status['wake_connected'] and status['audio_connected']
+        assert status['wake_events'] == 1 and not status['recognizing']
+        assert call(wake, 'status')['audio_clients'] == 0
+        # Inspect the same turn directly. History is steered at the selected
+        # angle, then the stream continues beyond the buffered interval.
+        args = dict(capture_id=data['capture_id'], first=first, azimuth=data['azimuth_deg'])
+        with request(tracking, 'get_history', samples=2560, azimuth=data['azimuth_deg'],
+                     end=data['detection_sample']) as history:
+            prefix = history.read()
+            assert len(prefix) == 5120 and any(prefix)
+        with request(tracking, 'subscribe_turn', **args) as turn:
+            assert turn.read(len(prefix)) == prefix
+            frames = turn.read(40*512)
+            assert len(frames) == 40*512
+            # The tone resets at absolute hop 70. Duplicating the last
+            # history hop or losing the first live hop shifts this edge.
+            peaks = [max(block) for block in struct.iter_unpack('<256h',frames)]
+            edge = 70 - data['detection_sample']//256
+            assert min(peaks[edge-2:edge]) > 2*max(peaks[edge:edge+2]), peaks
+        muted.set()
+        result = expect(agent, 'idle reason=capture-ended')
+        assert int(result['samples']) >= data['emitted_sample'] - first
+        feedback(ring, 'stop')
+        assert not call(root/'agent', 'status')['audio_connected']
+        wait_for(lambda: not call(wake, 'status')['capture_active'])
+        muted.clear()
+        new = json.loads(events.readline())['data']
+        assert new['capture_id'] != data['capture_id']
+        expect(agent, 'connecting')
+        expect(agent, 'active')
+        feedback(ring, 'flash')
+        with request(tracking, 'subscribe_turn', **args) as stale:
+            assert stale.read(1) == b''
+        assert call(wake, 'listen')['listening']
+        expect(agent, 'idle reason=button')
+        feedback(ring, 'stop')
+        assert call(wake, 'listen')['listening']
+        manual = expect(agent, 'connecting')
+        assert manual['first'] == manual['trigger'] and manual['angle'] == '-1'
+        expect(agent, 'active')
+        feedback(ring, 'flash')
+        # Keep capture running past the former 20-second energy timeout.
+        (root/'quiet').touch()
+        assert not select.select([agent.stdout], [], [], 21)[0], 'silent session ended early'
+        assert call(root/'agent', 'status')['audio_connected']
+        detector.terminate()
+        result = expect(agent, 'idle reason=wake-disconnected')
+        assert int(result['samples']) >= 16_000 * 10
+        feedback(ring, 'stop')
+        agent.terminate()
+        assert agent.wait(timeout=3) == 0
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+        root = Path(tmp)
+        build(root)
+        latch = root/'sys/devices/platform/amz_privacy/privacy_state'
+        latch.parent.mkdir(parents=True)
+        latch.write_text('0\n')
+        muted = threading.Event()
+        with audio_status(root, muted):
+            # Exercise the real bounded agentd -> worker socket. A delayed
+            # handshake forces capture to queue the directional pre-roll.
+            (root/'key').touch(mode=0o600)
+            transport = root/'rtc'
+            transport.write_text(f"""#!{sys.executable}
+import os, socket, sys, time
+from pathlib import Path
+root = Path(__file__).parent
+assert sys.argv[1:] == [str(root/'test-curl')]
+assert os.getpgrp() == os.getpid()
+sock = socket.socket(fileno=0)
+sock.settimeout(2)
+time.sleep(.12)
+sock.sendall(b'R')
+audio = sock.recv(640, socket.MSG_WAITALL)
+assert len(audio)==640 and any(audio)
+(root/'started').write_text(str(os.getpid()))
+(root/'started').rename(root/'streaming')
+while sock.recv(640):
+    pass
+""")
+            transport.chmod(0o700)
+            exercise(root, muted, directional=True)
+            (root/'key').unlink()
+            muted.clear()
+            exercise(root, muted)
+    print('tracking agent wake, pre-roll, live PCM, mute, stale capture, button, silence and LEDs: ok')

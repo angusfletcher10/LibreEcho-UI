@@ -84,7 +84,7 @@ public:
         if (!path) return;
         address.sun_family = AF_UNIX;
         strcpy(address.sun_path,path);
-        latest.version = RING_V2;
+        latest.version = RING_V3;
         fd = socket(AF_UNIX,SOCK_DGRAM,0);
         if (fd < 0 || fcntl(fd,F_SETFL,O_NONBLOCK)) {
             if (fd >= 0) close(fd);
@@ -101,7 +101,8 @@ public:
     void tracks(const Listener &p, int focus)
     {
         if (fd < 0) return;
-        bool change = latest.count != p.count || latest.focus != focus;
+        bool change = latest.count != p.count || latest.focus != focus || latest.call != p.call;
+        latest.call = p.call;
         latest.focus = focus;
         latest.count = p.count;
         for (int i = 0; i < SOURCES; ++i)
@@ -112,6 +113,7 @@ public:
      * against the live slots. */
     void wake()
     {
+        if (latest.call) return;
         latest.focus = 0;
         send(true);
     }
@@ -119,6 +121,7 @@ public:
     void end()
     {
         latest.count = RING_END;
+        latest.call = CALL_IDLE;
         latest.focus = 0;
         send(false);
     }
@@ -304,7 +307,7 @@ int main(int argc, char **argv)
     }
     std::unique_ptr<Model> model = model_open(library, directory);
     if (!model) return 1;
-    std::unique_ptr<Stock> stock = endpoint ? Stock::open(endpoint) : nullptr;
+    std::unique_ptr<Stock> stock = endpoint ? Stock::open(endpoint,path,ring != nullptr) : nullptr;
     if (endpoint && !stock) { perror("wakeword socket"); return 1; }
     int rc = -1;
     do {
@@ -326,8 +329,15 @@ int main(int argc, char **argv)
             rc=-1; /* no thread for the extra stream */
             break;
         }
-        File in = request(path, "{\"v\":1,\"id\":1,\"cmd\":\"subscribe_listener\",\"args\":{}}\n", false);
+        File in = request(path, stock ?
+            "{\"v\":1,\"id\":1,\"cmd\":\"subscribe_detector\",\"args\":{}}\n" :
+            "{\"v\":1,\"id\":1,\"cmd\":\"subscribe_listener\",\"args\":{}}\n", false);
         if (!in) { rc=-1; break; }
+        if (stock) {
+            uint64_t id = 0;
+            if (fread(&id,sizeof(id),1,in.get()) != 1 || !id) { rc=-1; continue; }
+            stock->start_capture(id);
+        }
         rc = listen_live(*detector, in.get(), stats, ring, stock.get());
     } while (stock && !done && !capture_permitted());
     if (rc) fputs("waked: stream failure\n", stderr);

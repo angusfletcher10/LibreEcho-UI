@@ -1,6 +1,7 @@
 #include "ears.h"
 #include <math.h>
 #include <string.h>
+#include <time.h>
 
 constexpr int LIMIT = RATE*3, RING = LIMIT+16;
 static_assert(HOP == LISTENER_HOP && TRACKS <= SOURCES, "listener dimensions");
@@ -8,6 +9,10 @@ static_assert(HOP == LISTENER_HOP && TRACKS <= SOURCES, "listener dimensions");
 Ears::Ears(const Mic *array, int count)
     : raw((size_t)RING*STRIDE), mics(), count(count), discovery(array,count)
 {
+    /* A mute or capture restart invalidates every prior sample index. */
+    timespec now;
+    if (!clock_gettime(CLOCK_MONOTONIC,&now))
+        capture = (uint64_t)now.tv_sec*1000000000 + now.tv_nsec;
     memcpy(mics, array, count*sizeof(*array));
     float radius = INFINITY;
     for (int i = 0; i < count; ++i) {
@@ -19,6 +24,18 @@ Ears::Ears(const Mic *array, int count)
 static int16_t clip(float sample)
 {
     return lrintf(fmaxf(-32768, fminf(sample, 32767)));
+}
+
+int Ears::center_history(uint64_t first, uint8_t *out) const
+{
+    if (first > next || next-first > LIMIT) return -1;
+    const Mic &mic = mics[center];
+    for (uint64_t i = first; i < next; ++i) {
+        int16_t sample = clip(decode(&raw[i%RING*STRIDE],mic.lane)*mic.gain);
+        memcpy(out,&sample,sizeof(sample));
+        out += sizeof(sample);
+    }
+    return 0;
 }
 
 void Ears::push(const uint8_t *hop, const Frame *frame, const Audio *audio, Listener *p)

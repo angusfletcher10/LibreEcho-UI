@@ -14,6 +14,16 @@ The MIT license does not apply to the third-party code listed below, to the
 Linux kernel, to vendor firmware, to device images, to model weights or voices,
 or to components supplied by the separate LibreEcho build/product repositories.
 
+## GPT-Live WebRTC worker
+
+The separate agent media executable links externally built
+[libdatachannel](https://github.com/paullouisageneau/libdatachannel/tree/v0.24.0)
+(MPL-2.0) and [Opus](https://opus-codec.org/) (BSD-3-Clause).
+HTTPS setup uses the assistant payload's existing
+[curl executable](https://curl.se/docs/copyright.html) (curl license).
+Their sources are not vendored here. Retain the notices of the linked
+libraries and their dependencies when packaging the worker.
+
 ## Vendored BlueZ SBC codec
 
 The directory [`src/adapter/bt-sbc/`](src/adapter/bt-sbc/) contains the SBC

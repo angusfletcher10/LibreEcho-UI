@@ -18,13 +18,17 @@ static void drop(int &fd)
     fd = -1;
 }
 
-std::unique_ptr<Stock> Stock::open(const char *path)
+std::unique_ptr<Stock> Stock::open(const char *path, const char *tracking, bool call_ring)
 {
     sockaddr_un a = {};
     a.sun_family = AF_UNIX;
     if (!*path || strlen(path) >= sizeof(a.sun_path)) { errno=EINVAL; return nullptr; }
+    /* The tracking socket is embedded in the subscription's JSON reply. */
+    if (!*tracking || strlen(tracking) >= sizeof(a.sun_path)) { errno=EINVAL; return nullptr; }
+    for (const char *p = tracking; *p; ++p)
+        if ((unsigned char)*p < 32 || *p == '"' || *p == '\\') { errno=EINVAL; return nullptr; }
     strcpy(a.sun_path,path);
-    std::unique_ptr<Stock> s(new Stock(path));
+    std::unique_ptr<Stock> s(new Stock(path,tracking,call_ring));
     s->fd = socket(AF_UNIX,SOCK_STREAM,0);
     if (s->fd<0 || fcntl(s->fd,F_SETFL,O_NONBLOCK) ||
         bind(s->fd,(sockaddr *)&a,sizeof(a))) {
@@ -65,8 +69,10 @@ void Stock::notify(const Detection &hit, const char *model)
     char line[384];
     int n = snprintf(line,sizeof(line),
         "{\"v\":1,\"event\":\"wake_detected\",\"data\":{\"detection_sample\":%" PRIu64
-        ",\"score\":%.6f,\"model\":\"%s\",\"source_id\":%d,\"azimuth_deg\":%d}}\n",
-        hit.sample,hit.confidence,model,hit.source_id,hit.angle);
+        ",\"score\":%.6f,\"model\":\"%s\",\"source_id\":%d,\"azimuth_deg\":%d,"
+        "\"capture_id\":%" PRIu64 ",\"emitted_sample\":%" PRIu64 ",\"call_ring\":%s}}\n",
+        hit.sample,hit.confidence,model,hit.source_id,hit.angle,capture_id,next,
+        call_ring ? "true" : "false");
     if (n<=0 || (size_t)n>=sizeof(line)) return;
     detections++;
     focus = wake_focus(hit.source_id, next);
@@ -163,7 +169,7 @@ void Stock::command(Client &c)
     if (!strcmp(cmd,"status")) {
         status(data);
     } else if (!strcmp(cmd,"subscribe")) {
-        strcpy(data,"{\"subscribed\":true}");
+        snprintf(data,sizeof(data),"{\"subscribed\":true,\"tracking_socket\":\"%s\"}",tracking);
         c.mode=EVENTS;
     } else if (!strcmp(cmd,"subscribe_trace")) {
         strcpy(data,"{\"subscribed\":true}");
@@ -242,6 +248,7 @@ void Stock::disconnect()
     /* A new capture starts at sample zero. Disconnect the audio client
      * so no turn can bridge a privacy break. */
     capture=inference=0;
+    capture_id=0;
     sources=0;
     conversation=false;
     focus=Focus{};

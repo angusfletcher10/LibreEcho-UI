@@ -25,6 +25,7 @@ TRACK = SOURCE.parents[1] / 'src/adapter/tracking'
 RATE = scene.RATE
 HOP = 256
 BLUE, RED, GREEN = "6b98b3", "ff0000", "00ff00"
+YELLOW = "ffff00"
 
 
 def invoke(*args, success=True):
@@ -615,6 +616,37 @@ for i in range(0, len(data), step):
             self.assertEqual(actions.get(timeout=1)['action'], 'stop')
             with self.assertRaises(queue.Empty):
                 actions.get(timeout=.12)
+
+    def test_call_ring_tracks_beam_until_stream_closes(self):
+        with self.ring() as (path, status, actions), socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.connect(str(path))
+
+            def update(call, angles=(), focus=0, wake=False):
+                stamp = time.clock_gettime_ns(time.CLOCK_MONOTONIC)//1_000_000
+                sock.send(struct.pack('<q10i', stamp, 0x52494e03, len(angles),
+                                      *angles, *([0]*(4-len(angles))), wake, focus, call, 0))
+
+            update(38)
+            with self.assertRaises(queue.Empty):
+                actions.get(timeout=.1)
+            # A 100 degree beam shares pixel 2 with a track. An old wake
+            # focus on pixel 0 must not paint a second target green.
+            update(11, [45, 105], focus=1, wake=True)
+            frame = actions.get(timeout=1)
+            self.assertEqual(frame['pixels'], RED+YELLOW+GREEN+YELLOW*9)
+            self.assertEqual(frame['brightness'], 60)
+            # The moving beam crosses the seam with no tracked IDs.
+            update(1)
+            self.assertEqual(actions.get(timeout=1)['pixels'], YELLOW*10+GREEN*2)
+            # Action uses the centre microphone, with no directional target.
+            update(37, [45], focus=1)
+            self.assertEqual(actions.get(timeout=1)['pixels'], RED+YELLOW*11)
+            update(0, [45])
+            self.assertEqual(actions.get(timeout=1)['pixels'], RED+BLUE*11)
+            update(37)
+            self.assertEqual(actions.get(timeout=1)['pixels'], YELLOW*12)
+            self.send_ring(sock, end=True)
+            self.assertEqual(actions.get(timeout=1)['action'], 'stop')
 
     def test_ring_defers_to_system_and_music(self):
         with self.ring('--reverse', '--offset', '30') as (path, status, actions), \

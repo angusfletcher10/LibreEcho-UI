@@ -156,17 +156,23 @@ void Display::release()
 const char *Display::colour(int pixel, bool flash) const
 {
     const char *blue = "6b98b3"; /* #99d9ff at 70% */
-    const char *red = "ff0000", *green = "00ff00";
+    const char *red = "ff0000", *green = "00ff00", *yellow = "ffff00";
     if (flash) return green;
     int center = (offset+sign*(30*pixel+45)+1080)%360;
+    auto covers = [center](int angle) {
+        int delta = abs(angle-center);
+        return delta <= 15 || delta >= 345;
+    };
+    if (latest.call && latest.call != CALL_CENTER && covers(10*(latest.call-1)))
+        return green;
     bool tracked = false;
     for (int i = 0; i < latest.count; ++i) {
-        int delta = abs(latest.angle[i]-center);
-        if (delta > 15 && delta < 345) continue;
-        if (latest.focus == i+1) return green;
+        if (!covers(latest.angle[i])) continue;
+        if (!latest.call && latest.focus == i+1) return green;
         tracked = true;
     }
-    return tracked ? red : blue;
+    if (tracked) return red;
+    return latest.call ? yellow : blue;
 }
 
 void Display::render(int64_t now)
@@ -201,11 +207,13 @@ void Display::receive(int fd)
         unsigned char buf[sizeof(RingUpdate)+1];
         ssize_t size = recv(fd,buf,sizeof(buf),0);
         if (size < 0) break;
-        if (size != sizeof(RingUpdate)) continue;
-        RingUpdate p;
-        memcpy(&p,buf,sizeof(p));
+        if (size != sizeof(RingUpdate) && size != offsetof(RingUpdate,call)) continue;
+        RingUpdate p = {};
+        memcpy(&p,buf,size);
+        if (p.version != (size == sizeof(p) ? RING_V3 : RING_V2)) continue;
         int64_t now = ring_now();
-        if (p.version != RING_V2 || p.count < RING_END || p.count > SOURCES ||
+        if (p.count < RING_END || p.count > SOURCES || p.reserved ||
+            p.call < CALL_IDLE || p.call > CALL_CENTER ||
             p.focus < 0 || (p.focus && p.focus > p.count) ||
             (p.wake != 0 && p.wake != 1) || p.sent_ms > now ||
             p.sent_ms < now-STALE_MS || p.sent_ms < latest.sent_ms) continue;
@@ -213,11 +221,11 @@ void Display::receive(int fd)
         for (int j = 0; j < p.count; ++j)
             if (p.angle[j] < 0 || p.angle[j] >= 360) valid = false;
         if (!valid) continue;
-        if (p.count == RING_END || p.sent_ms-latest.sent_ms > STALE_MS)
+        if (p.call || p.count == RING_END || p.sent_ms-latest.sent_ms > STALE_MS)
             flash_until = 0;
         latest = p;
         if (p.count == RING_END) release();
-        else if (p.wake) flash_until = p.sent_ms + FLASH_MS;
+        else if (p.wake && !p.call) flash_until = p.sent_ms + FLASH_MS;
     }
 }
 
