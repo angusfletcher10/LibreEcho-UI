@@ -269,7 +269,9 @@ static int read_output(int fd,
         while (offset < (size_t)count) {
             char c = input[offset++];
 
-            if (used + 1 >= sizeof(line))
+            /* Text replies are length-delimited on the pipe. Do not let
+             * strlen accept a valid prefix of a corrupted JSON/SSE line. */
+            if (!c || used + 1 >= sizeof(line))
                 return -1;
             line[used++] = c;
             if (c == '\n') {

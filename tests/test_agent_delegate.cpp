@@ -29,7 +29,11 @@ static int provider(int argc, char **argv)
     assert(json_valid_object(body,n) && !strstr(body,"test-delegate"));
     assert(!strstr(body,"item_first") && !strstr(body,"item_next") && !strstr(body,"\"tools\""));
     assert(strstr(body,"\"store\":false") && strstr(body,"\"role\":\"user\""));
-    if (strstr(body,"no, revised")) {
+    if (strstr(body,"broken transport")) {
+        fputs(result,stdout);
+        putchar(0);
+        puts("trailing bytes");
+    } else if (strstr(body,"no, revised")) {
         assert(strstr(body,"complex question") && strstr(body,"\"role\":\"assistant\""));
         puts(result);
     } else if (strstr(body,"complex question")) {
@@ -89,6 +93,9 @@ static void parsing()
     assert(response_text(result,answer) && !strcmp(answer,"First\n\"Second\""));
     assert(!response_text(R"({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"refusal","text":"x"}]}]})",answer));
     assert(!response_text(R"({"status":"completed","output":[{"type":"function_call"}]})",answer));
+    assert(!response_text("{\"status\":\"completed\",\"output\":[{\"type\":\"message\","
+                          "\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\","
+                          "\"text\":\"invalid \x80\"}]}]}",answer));
     assert(!response_text(R"({"status":"incomplete","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"x"}]}]})",answer));
     assert(!response_text(R"({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"x","text":"y"}]}]})",answer));
     json_span spans[2];
@@ -210,6 +217,12 @@ int main(int argc, char **argv)
     broken.ingest(R"({"type":"session.input_transcript.delta","delta":"unknown","start_ms":10,"end_ms":240})",350);
     broken.drain(750);
     assert(broken.count==1 && broken.saw(Signal::ModelFailed)==1);
+    TestCall invalid;
+    invalid.ingest(R"({"type":"session.input_transcript.delta","delta":"broken transport","start_ms":0,"end_ms":100})",100);
+    invalid.delegate("item_invalid",200);
+    invalid.drain(800);
+    assert(invalid.count==1 && invalid.saw(Signal::ModelFailed)==1 &&
+           !invalid.saw(Signal::ModelFinished));
     assert(!unlink(LE_AGENT_KEY));
     puts("agentd corrected, interrupted, repeated and late delegations: ok");
 }

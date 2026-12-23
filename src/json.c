@@ -746,7 +746,7 @@ int json_string_span(const char *s, size_t n, char *out, size_t z)
 
 int json_text_span(const char *s, size_t n, char *out, size_t z)
 {
-    return string_span(s, n, out, z, 1);
+    return string_span(s, n, out, z, 1) == 1 && text_utf8(out) ? 1 : -1;
 }
 
 int json_int_span(const char *s, size_t n, int *out)
