@@ -65,7 +65,7 @@ class Delegate {
     Delta last_user;
     bool awaiting_ack[REQUEST_LIMIT]{};
     int64_t received = 0, changed = 0;
-    bool active = false, hold_write = false;
+    bool active = false, hold_write = false, replied = false;
     Task job;
     pthread_t worker{};
 

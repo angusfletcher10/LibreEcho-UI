@@ -229,7 +229,10 @@ void Delegate::ingest(const char *event, Signal signal, const Delta &part, int64
 {
     if (!notice) return;
     if (signal==Signal::Paused || signal==Signal::Closed || signal==Signal::Error) cancel();
-    if (part.role=='A' && !current && part.start_ms>=last_user.end_ms) request = {};
+    // Live can acknowledge a question aloud before creating its delegation.
+    // An intervening reply separates successive caller turns, but cannot
+    // erase a question still waiting for its first request marker.
+    if (part.role=='A' && !current && part.start_ms>=last_user.end_ms) replied = true;
     if (part.role=='U') {
         // A new delta invalidates the in-flight result even when the model
         // finishes before the next pass through the control queue.
@@ -248,12 +251,14 @@ void Delegate::ingest(const char *event, Signal signal, const Delta &part, int64
         // Live timestamps deltas in 200 ms blocks. The final two blocks
         // can straddle the request marker. Allow a contiguous tail while
         // settling, never a later utterance or a change during the job.
+        bool new_turn = replied && !current;
+        replied = false;
         bool tail = part.start_ms==last_user.end_ms && now-received<=TAIL_MS &&
                     part.end_ms<=int64_t(last_offset)+TAIL_MS;
         if (current && ((active && current==job.number) || now-received>2000 ||
                         part.end_ms>int64_t(last_offset)+TAIL_MS ||
                         (part.start_ms>=last_offset && !tail))) stop();
-        if (changed && now-changed>3500) request = {};
+        if (new_turn || (changed && now-changed>3500)) request = {};
         extend(request,part);
         last_user = part;
         ++revision;

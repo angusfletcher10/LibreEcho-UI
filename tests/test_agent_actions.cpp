@@ -13,7 +13,7 @@
 using namespace live;
 
 static std::string scenario, selected;
-static const char permissions[] = "timers.write,alarms.write,radio.write,lights.write";
+static const char permissions[] = "timers.read,timers.write,alarms.write,radio.write,lights.write";
 
 static void save(const char *path, const char *value)
 {
@@ -60,7 +60,7 @@ bool live::post(Task &task, Endpoint api, const char *body, char *out, size_t ca
             assert(q.get("type").is("predicate"));
             bool yes = name=="change" || name==selected || name=="explicit" || name=="duration" ||
                        name=="clear" || name=="tomorrow" || name==scenario;
-            if (scenario=="conflict" && name=="change") yes = false;
+            if ((scenario=="conflict" || scenario=="early_ack") && name=="change") yes = false;
             if (scenario=="wrong_action" && name=="explicit") {
                 assert(strstr(body,"pause the current radio stream"));
                 yes = false;
@@ -198,7 +198,14 @@ int main(int argc, char **argv)
     Call call;
     call.say("earlier command",0,100);
     call.say("an ordinary reply",100,200,'A');
-    if (scenario=="corrected") {
+    if (scenario=="early_ack") {
+        // Observed Live order: output begins at the last caller block's
+        // end, then the client delegation arrives a second later.
+        call.say("How many timers are running?",800,3600);
+        call.say("Let me",3600,3800,'A');
+        call.say(" check.",3800,4200,'A');
+        call.request(argv[3],4600);
+    } else if (scenario=="corrected") {
         call.say("Start a timer for ten minutes.",300,500);
         call.request("earlier",600);
         call.drain(Signal::Waiting);
@@ -237,7 +244,10 @@ int main(int argc, char **argv)
     call.drain();
     using S = Signal;
     auto count = [&](S signal) { return call.saw(signal); };
-    if (scenario=="corrected") {
+    if (scenario=="early_ack") {
+        assert(count(S::ReadTimers)==1 && count(S::Verified)==1 && call.count==1);
+        assert(!count(S::Dispatched) && strstr(call.result,"zero timers"));
+    } else if (scenario=="corrected") {
         assert(count(S::Superseded)==1 && count(S::Dispatched)==1 && count(S::Recorded)==1);
         assert(count(S::Reconciled)==1 && call.count==1 && strstr(call.result,"900 seconds"));
         call.request(argv[3],1900);

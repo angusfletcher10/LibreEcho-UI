@@ -34,7 +34,7 @@ def proxy(peer, scenario, tool):
         return
     request = json.loads(wire)
     cmd = request["cmd"]
-    if cmd != "status":
+    if cmd not in ("status", "next"):
         receipt = JOURNAL.read_bytes()
         assert receipt and len(receipt) % 160 == 0 and b"fifteen" not in receipt
         assert stat.S_IMODE(JOURNAL.stat().st_mode) == 0o600
@@ -87,6 +87,7 @@ def run(scenario, tool="start_timer", key=None):
 
 def check():
     run("home_policy")
+    run("early_ack", "timers")
     for case in ("out_of_range", "conflict", "ambiguous", "withdrawn", "multiple",
                  "example", "fraction", "unlisted", "invalid_amount", "units", "unsure",
                  "revoke", "abort"):
