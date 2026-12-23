@@ -68,7 +68,12 @@ developer instructions and the repository/workspace safety boundaries below.
 4. Reviews, diagnoses, explanations, and plans do not authorize project-file
    edits unless the user explicitly asks for edits. Publication, push, pull
    request creation, merge, release/tagging, deployment, flashing, rebooting,
-   and other hardware-changing actions remain separate explicit gates.
+   and other hardware-changing actions remain separate explicit gates,
+   with one exception. When implementing requested Dot voice service changes,
+   install the tested build on the connected development Dot and restart the
+   affected services without asking again, unless the user requests local-only
+   work. Verify device identity and boot chain first. This exception excludes
+   flashing, rebooting, credential changes and destructive operations.
 
 5. Every command must have a bounded timeout. Bounded background work,
    watchers, or servers are permitted only when needed for the authorized
@@ -244,5 +249,5 @@ prefixes require maintainer agreement.
   evidence when only host-source checks were run.
 - Record the exact commit SHA that was tested; the PR head must equal the
   tested head at merge time.
-- Do not merge, push to protected branches, tag releases, or perform hardware
-  actions without explicit human authorization for that specific step.
+- Require explicit human authorization for merges, protected branch pushes,
+  release tags and hardware actions outside the Dot service exception in rule 4.
