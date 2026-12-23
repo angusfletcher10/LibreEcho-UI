@@ -232,6 +232,13 @@ Each pixel is RRGGBB in ring order. Check `accepted` on the reply. These
 frames keep the music timeout, output limits and owner-scoped stop. They
 yield to music and system displays and leave the idle timer alone.
 
+On the Dot, synchronized light-ring pulses can produce a whistle near
+3.13 kHz while the speaker amplifier is active. For `micd-ring-` tracking
+frames on kernels with `scaled_frame`, ledd uses lower current and longer
+pulses. The tracking colours can appear dimmer because the current steps
+are discrete and must stay within the existing brightness and night caps.
+Music and other displays retain their normal brightness curves.
+
 The music visualizer maps its 12 levels to the 12 physical RGB pixels and expires
 after 420 ms without a frame. The LED daemon derives a hysteretic acoustic
 mood (`calm`, `balanced`, `energetic`, or `intense`) from energy, spectral
