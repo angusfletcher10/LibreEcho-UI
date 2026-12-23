@@ -22,13 +22,14 @@ flowchart LR
     A1["Find directions"] --> A2["Track up to 3 sources"]
     A2 --> A3["One beam per source"]
     A4["Discovery beam<br/>toward newly rising sound"]
-    A5["3 s raw history"]
+    A5["3 s raw and processed history"]
   end
   subgraph WAK["waked"]
     direction TB
     W1["Alexa model on discovery<br/>and up to two isolated sources"] --> W2["Pick one talker"]
   end
   CAP -->|"raw frames on a pipe"| AUD
+  MIX["Playback engine"] -->|"speaker reference"| AUD
   AUD -->|"mic.sock"| API["Microphone controls, beam snapshot,<br/>raw or mono stream"]
   AUD -->|"listener packets, every 16 ms<br/>processed audio only"| WAK
   WAK -->|"hold_source"| AUD
@@ -45,7 +46,7 @@ are relative to [src/adapter/tracking](../../src/adapter/tracking/).
 
 | Program | Source | Owns |
 |---|---|---|
-| `micd` | `tracking.cpp`, `array.cpp`, `capture.cpp`, `stream.cpp`, `beam.cpp`, `spatial.cpp`, `ears.cpp` | tinycap, direction finding, source IDs, every beam, the raw history |
+| `micd` | `tracking.cpp`, `array.cpp`, `capture.cpp`, `stream.cpp`, `echo.cpp`, `beam.cpp`, `spatial.cpp`, `ears.cpp` | tinycap, direction finding, source IDs, every beam, the raw history |
 | `waked` | `wake/main.cpp`, `wake/detect.cpp`, `wake/hybrid.cpp`, `wake/priority.cpp`, `wake/model.cpp`, `wake/stock.cpp` | the Alexa model, the wake decision, the socket the agent connects to |
 | `ringd` | `ring/main.cpp` | the LED display of directions and the wake |
 
@@ -83,14 +84,29 @@ and history never carry across that boundary.
 
 ## What micd does every 16 ms
 
-Audio is processed in hops of 256 samples (16 ms). Each hop goes through two
-independent paths that share only the raw input.
+Tracking micd listens on `/run/libreecho-audio/aec-reference.sock` for the
+[final speaker mix](../sleep-audio-behaviour.md#aec-reference), including
+assistant replies, media and system sounds. The receiver resamples the mono
+48 kHz feed to 16 kHz. Every 16 ms, seven independent SpeexDSP echo filters
+use the same 256 speaker samples to estimate the echo at each microphone.
+Each filter has a 200 ms tail. Calibration and spatial processing follow
+cancellation, so discovery, tracking, live turns and their preroll agree.
+
+Microphone capture never waits for playback. An absent, inactive, stale
+(over 250 ms old) or incomplete reference leaves the hop unchanged.
+A sequence gap or skipped hop resets the filters. Muting or ending capture
+also discards the reference queue. Check `pipeline.aec` in the micd status
+for the latest published hop. The compatibility listener's `aec_active`
+describes only processing inside waked. Standalone lab capture and replay
+have no speaker reference.
 
 ```mermaid
 flowchart TB
-  RAW["One hop of raw audio<br/>256 samples, 7 microphones"] --> FFT["32 ms window, FFT"]
+  RAW["One hop of raw audio<br/>256 samples, 7 microphones"] --> AEC["Per-mic echo cancellation"]
+  MIX["Speaker mix at 16 kHz"] --> AEC
+  AEC --> FFT["32 ms window, FFT"]
   RAW --> HIST["Raw history ring<br/>last 3 s"]
-  RAW --> CEN["Centre microphone<br/>passed through"]
+  AEC --> CEN["Centre microphone"]
 
   subgraph TRACKED["Tracked sources (beam.cpp)"]
     direction TB
@@ -109,7 +125,7 @@ flowchart TB
     LOOK --> BEST["Beam at the strongest<br/>new direction"]
     LOOK --> GROW["Up to 3 directions where<br/>sound is rising"]
   end
-  RAW --> FFT2
+  AEC --> FFT2
 
   SRC --> PKT["Listener packet"]
   CEN --> PKT
@@ -192,11 +208,10 @@ with the delayed background. These travel with every packet and help
 
 ### The raw history
 
-The last three seconds of raw microphone audio are kept in memory, never on
-disk. A client can ask for any part of it, either raw or as a single
-channel steered at a chosen angle. A program that acts on the wake can use
-it to recover the first words of a command. The listener itself never
-replays history.
+Two in-memory rings retain the last three seconds on the same sample clock.
+Raw requests get the original nine lanes unchanged. Steered requests and
+button turns use the seven processed microphones, including any cancellation
+applied during capture. Neither ring is written to disk.
 
 ## What comes out of micd
 
@@ -440,9 +455,8 @@ no turn can span a privacy break, and on unmute the detector and sample
 clock start fresh.
 
 The [hybrid listener limitations](../../tools/micd/README.md#stock-features-missing-from-the-hybrid-listener)
-include acoustic echo cancellation, nearest-device arbitration, clap and
-smoke alarm detection, and wake-word selection and sensitivity. Playback
-through the device speaker can trigger a false wake.
+include nearest-device arbitration, clap and smoke alarm detection, and
+wake-word selection and sensitivity.
 
 ## The LED ring
 
@@ -539,7 +553,8 @@ requirements.
 
 ## Limits
 
-- No echo cancellation. The device's own speaker can trigger a wake.
+- Residual echo can trigger a wake, especially while the filters adapt
+  or when the speaker reference drops out.
 - Nothing decides whether a voice is a person or a television. A TV that
   says the word can win.
 - Sources closer than about 40° blur together, and crossing sources can

@@ -162,8 +162,11 @@ TRACK_CC = $(CROSS_COMPILE)$(CC) $(CPPFLAGS) $(TRACKING_CPPFLAGS) $(CFLAGS) \
 TRACK_CXXFLAGS ?= $(CFLAGS)
 TRACK_CXX = $(CROSS_COMPILE)$(CXX) $(CPPFLAGS) $(TRACKING_CPPFLAGS) $(TRACK_CXXFLAGS) \
     -std=c++20 -Wall -Wextra -Werror -Isrc
-TRACK_MIC = $(addprefix $(TRACK_SRC)/,tracking.cpp array.cpp beam.cpp ears.cpp spatial.cpp capture.cpp stream.cpp)
-TRACK_MIC_OBJECTS = $(patsubst %.c,$(TRACK_DIR)/micd/%.o,$(notdir $(MICD_SOURCES)))
+TRACK_MIC = $(addprefix $(TRACK_SRC)/,tracking.cpp array.cpp beam.cpp ears.cpp echo.cpp spatial.cpp capture.cpp stream.cpp)
+TRACK_MIC_C = $(MICD_SOURCES) src/adapter/voice_reference.c src/adapter/voice_aec.c
+TRACK_MIC_OBJECTS = $(patsubst %.c,$(TRACK_DIR)/micd/%.o,$(notdir $(TRACK_MIC_C)))
+TRACK_SPEEX = $(or $(ARM_SPEEX_PREFIX),$(SPEEX_PREFIX))
+TRACK_SPEEX_LIB = $(if $(TRACK_SPEEX),$(TRACK_SPEEX)/lib/libspeexdsp.a,-lspeexdsp)
 TRACK_WAKE = $(addprefix $(TRACK_SRC)/,wake/main.cpp wake/model.cpp wake/detect.cpp wake/hybrid.cpp wake/priority.cpp wake/stock.cpp capture.cpp)
 TRACK_HEADERS = $(wildcard $(TRACK_SRC)/*.h)
 ORT_INCLUDE ?= tools/micd/build/ort/include
@@ -173,13 +176,14 @@ tracking-micd: $(TRACK_DIR)/libreecho-micd
 tracking-waked: $(TRACK_DIR)/libreecho-waked
 tracking-ringd: $(TRACK_DIR)/libreecho-ringd
 
-$(TRACK_DIR)/libreecho-micd: $(MICD_SOURCES) $(TRACK_MIC) $(TRACK_HEADERS) \
+$(TRACK_DIR)/libreecho-micd: $(TRACK_MIC_C) $(TRACK_MIC) $(TRACK_HEADERS) \
+        src/adapter/voice_reference.h src/adapter/voice_aec.h \
         src/adapter/mic_beamformer.h src/adapter/voice_dsp.h src/adapter/adapter.h
 	mkdir -p $(@D)/micd
-	set -e; for source in $(MICD_SOURCES); do \
-	    $(TRACK_CC) -DLE_MIC_TRACKING -c $$source -o $(@D)/micd/$$(basename $$source .c).o; \
+	set -e; for source in $(TRACK_MIC_C); do \
+	    $(TRACK_CC) $(if $(TRACK_SPEEX),-I$(TRACK_SPEEX)/include) -DLE_MIC_TRACKING -c $$source -o $(@D)/micd/$$(basename $$source .c).o; \
 	done
-	$(TRACK_CXX) -DLE_MIC_TRACKING $(TRACK_MIC) $(TRACK_MIC_OBJECTS) $(LDFLAGS) -lm -o $@
+	$(TRACK_CXX) -DLE_MIC_TRACKING $(TRACK_MIC) $(TRACK_MIC_OBJECTS) $(LDFLAGS) $(TRACK_SPEEX_LIB) -lm -o $@
 
 $(TRACK_DIR)/libreecho-waked: $(TRACK_WAKE) $(TRACK_HEADERS) \
         $(wildcard $(TRACK_SRC)/wake/*.h) $(ORT_INCLUDE)/onnxruntime_c_api.h

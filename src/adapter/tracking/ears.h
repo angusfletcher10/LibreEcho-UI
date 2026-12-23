@@ -14,7 +14,8 @@ public:
     uint64_t capture_id() const { return capture; }
     /* One past the newest sample pushed. */
     uint64_t end() const { return next; }
-    void push(const uint8_t *raw, const Frame *frame, const Audio *audio, Listener *out);
+    void push(const uint8_t *raw, const Frame *frame, const Audio *audio, Listener *out,
+              const uint8_t *original = nullptr);
     /* Copy audio ending at 'end'. A negative angle selects the packed
      * microphone lanes, otherwise a mono delay-and-sum beam at that bearing.
      * Returns the sample count, or -1 outside the retained interval. */
@@ -26,6 +27,9 @@ public:
     std::unique_ptr<Spatial> focus(int angle, bool follow) const;
 private:
     std::vector<uint8_t> raw; /* ring of packed frames */
+    /* The raw API needs all nine packed lanes. Steered preroll needs
+     * only the seven microphone samples used by the live beams. */
+    std::vector<int16_t> clean;
     Mic mics[MICS];
     int count, center = 0;
     uint64_t next = 0, capture = 0;

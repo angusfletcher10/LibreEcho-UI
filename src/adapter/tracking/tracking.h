@@ -19,7 +19,7 @@ int mic_tracking_permitted(void);
  * lanes, the capture path, and the standard mono stream of each hop. */
 void mic_tracking_gains(float gains[7]);
 int mic_tracking_prepare(void);
-void mic_tracking_samples(const uint8_t *raw, size_t frames, int16_t *mono);
+void mic_tracking_samples(const uint8_t *pcm, size_t frames, int16_t *mono, int aec);
 void mic_tracking_stop(void);
 
 #ifdef __cplusplus

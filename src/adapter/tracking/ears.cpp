@@ -7,7 +7,7 @@ constexpr int LIMIT = RATE*3, RING = LIMIT+16;
 static_assert(HOP == LISTENER_HOP && TRACKS <= SOURCES, "listener dimensions");
 
 Ears::Ears(const Mic *array, int count)
-    : raw((size_t)RING*STRIDE), mics(), count(count), discovery(array,count)
+    : raw((size_t)RING*STRIDE), clean((size_t)RING*count), mics(), count(count), discovery(array,count)
 {
     /* A mute or capture restart invalidates every prior sample index. */
     timespec now;
@@ -31,22 +31,27 @@ int Ears::center_history(uint64_t first, uint8_t *out) const
     if (first > next || next-first > LIMIT) return -1;
     const Mic &mic = mics[center];
     for (uint64_t i = first; i < next; ++i) {
-        int16_t sample = clip(decode(&raw[i%RING*STRIDE],mic.lane)*mic.gain);
+        int16_t sample = clip(clean[i%RING*count+center]*mic.gain);
         memcpy(out,&sample,sizeof(sample));
         out += sizeof(sample);
     }
     return 0;
 }
 
-void Ears::push(const uint8_t *hop, const Frame *frame, const Audio *audio, Listener *p)
+void Ears::push(const uint8_t *hop, const Frame *frame, const Audio *audio, Listener *p,
+                const uint8_t *original)
 {
+    if (!original) original = hop;
     *p = Listener{};
     p->version = LISTENER_V1;
     p->sample = next;
     Mic middle = mics[center];
     for (int i = 0; i < HOP; ++i) {
-        memcpy(&raw[next++%RING*STRIDE], hop+i*STRIDE, STRIDE);
-        p->center[i] = clip(decode(hop+i*STRIDE, middle.lane)*middle.gain);
+        size_t at = next++%RING;
+        memcpy(&raw[at*STRIDE], original+i*STRIDE, STRIDE);
+        for (int m = 0; m < count; ++m)
+            clean[at*count+m] = decode(hop+i*STRIDE,mics[m].lane);
+        p->center[i] = clip(clean[at*count+center]*middle.gain);
     }
     p->bearing = discovery.process(hop, p->discovery);
     discovery.growth(p->growth);
@@ -92,8 +97,8 @@ int Ears::history(uint64_t end, int samples, int angle, void *out) const
         for (int m = 0; m < count; m++) {
             Mic mic = mics[m];
             uint64_t t = first+i+RING-offset[m];
-            float x = t < RING ? 0 : decode(&raw[t%RING*STRIDE], mic.lane);
-            float prev = t <= RING ? 0 : decode(&raw[(t-1)%RING*STRIDE], mic.lane);
+            float x = t < RING ? 0 : clean[t%RING*count+m];
+            float prev = t <= RING ? 0 : clean[(t-1)%RING*count+m];
             sum += mic.gain*(x+frac[m]*(prev-x));
         }
         int16_t sample = clip(sum/count);

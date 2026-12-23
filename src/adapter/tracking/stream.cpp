@@ -3,6 +3,7 @@
 #include "ears.h"
 #ifdef LE_MIC_TRACKING
 #include "tracking.h"
+#include "echo.h"
 #endif
 
 #include <errno.h>
@@ -353,7 +354,8 @@ static int legacy(Peer *out, const uint8_t *raw, const Frame *frame, const Audio
     return 0;
 }
 
-static int publish(Peer *p, const uint8_t *raw, const Frame *frame, const Audio *audio,
+static int publish(Peer *p, const uint8_t *raw, const uint8_t *clean,
+                   const Frame *frame, const Audio *audio,
                    const Listener *listener)
 {
     if (p->sent) {
@@ -382,7 +384,7 @@ static int publish(Peer *p, const uint8_t *raw, const Frame *frame, const Audio 
     case TURN:
     case DIRECTION: {
         int16_t mono[HOP];
-        int bearing = p->focus->process(raw,mono);
+        int bearing = p->focus->process(clean,mono);
         if (p->call) p->call = 1 + bearing/10;
         /* Spatial output lags input by one hop. The first output is
          * already in history, and still contains discovery overlap. */
@@ -417,6 +419,13 @@ int stream_one(int listener, const Mic *mics, int count, const char *binary,
     Capture cap;
     Listener latest = {};
     uint8_t raw[RAW_BYTES], previous[RAW_BYTES];
+#ifdef LE_MIC_TRACKING
+    Echo echo;
+    uint8_t filtered[RAW_BYTES], previous_clean[RAW_BYTES];
+    bool previous_aec = false;
+#else
+    const uint8_t *previous_clean = previous;
+#endif
     int pending = 0, filled = 0, result = 0;
     int64_t expires = 0;
 
@@ -468,6 +477,7 @@ int stream_one(int listener, const Mic *mics, int count, const char *binary,
             if (!subscribed(peers)) continue;
 #ifdef LE_MIC_TRACKING
             if (*stop || !capture_permitted() || mic_tracking_prepare()) break;
+            echo.start();
 #endif
             if (*stop || cap.start(binary)) break;
             expires = now_ms()+GAP_MS;
@@ -486,14 +496,21 @@ int stream_one(int listener, const Mic *mics, int count, const char *binary,
         if (!pending && !memcmp(raw,"RIFF",4)) break;
         Frame frame;
         Audio audio;
-        beam->process(raw,HOP,nullptr,&frame,&audio);
+#ifdef LE_MIC_TRACKING
+        memcpy(filtered,raw,RAW_BYTES);
+        bool aec = echo.process(filtered);
+        const uint8_t *clean = filtered;
+#else
+        const uint8_t *clean = raw;
+#endif
+        beam->process(clean,HOP,nullptr,&frame,&audio);
         /* The overlap-add outputs belong to the previous raw hop. Commit
          * only aligned, privacy-checked audio to both the ring and streams. */
         if (pending && !*stop) {
 #ifdef LE_MIC_TRACKING
-            mic_tracking_samples(previous,HOP,calibrated);
+            mic_tracking_samples(previous_clean,HOP,calibrated,previous_aec);
 #endif
-            ears->push(previous,&frame,&audio,&latest);
+            ears->push(previous_clean,&frame,&audio,&latest,previous);
             /* Snapshot the last rendered beam before publishing to any peer.
              * Closing the agent stream clears the indication on the next hop. */
             for (const Peer &p : peers)
@@ -501,11 +518,15 @@ int stream_one(int listener, const Mic *mics, int count, const char *binary,
             for (int i = 0; i < PEERS; i++) {
                 Peer *p = &peers[i];
                 if (p->mode == REQUEST || p->mode == HISTORY) continue;
-                if (publish(p,previous,&frame,&audio,&latest) || (p->used && flush(p)))
+                if (publish(p,previous,previous_clean,&frame,&audio,&latest) || (p->used && flush(p)))
                     disconnect_peer(p);
             }
             if (!subscribed(peers)) break;
         }
+#ifdef LE_MIC_TRACKING
+        memcpy(previous_clean,clean,RAW_BYTES);
+        previous_aec = aec;
+#endif
         memcpy(previous,raw,RAW_BYTES);
         pending = 1;
     }

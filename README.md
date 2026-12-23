@@ -187,7 +187,7 @@ Core requirements:
 - `make`;
 - `curl` and `jq` for API tests;
 - `bubblewrap` for the rootless virtual Echo service target;
-- SpeexDSP development headers/libraries for the complete voice AEC suite;
+- SpeexDSP development headers/libraries for tracking micd and the voice AEC suite;
 - additional cross/inference dependencies only for the corresponding ARM32 voice targets.
 
 Build and run the mock backend:

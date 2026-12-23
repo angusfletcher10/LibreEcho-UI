@@ -28,6 +28,7 @@ struct le_voice_reference {
     int fd;
     void *resampler;
     char socket_path[108];
+    uint64_t socket_dev, socket_ino;
     int16_t ring[LE_VOICE_REFERENCE_RING_SAMPLES];
     size_t head;
     size_t count;
@@ -44,6 +45,11 @@ struct le_voice_reference {
 
 int le_voice_reference_open(struct le_voice_reference *reference,
                             const char *socket_path);
+/* Tracking shares this endpoint with the stock listener across handoffs. */
+int le_voice_reference_open_exclusive(struct le_voice_reference *reference,
+                                      const char *socket_path);
+/* Consume at most one datagram. 1 valid, 0 would block, -1 error, -2 malformed. */
+int le_voice_reference_receive(struct le_voice_reference *reference);
 int le_voice_reference_fd(const struct le_voice_reference *reference);
 int le_voice_reference_drain(struct le_voice_reference *reference);
 void le_voice_reference_read(struct le_voice_reference *reference,
