@@ -34,7 +34,7 @@ class Playback {
     static constexpr int BLOCK = OUTPUT_RATE/50, CAP = 16*BLOCK;
     int16_t samples[CAP]{};
     int head = 0, count = 0;
-    bool closing = false;
+    bool closing = false, writing = false;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
     pthread_t thread{};
@@ -71,11 +71,13 @@ class Playback {
         int16_t pcm[BLOCK];
         for (;;) {
             pthread_mutex_lock(&lock);
+            writing = false;
             while (!closing && !count) pthread_cond_wait(&changed,&lock);
             int n = count<BLOCK ? count : BLOCK;
             for (int i=0;i<n;++i) pcm[i] = samples[(head+i)%CAP];
             head = (head+n)%CAP;
             count -= n;
+            writing = n>0;
             pthread_mutex_unlock(&lock);
             if (!n) return;
             if (le_live_audio_out_write(bus,pcm,n,OUTPUT_RATE)) {
@@ -103,6 +105,12 @@ public:
         count += n;
         pthread_cond_signal(&changed);
         pthread_mutex_unlock(&lock);
+    }
+    bool drained() {
+        pthread_mutex_lock(&lock);
+        bool idle = !count && !writing;
+        pthread_mutex_unlock(&lock);
+        return idle;
     }
     void stop(bool drain) {
         pthread_mutex_lock(&lock);
@@ -249,6 +257,9 @@ bool Call::playback()
     int frames = opus_decode(decoder,p+offset,size-offset,pcm,OUTPUT_RATE*120/1000,0);
     if (frames<=0) return false;
     int64_t now = ring_now();
+    // Silent RTP can continue after standby. Consume it without extending
+    // the drain. A resume event reopens playback on the next packet.
+    if (state.expired(now,playback_until)) return true;
     if (playback_until<now) playback_until = now;
     playback_until += frames*1000/OUTPUT_RATE;
     output.push(pcm,frames);
@@ -282,7 +293,9 @@ bool Call::stream()
         }
         if (ready) {
             if (!playback()) return false;
-            if (state.expired(ring_now(),playback_until)) return true;
+            // Keep accepting speech and resume events while the writer has
+            // queued audio or is blocked in a write to the speaker FIFO.
+            if (state.expired(ring_now(),playback_until) && output.drained()) return true;
         }
         pollfd input{0,(short)(ready ? POLLIN : 0),0};
         int rc = poll(&input,1,5);

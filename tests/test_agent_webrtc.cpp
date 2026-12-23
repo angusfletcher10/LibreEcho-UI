@@ -105,6 +105,48 @@ static void stalled_speaker(const char *path)
     assert(!unlink(fifo));
 }
 
+struct BlockedCall {
+    int socket, sink;
+    size_t padding;
+    int16_t audio[5*960*2]{};
+    size_t bytes = 0;
+};
+
+static void *resume_call(void *arg)
+{
+    auto &test = *static_cast<BlockedCall *>(arg);
+    char status[3];
+    assert(recv(test.socket,status,3,MSG_WAITALL)==3 && !memcmp(status,"RUA",3));
+    // The peer paused on packet four. Hold the FIFO past the normal 300 ms
+    // standby grace period, then speak again before the speaker can drain.
+    poll(nullptr,0,550);
+    emit("{\"type\":\"session.resumed\"}");
+    emit("{\"type\":\"session.input_transcript.delta\"}");
+    assert(read(test.socket,status,1)==1 && status[0]=='U');
+    int16_t next[FRAME]{};
+    assert(write(test.socket,next,sizeof(next))==(ssize_t)sizeof(next));
+    for (int i=0;i<150 && packets<5;++i) poll(nullptr,0,5);
+    assert(packets==5);
+
+    while (test.padding) {
+        char data[4096];
+        size_t n = test.padding<sizeof(data) ? test.padding : sizeof(data);
+        ssize_t got = read(test.sink,data,n);
+        assert(got>0);
+        test.padding -= (size_t)got;
+    }
+    pollfd input{test.sink,POLLIN,0};
+    while (test.bytes<sizeof(test.audio)-4*4) {
+        assert(poll(&input,1,1000)==1);
+        ssize_t got = read(test.sink,reinterpret_cast<char *>(test.audio)+test.bytes,
+                           sizeof(test.audio)-test.bytes);
+        assert(got>0);
+        test.bytes += (size_t)got;
+    }
+    emit("{\"type\":\"session.paused\"}");
+    return nullptr;
+}
+
 int main(int argc,char **argv)
 {
     alarm(10);
@@ -114,23 +156,40 @@ int main(int argc,char **argv)
     assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
     assert(dup2(pair[0],0)==0);
     close(pair[0]);
+    char fifo[LE_LIVE_AUDIO_OUT_PATH_MAX];
+    assert(snprintf(fifo,sizeof(fifo),"%s.call",argv[1])<(int)sizeof(fifo));
+    assert(!mkfifo(fifo,0600));
+    BlockedCall test{pair[1],open(fifo,O_RDWR|O_NONBLOCK),0};
+    assert(test.sink>=0);
+    // Use the POSIX minimum PIPE_BUF so every padding write is atomic.
+    char padding[512]{};
+    while (write(test.sink,padding,sizeof(padding))==(ssize_t)sizeof(padding))
+        test.padding += sizeof(padding);
+    assert(errno==EAGAIN);
     int16_t audio[4*FRAME]{};
     // A silent first frame must also arrive at the peer.
     for (int i=FRAME;i<4*FRAME;i++) audio[i] = i%32<16 ? 3000 : -3000;
     assert(write(pair[1],audio,sizeof(audio))==(ssize_t)sizeof(audio));
     rtcInitLogger(RTC_LOG_NONE,nullptr);
     static Call call;
-    assert(call.run(argv[1],nullptr));
-    char status[4];
-    assert(read(pair[1],status,4)==4 && !memcmp(status,"RUAI",4));
-    assert(packets==4 && call.state.started && call.state.resumed && call.state.paused);
+    pthread_t sender;
+    assert(!pthread_create(&sender,nullptr,resume_call,&test));
+    assert(call.run(fifo,nullptr));
+    assert(!pthread_join(sender,nullptr));
+    char status;
+    assert(read(pair[1],&status,1)==1 && status=='I');
+    assert(packets==5 && call.state.started && call.state.resumed && call.state.paused);
+    assert(call.bus.stalls>0 && !call.bus.write_errors);
     // The resampler keeps a small tail for the next packet.
-    assert(call.bus.frames_written>=4*960-4 && call.bus.frames_written<=4*960);
-    int fd = open(argv[1],O_RDONLY);
-    int16_t out[4*960*2]{};
-    assert(fd>=0 && read(fd,out,sizeof(out))==(ssize_t)call.bus.frames_written*4);
+    assert(call.bus.frames_written>=5*960-4 && call.bus.frames_written<=5*960);
+    if (test.bytes!=call.bus.frames_written*4)
+        fprintf(stderr,"read %zu bytes for %llu frames\n",test.bytes,
+                (unsigned long long)call.bus.frames_written);
+    assert(test.bytes==call.bus.frames_written*4);
+    close(test.sink);
+    assert(!unlink(fifo));
     int peak = 0;
-    for (auto sample : out) if (sample>peak) peak = sample;
+    for (auto sample : test.audio) if (sample>peak) peak = sample;
     assert(peak>1000);
     puts("agentd WebRTC loopback: speaker warmup, blocked FIFO, Opus RTP, standby and 48 kHz playback passed");
     fflush(stdout);
