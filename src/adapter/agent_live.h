@@ -42,7 +42,7 @@ enum class Signal : uint32_t {
     ReadRadio, Verified, Unavailable,
     Intent, BadArguments, Waiting, Recorded, Dispatched, Reconciled,
     Uncertain, Replay, StartTimer, CancelTimer, StartAlarm, CancelAlarm,
-    PauseRadio, ResumeRadio, StopRadio, LightOn, LightOff
+    PauseRadio, ResumeRadio, StopRadio, LightOn, LightOff, ConfirmLookup
 };
 struct Notice {
     uint32_t tag = 'E';

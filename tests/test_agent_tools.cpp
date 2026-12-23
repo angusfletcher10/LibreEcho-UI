@@ -13,7 +13,8 @@
 
 using namespace live;
 static const char *choice = "timers", *confidence = "0.98";
-static bool revoke_after_choice;
+static bool revoke_after_choice, reject_lookup;
+static const char *alternative;
 static int decisions;
 static void policy(const char *line)
 {
@@ -30,6 +31,19 @@ bool live::post(Task &, Endpoint endpoint, const char *body, char *reply, size_t
     assert(Value(body).get("model").is("gpt-6-luna"));
     assert(strstr(body,"How many timers") && !strstr(body,"\"name\":\"radio\""));
     ++decisions;
+    if (strstr(body,"\"name\":\"lookup\"")) {
+        assert(strstr(body,"countdown timers") && !strstr(body,"start_timer"));
+        int n = snprintf(reply,capacity,
+            R"({"answers":[{"type":"predicate","name":"lookup","probability":0.98},{"type":"predicate","name":"other","probability":%s}]})",
+            reject_lookup ? "0.98" : "0.01");
+        return n>=0 && (size_t)n<capacity;
+    }
+    if (alternative) {
+        int n = snprintf(reply,capacity,
+            R"({"answers":[{"type":"predicate","name":"change","probability":0.01},{"type":"predicate","name":"timers","probability":%s},{"type":"predicate","name":"alarms","probability":%s}]})",
+            confidence,alternative);
+        return n>=0 && (size_t)n<capacity;
+    }
     if (revoke_after_choice) policy("alarms.read");
     int n = snprintf(reply,capacity,
         R"({"answers":[{"type":"predicate","name":"change","probability":0.01},{"type":"predicate","name":"%s","probability":%s}]})",
@@ -147,7 +161,27 @@ int main()
         run(task);
         assert(task.posted==2 && task.changes[1]==Signal::Undecided);
     }
+    // Replay two borderline scores from silent calls. Only an independent
+    // positive confirmation can authorise this specific read.
+    policy("timers.read,alarms.read");
     choice = "timers";
+    confidence = "0.95";
+    alternative = "0.58";
+    Tool selected = Tool::Unsupported;
+    int start = decisions;
+    assert(choose_tool(task,selected) && selected==Tool::Timers && decisions==start+2);
+    assert(task.changes[task.posted-1]==Signal::ConfirmLookup);
+    reject_lookup = true;
+    assert(!choose_tool(task,selected));
+    reject_lookup = false;
+    alternative = "0.97";
+    start = decisions;
+    assert(!choose_tool(task,selected) && decisions==start+1);
+    alternative = nullptr;
+    policy("timers.read");
+    confidence = "0.74";
+    assert(choose_tool(task,selected) && selected==Tool::Timers);
+    confidence = "1";
     revoke_after_choice = true;
     run(task);
     assert(task.changes[2]==Signal::Denied);

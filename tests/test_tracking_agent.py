@@ -208,7 +208,7 @@ def check_call_display(agent, wake, led, display, muted):
     markers = {name for _,name,_ in events}
     assert {'mic.follow', 'session.started', 'webrtc.connected', 'speaker.user', 'speaker.dot'} <= markers
     assert [name for _,name,number in events if number==42] == [
-        'delegation.created', 'decision.started', 'decision.completed', 'timer.read',
+        'delegation.created', 'decision.started', 'decision.check_lookup', 'decision.completed', 'timer.read',
         'tool.verified', 'delegation.submitted', 'delegation.acknowledged']
     assert [name for _,name,number in events if number==43] == [
         'delegation.created', 'decision.started', 'decision.completed', 'timer.start',
@@ -464,7 +464,7 @@ if not legacy:
     assert grant==ord('G') and 150<=frames<=300
     read_frames(frames-128)
 reports.send(struct.pack('<IIiI',ord('E'),1,-1,1))
-for code in [6,16,17,20,24,10,15]:
+for code in [6,16,43,17,20,24,10,15]:
     reports.send(struct.pack('<IIiI',ord('E'),code,42,1))
 for code in [6,16,17,34,26,28,29,30,31,10,15]:
     reports.send(struct.pack('<IIiI',ord('E'),code,43,1))

@@ -42,6 +42,7 @@ const toolLabels={
   'model.completed':'Model returned an answer',
   'model.failed':'Model answer unavailable',
   'decision.started':'Checking the caller’s request',
+  'decision.check_lookup':'Double-checking which information you asked for',
   'decision.completed':'Request classified',
   'decision.unresolved':'No confident match',
   'timer.read':'Checking active timers',

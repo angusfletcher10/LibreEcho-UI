@@ -124,6 +124,7 @@ static const char *event_name(live::Signal code)
     case Signal::LightOn: return "home.light_on";
     case Signal::LightOff: return "home.light_off";
     case Signal::Deciding: return "decision.started";
+    case Signal::ConfirmLookup: return "decision.check_lookup";
     case Signal::Decided: return "decision.completed";
     case Signal::Undecided: return "decision.unresolved";
     case Signal::Denied: return "tool.denied";

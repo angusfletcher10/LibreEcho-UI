@@ -129,6 +129,48 @@ bool probability(Value field, double minimum)
     return !errno && end==buf+field.n && isfinite(p) && p>=minimum && p<=1;
 }
 
+// A timer query can also score as an alarm query. A single leading
+// read may be checked again without offering the model any other tool.
+// This path is never used for a possible write or two confident matches.
+static bool confirm_lookup(Task &task, Tool tool, const char *input)
+{
+    const char *question = nullptr;
+    switch (tool) {
+    case Tool::Timers:
+        question = "Is the caller explicitly asking about countdown timers they have already set? This includes asking how many are running or how much time is left. Exclude clock alarms.";
+        break;
+    case Tool::Alarms:
+        question = "Is the caller explicitly asking to check a scheduled clock alarm or wake-up time? Exclude countdown timers.";
+        break;
+    case Tool::Volume:
+        question = "Is the caller explicitly asking how loud this speaker is set right now?";
+        break;
+    case Tool::Radio:
+        question = "Is the caller explicitly asking whether this radio is playing, paused or stopped?";
+        break;
+    default: return false;
+    }
+    if (task.cancelled || !permits(tool)) return false;
+    task.note(Signal::ConfirmLookup);
+    char body[LE_LLM_BODY_MAX], reply[LE_LLM_BODY_MAX];
+    int n = snprintf(body,sizeof(body),
+        "{\"model\":\"gpt-6-luna\",\"input\":%s,\"questions\":["
+        "{\"type\":\"predicate\",\"name\":\"lookup\",\"instructions\":\"%s\"},"
+        "{\"type\":\"predicate\",\"name\":\"other\",\"instructions\":\"Does the caller ask for a change or a second kind of lookup as well?\"}]}",
+        input,question);
+    json_span fields[2];
+    size_t count;
+    if (n<=0 || (size_t)n>=sizeof(body) ||
+        !post(task,Endpoint::Decisions,body,reply,sizeof(reply)) ||
+        !Value(reply).get("answers").array(fields,count) || count!=2) return false;
+    Value lookup(fields[0]), other(fields[1]);
+    return lookup.get("name").is("lookup") && lookup.get("type").is("predicate") &&
+           probability(lookup.get("probability"),0.90) &&
+           other.get("name").is("other") && other.get("type").is("predicate") &&
+           probability(other.get("probability"),0) &&
+           !probability(other.get("probability"),0.20);
+}
+
 bool choose_tool(Task &task, Tool &tool)
 {
     char input[8192], questions[6144], body[LE_LLM_BODY_MAX], reply[LE_LLM_BODY_MAX];
@@ -159,7 +201,8 @@ bool choose_tool(Task &task, Tool &tool)
     json_span values[sizeof(registry)/sizeof(registry[0])];
     size_t count;
     if (!Value(reply).get("answers").array(values,count)) return false;
-    Tool selected = Tool::Question;
+    Tool selected = Tool::Question, possible_read = Tool::Question;
+    bool moderate = false;
     bool change = false, explicit_change = false;
     for (size_t i=0;i<count;++i) {
         Value answer(values[i]);
@@ -175,11 +218,25 @@ bool choose_tool(Task &task, Tool &tool)
             continue;
         }
         if (!probability(score,0.4)) continue;
+        if (!changes_state(match->tool) && !probability(score,0.80)) {
+            if (possible_read!=Tool::Question) return false;
+            possible_read = match->tool;
+            moderate = probability(score,0.60);
+            continue;
+        }
         if (selected!=Tool::Question ||
-            !probability(score,changes_state(match->tool) ? 0.90 : 0.80)) return false;
+            (changes_state(match->tool) && !probability(score,0.90))) return false;
         selected = match->tool;
     }
     if (expected || (changes_state(selected) && !explicit_change)) return false;
+    if (possible_read!=Tool::Question) {
+        if (change || changes_state(selected)) return false;
+        if (selected==Tool::Question) {
+            if (!moderate) return false;
+            selected = possible_read;
+        }
+        if (!confirm_lookup(task,selected,input)) return false;
+    }
     if (change && selected==Tool::Question) selected = Tool::Unsupported;
     else if (change && !changes_state(selected)) return false;
     tool = selected;

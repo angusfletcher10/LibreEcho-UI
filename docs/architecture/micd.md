@@ -527,8 +527,10 @@ contacting a service. The Mac monitor cannot grant these permissions.
 When capabilities are configured, a delegated request goes to the
 [Decisions API](https://developers.openai.com/api/docs/guides/decisions)
 using the service key with Decisions write permission. A fixed predicate
-per enabled operation runs against the current caller's transcript. Results with missing
-fields, duplicate names, conflicting matches or insufficient confidence
+per enabled operation runs against the current caller's transcript.
+For a borderline read or one strong read with a weaker alternative,
+a second Decisions check can confirm just that lookup. Two strong
+matches, conflicting actions, missing fields and duplicate names
 cannot invoke a service. General questions use the answering model.
 
 The worker connects only to the local sockets selected by agentd. It uses
