@@ -69,9 +69,15 @@ show the input the call actually uses. By default an Alexa wake starts at
 the detected bearing and follows nearby speech. **Hold current angle**
 freezes steering. **Center mic** uses a single calibrated input. Action
 starts with the center mic by default because it has no wake angle.
-**Discovery beam** can move across the whole array. The live overrides use
+**Discovery beam** can move across the whole array. An override selected
+before a call also applies to the buffered beginning. Live changes use
 a shared sample clock and expire within 12 seconds of the last renewal.
-**Restore defaults** resets both immediately.
+**Restore defaults** resets both immediately. A background tab cannot
+renew a setting another tab has changed or reset.
+
+Opening a link directly to **Conversations** leaves live capture disconnected.
+Switch to **Live** or **Debug** to start the live feed. An existing live
+session keeps running when you switch to saved calls and stops playback.
 
 ## Inspect a conversation
 

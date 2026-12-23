@@ -193,11 +193,12 @@ class Archive(unittest.TestCase):
                                 return data if path=='/recording' else json.loads(data)
                     finally:
                         conn.close()
-                for path in ('/archive', '/entry', '/recording', '/events', '/debug'):
+                for path in ('/archive', '/entry', '/recording', '/events', '/debug', '/renew'):
                     request(path, {}, 404, 'GET')
                     request(path, {}, 403, origin='http://elsewhere.test')
                     request(path, dict(id='../key'), 400)
                 request('/debug', dict(action=1, wake=2), 409)
+                request('/renew', dict(action=1, wake=2), 409)
                 request('/archive', dict(offset=True), 400)
                 rows = request('/archive', dict(offset=0))['entries']
                 key = dict(id=rows[0]['id'])

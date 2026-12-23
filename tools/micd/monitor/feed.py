@@ -213,9 +213,16 @@ def read_debug():
         return debug_settings(dict(wake=result[0], action=result[1]))
 
 
-def set_debug(settings):
+def set_debug(settings, *, renew=False):
+    settings = debug_settings(settings)
+    if renew:
+        # The server holds the same lock for changes, restores and renewals.
+        # Never replay an expired override or undo another tab's choice.
+        current = read_debug()
+        if current != settings or not any(current.values()):
+            return current
     with ExitStack() as stack:
-        sock = open_stream(stack, device_path(), 'call_debug', debug_settings(settings))
+        sock = open_stream(stack, device_path(), 'call_debug', settings)
         sock.settimeout(.6)
         if sock.recv(1) != bytes([1]):
             raise ValueError('Call controls unavailable')

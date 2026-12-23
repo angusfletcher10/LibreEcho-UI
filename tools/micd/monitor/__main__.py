@@ -110,7 +110,7 @@ def recent_page(library, key, events):
 
 
 def input_key(path, body):
-    if path == '/debug':
+    if path in ('/debug', '/renew'):
         return debug_settings(body)
     if path in ('/events', '/transcript'):
         return transcript_key(body)
@@ -156,7 +156,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         origin = 'http://'+self.server.host
-        payloads = ('/events', '/transcript', '/debug', '/archive', '/entry', '/recording')
+        payloads = ('/events', '/transcript', '/debug', '/renew', '/archive', '/entry', '/recording')
         if (self.path not in ('/feed', '/conversation', '/conversations', '/settings', *payloads) or
                 self.headers.get('Host') != self.server.host or
                 self.headers.get('Origin') != origin or self.headers.get('X-Dot-Monitor') != '1'):
@@ -191,13 +191,14 @@ class Handler(BaseHTTPRequestHandler):
                     finally:
                         self.server.audio_limit.release()
                     return
-                elif self.path in ('/debug', '/settings'):
+                elif self.path in ('/debug', '/renew', '/settings'):
                     # Cancelling a fetch cannot retract a USB write. Serialize
                     # lookup and send so a delayed change cannot beat a reset.
                     with hub.control_lock:
                         if hub.demo or not hub.clients:
                             return self.send_error(409)
-                        result = read_debug() if self.path == '/settings' else set_debug(key)
+                        result = (read_debug() if self.path == '/settings' else
+                                  set_debug(key, renew=self.path == '/renew'))
                 elif self.path == '/conversation':
                     result = None if hub.demo else current_conversation()
                 elif self.path in ('/transcript', '/events'):

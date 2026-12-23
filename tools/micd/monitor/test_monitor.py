@@ -152,6 +152,32 @@ class Monitor(unittest.TestCase):
         subprocess.run(['node', '--input-type=module'], input=app+checks, text=True,
                        cwd=Path(__file__).parent, check=True, timeout=10)
 
+    def test_renew_does_not_undo_a_reset_or_another_tabs_override(self):
+        old = dict(wake=2, action=0)
+        for current in (dict(wake=0, action=0), dict(wake=1, action=1)):
+            with patch.object(feed, 'read_debug', return_value=current), \
+                    patch.object(feed, 'open_stream') as send:
+                self.assertEqual(feed.set_debug(old, renew=True), current)
+                send.assert_not_called()
+
+    def test_saved_calls_start_without_a_live_subscription(self):
+        self.run_monitor(r"""
+import assert from 'node:assert/strict';
+const events=new EventTarget();
+globalThis.window=events;
+globalThis.location={hash:'#conversations'};
+let starts=0;
+connect=()=>{starts++};
+startLive();
+assert.equal(starts,0);
+location.hash='#debug';
+events.dispatchEvent(new Event('hashchange'));
+assert.equal(starts,1);
+location.hash='#live';
+events.dispatchEvent(new Event('hashchange'));
+assert.equal(starts,1);
+""")
+
     def test_controls_order_and_read_only_on_reconnect(self):
         self.run_monitor(r"""
 import assert from 'node:assert/strict';
@@ -190,6 +216,13 @@ await pending;
 await new Promise(setImmediate);
 assert.deepEqual(calls,[{wake:2,action:0},{wake:0,action:0}]);
 assert.equal(fields.debugState.textContent,'Using defaults');
+inputs.wakeMic.value='1';
+let renew;
+const realTimeout=globalThis.setTimeout;
+globalThis.setTimeout=(fn,ms)=>ms===4000?(renew=fn):realTimeout(fn,ms);
+await sendControls();
+await renew();
+assert.deepEqual(paths.slice(-2),['/debug','/renew']);
 clearControls();
 assert(fields.wakeMic.disabled && fields.actionMic.disabled);
 """)

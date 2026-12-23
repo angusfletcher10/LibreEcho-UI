@@ -783,7 +783,7 @@ function clearControls() {
   selectDefaults();
   controlState(false,'Waiting for USB');
 }
-async function sendControls(read=false) {
+async function sendControls(read=false,renew=false) {
   if (casting || !connection || !end || stopped) return;
   const check=read===true;
   clearTimeout(renewControls);
@@ -796,22 +796,24 @@ async function sendControls(read=false) {
   const req=controlRequest=new AbortController();
   const guard=setTimeout(()=>req.abort(),7000);
   try {
-    const res=await fetch(check?'/settings':'/debug',{method:'POST',signal:req.signal,
+    const res=await fetch(check?'/settings':renew?'/renew':'/debug',{method:'POST',signal:req.signal,
       headers:{...callHeaders,'Content-Type':'application/json'},
       body:check?undefined:JSON.stringify({wake,action})});
     if (!res.ok) throw Error();
     const applied=await res.json();
     if (controlRequest!==req || changeQueued) return;
-    if (check) {
+    // A reset or a newer choice in another tab ends our renewal.
+    const observe=check || (renew && (wake!==applied.wake || action!==applied.action));
+    if (observe) {
       if (![0,1,2].includes(applied.wake)||![0,1].includes(applied.action)) throw Error();
       $('wakeMic').querySelector('input[value="'+applied.wake+'"]').checked=true;
       $('actionMic').querySelector('input[value="'+applied.action+'"]').checked=true;
     } else if (wake!==applied.wake || action!==applied.action) throw Error();
     if (applied.wake || applied.action) {
-      controlState(true,check?'Temporary override on Dot':'Live override');
+      controlState(true,observe?'Temporary override on Dot':'Live override');
       // A newly opened tab may observe another tab's settings, but
       // cannot keep that tab's override alive.
-      renewControls=setTimeout(()=>sendControls(check),4000);
+      renewControls=setTimeout(()=>sendControls(observe,!observe),4000);
     } else controlState(true,'Using defaults');
   } catch {
     if (controlRequest!==req || changeQueued) return;
@@ -900,6 +902,7 @@ function disconnect() {
   notice('Monitor disconnected','Audio history cleared. The Dot continues running.',false);
 }
 async function connect() {
+  window.removeEventListener('hashchange',startLive);
   reset();
   const request=new AbortController();
   connection=request;
@@ -2137,10 +2140,21 @@ function paint(ms) {
   if (!$('liveView').hidden && ms-lastDraw>(listening&&(loop||zoomSpan)?32:65)) {draw();lastDraw=ms}
   requestAnimationFrame(paint);
 }
+// A link to a saved call must not open the raw microphone feed. Subscribe
+// once on the first live view, or when the user explicitly connects.
+function startLive() {
+  if (location.hash==='#conversations') {
+    window.addEventListener('hashchange',startLive);
+    return;
+  }
+  window.removeEventListener('hashchange',startLive);
+  connect();
+}
 if (typeof document!=='undefined') {
   bindControls();
   gain();
-  connect();
+  if (location.hash==='#conversations') disconnect();
+  startLive();
   setInterval(pumpAudio,25);
   setInterval(pollCall,350);
   requestAnimationFrame(paint);
