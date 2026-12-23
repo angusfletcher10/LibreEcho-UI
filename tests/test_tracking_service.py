@@ -28,6 +28,8 @@ def fake_init(name, action):
     local = daemon == f"{Path.cwd()}/libreecho-{name}"
     with open("calls", "a") as log:
         print(name, action, "local" if local else "stock", file=log)
+        if name == "ledd" and action == "start":
+            print("ledd args", os.environ.get("ARGS", "init defaults"), file=log)
     if action == "stop":
         assert os.readlink(exe) == daemon
         endpoint.unlink()
@@ -100,6 +102,9 @@ class TrackingService(unittest.TestCase):
                     initial = dict(env, DAEMON=str(root/"libreecho-micd"),
                                    ARGS=f"--foreground --socket {root}/run/libreecho/mic.sock "
                                         f"--tracking-socket {root}/stale.sock")
+                if interrupted and name == "ledd":
+                    # A previous launcher left a local LED daemon using boot defaults.
+                    initial = dict(env, DAEMON=str(root/"libreecho-ledd"))
                 subprocess.run([str(root/command), "start"], env=initial, timeout=3, check=True)
             (root/"calls").write_text("")
             if fail_mic:
@@ -112,11 +117,18 @@ class TrackingService(unittest.TestCase):
             if interrupted:
                 self.assertFalse((root/"stale.sock").exists())
                 expected.extend(["micd stop local", "micd start stock", "waked start stock"])
-            expected.extend(["waked stop stock", "micd stop stock", "micd start local"])
+            expected.extend(["ledd stop local" if interrupted else "ledd stop stock",
+                             "ledd start local",
+                             f"ledd args --foreground --socket {root}/run/libreecho/led.sock",
+                             "waked stop stock", "micd stop stock", "micd start local"])
             if not fail_mic:
-                expected.extend(["wake", "micd stop local"])
+                expected.append("wake")
+            expected.extend(["ledd stop local", "ledd start stock", "ledd args init defaults"])
+            if not fail_mic:
+                expected.append("micd stop local")
             expected.extend(["micd start stock", "waked start stock"])
-            self.assertEqual([line for line in calls if not line.startswith("ledd")], expected, (calls, result.stderr))
+            self.assertEqual(calls, expected, (calls, result.stderr))
+            self.assertFalse((root/"run/libreecho/startup-ready").exists())
             for name in ("mic", "wakeword", "led"):
                 self.assertTrue((root/f"run/libreecho/{name}.sock").is_socket())
 

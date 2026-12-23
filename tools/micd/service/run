@@ -82,19 +82,26 @@ for i in $(seq 1 20); do
 done
 test -S "$work/ring.sock"
 
+# An interrupted handoff may leave a local ledd running with boot flags.
 if owner "$led_pid" "$led_stock"; then
-    led_restore=1
-    timeout 9 "$led_init" stop
-    test ! -e "$led_sock"
-    test ! -s "$led_pid"
-    DAEMON="$led_local" timeout 8 "$led_init" start
-    for i in $(seq 1 40); do
-        if test -S "$led_sock" && owner "$led_pid" "$led_local"; then break; fi
-        sleep .05
-    done
+    led_owner=$led_stock
+elif owner "$led_pid" "$led_local"; then
+    led_owner=$led_local
+else
+    exit 1
 fi
-owner "$led_pid" "$led_local"
 led_restore=1
+DAEMON="$led_owner" timeout 9 "$led_init" stop
+test ! -e "$led_sock"
+test ! -s "$led_pid"
+# This handoff runs after boot. Web cannot republish startup-ready while
+# hybrid waked owns the socket without the stock PID file.
+DAEMON="$led_local" ARGS="--foreground --socket $led_sock" timeout 8 "$led_init" start
+for i in $(seq 1 40); do
+    if test -S "$led_sock" && owner "$led_pid" "$led_local"; then break; fi
+    sleep .05
+done
+owner "$led_pid" "$led_local"
 led=$(cat "$led_pid")
 test -S "$led_sock"
 
