@@ -503,8 +503,12 @@ Each caller delta advances the transcript revision. Agentd drains queued
 corrections before returning an answer, cancels the old HTTP request
 when superseded, and rejects repeated IDs. The final two contiguous
 200 ms transcript blocks can straddle the Live timestamp. A delayed tail
-can complete a pending question during the settling window. Fresh
-speech needs a new delegation. Up to 32 requests can be
+can complete a pending question during the 400 ms settling window.
+When a marker arrives first, the Dot waits up to 1.2 seconds for matching
+speech. A marker more than 1.2 seconds beyond the last caller block or
+more than 400 ms after an intervening reply needs fresh caller text.
+A missing fragment invalidates that turn for actions. Fresh speech
+after the settling window needs a new delegation. Up to 32 requests can be
 handled in one call. The monitor shows a local request number, model
 start and completion, cancellation, submission, and acknowledgement.
 An acknowledgement confirms receipt by Live. It does not prove playback.
@@ -527,8 +531,10 @@ contacting a service. The Mac monitor cannot grant these permissions.
 When capabilities are configured, a delegated request goes to the
 [Decisions API](https://developers.openai.com/api/docs/guides/decisions)
 using the service key with Decisions write permission. A fixed predicate
-per enabled lookup runs against transcript messages. Results with missing
-fields, duplicate names, conflicting matches or insufficient confidence
+per enabled operation runs against the current caller's transcript.
+For a borderline read or one strong read with a weaker alternative,
+a second Decisions check can confirm just that lookup. Two strong
+matches, conflicting actions, missing fields and duplicate names
 cannot invoke a service. General questions use the answering model.
 
 The worker connects only to the local sockets selected by agentd. It uses
@@ -537,6 +543,78 @@ for speaker volume and `radiod.status` for playback. The worker constructs
 a short answer from verified fields. It never forwards timer labels, stream
 URLs, credentials or service error text. An unavailable service cannot be
 interpreted as zero timers.
+
+#### Changes to device state
+
+Add only the permissions needed for this Dot to the same line. With no
+permissions file, all device features are off. During an active call, people
+the Dot hears can request the enabled actions. Voice detection does not
+authenticate a person.
+
+| Permission | Supported request | Limits |
+| --- | --- | --- |
+| `timers.write` | Start or cancel a countdown | One whole number from 1 to 120 in seconds, minutes or hours |
+| `alarms.write` | Set or cancel a one-time alarm | A clear local time, next occurrence, today or tomorrow |
+| `radio.write` | Pause, resume or stop the radio | Controls an existing stream |
+| `lights.write` | Turn one configured Home Assistant light on or off | Requires the private configuration below |
+
+Cancellation needs exactly one pending, non-repeating item of the requested
+kind. A second item, including one already ringing, makes it ambiguous.
+Timers and alarms are separate. The worker uses the same time zone as
+`timerd` and rejects a missing clock configuration or a past alarm. It
+never calls a bulk cancellation command.
+
+The first Decisions request classifies only recent caller speech. A second
+request checks the particular action, whether it was withdrawn and the
+allowed arguments. Ambiguous, compound and unsupported instructions do
+not reach the device. Service commands are fixed in code. The worker
+waits at least 1.1 seconds after the latest transcript fragment before
+preparing a change. It checks permissions and drains corrections again
+immediately before dispatch. After handoff, an interruption cannot retract
+the command. If a write was interrupted or its result
+is uncertain, the rest of the call stays read-only. Check the current
+state before starting a new call to request another change.
+
+Before dispatch the worker syncs a private 160-byte receipt in
+`/data/libreecho/agentd/operations`. It contains hashes of the call and
+request identity and the typed proposal, plus time and target fields.
+It omits transcript text, secrets and audio. There are at most 512 slots.
+Full journals can reuse a slot only after a day. Unreadable or inconsistent
+receipts block the write. A duplicate request with matching arguments
+can check state again. It cannot resend the action.
+
+A countdown or alarm gets a `Voice` label with a short operation identifier.
+The worker checks the service's own state, including this label and the
+expected time. It checks radio and light state after a change as well. An
+unconfirmed result stays uncertain even if the command was acknowledged.
+The conversation event log distinguishes dispatch, verified results,
+reconciliation after a missing reply, and unresolved outcomes.
+
+##### Optional Home Assistant lights
+
+Leave this disconnected unless the service should control specific lights.
+Keep `home.json` and `home.token` beside `tools`, owned by the service
+with mode 0600 inside a mode 0700 directory. Use the device's trusted HTTPS
+certificate chain. The example below uses a placeholder host.
+
+```json
+{
+  "origin": "https://ha.example:8123",
+  "lights": [{"alias": "desk lamp", "entity": "light.desk"}]
+}
+```
+
+Put a dedicated Home Assistant access token alone in `home.token`. Keep
+the token and configuration off the public repository. These files are
+separate from the OpenAI credential. Use up to eight unique short aliases
+and individual `light.*` entities. Aliases are included in the Decisions
+choices for a light request. The server address, token and entity IDs stay
+local to the integration.
+
+The [Home Assistant REST API](https://developers.home-assistant.io/docs/api/rest/)
+provides state checks and the two fixed light services. The worker rechecks
+the configured origin, alias and entity before every request. It cannot
+accept a URL, service name, credentials or a target ID from model output.
 
 #### Call diagnostics
 
@@ -647,7 +725,10 @@ sh tests/test_agent_live.sh
 ```
 
 The loopback test replaces HTTPS with a local peer and uses synthetic
-audio. No test needs an API key. For a target build, use ARM libraries,
+audio. The action checks launch an isolated timer service, drop a reply
+and verify a corrected request against its state. All radio and Home
+Assistant changes use fixtures. No test needs an API key.
+For a target build, use ARM libraries,
 set `AGENT_RTC_LIBS` for the target linker and omit the host rpath.
 `make install-agent-webrtc DESTDIR=...` stages both binaries inside
 the assistant payload. Include their runtime libraries separately.

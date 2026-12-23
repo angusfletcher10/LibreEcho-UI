@@ -38,7 +38,11 @@ a time on the waveform to seek silently. A call without a recording shows
 transcript intervals in place of the waveform. **Show events** includes
 individual text fragments, stream changes, turn and session events, plus
 any delegation and tool activity. Filter to one category or hide the list.
-The event times use the Dot clock. Transcript intervals use the Live clock,
+Choose **Delegation & tools** to follow one request by its number. A
+proposed action is still being checked. **Sent the command** means the
+service was contacted. Look for a confirmation or an uncertain result
+before repeating a request. The timeline shows the same number for a
+request and its outcome. The event times use the Dot clock. Transcript intervals use the Live clock,
 so a playback cue may include a little of the preceding or following speech.
 
 The monitor server automatically copies completed calls over USB to

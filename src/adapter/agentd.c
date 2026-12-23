@@ -2892,6 +2892,11 @@ int main(int argc, char **argv)
     signal(SIGINT, stop_handler);
     signal(SIGTERM, stop_handler);
     signal(SIGPIPE, SIG_IGN);
+    /* timerd starts with the service environment, before any agent-only
+     * web configuration override. Give the per-call worker the same base. */
+    le_agent_owners(state.timer_socket, state.audio_socket, state.radio_socket,
+                    le_timezone_valid(getenv("TZ")) ? getenv("TZ") : NULL,
+                    le_timezone_config_path());
     /* Before any worker thread: installs the TZ buffer the turns update. */
     agent_timezone_follow(state.web_config_path);
     if (pthread_mutex_init(&state.control_mutex, NULL) != 0)
@@ -2928,7 +2933,6 @@ int main(int argc, char **argv)
         le_voice_playback_stop(&state.playback);
         goto fail_mutex;
     }
-    le_agent_owners(state.timer_socket, state.audio_socket, state.radio_socket);
     state.voice_pipeline = le_voice_pipeline_start_agent(
         state.wake_socket, state.stt_socket,
         voice_transcript, &state, le_agent_session, led_socket, state.curl_path);

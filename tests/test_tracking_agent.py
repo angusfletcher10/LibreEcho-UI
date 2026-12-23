@@ -208,8 +208,12 @@ def check_call_display(agent, wake, led, display, muted):
     markers = {name for _,name,_ in events}
     assert {'mic.follow', 'session.started', 'webrtc.connected', 'speaker.user', 'speaker.dot'} <= markers
     assert [name for _,name,number in events if number==42] == [
-        'delegation.created', 'decision.started', 'decision.completed', 'timer.read',
+        'delegation.created', 'decision.started', 'decision.check_lookup', 'decision.completed', 'timer.read',
         'tool.verified', 'delegation.submitted', 'delegation.acknowledged']
+    assert [name for _,name,number in events if number==43] == [
+        'delegation.created', 'decision.started', 'decision.completed', 'timer.start',
+        'action.proposed', 'action.waiting', 'action.recorded', 'action.dispatched',
+        'action.reconciled', 'delegation.submitted', 'delegation.acknowledged']
     assert len(events)==entry['summary']['events']
     assert entry['events_dropped']==1
     saved = call(wake.parent/'agent', 'conversation_transcript', **key, events=True, cursor=0)
@@ -397,6 +401,7 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
         root = Path(tmp)
         build(root)
+        os.environ.update(TZ='UTC0', LE_TIMEZONE_CONFIG=str(root/'clock.json'))
         latch = root/'sys/devices/platform/amz_privacy/privacy_state'
         latch.parent.mkdir(parents=True)
         latch.write_text('0\n')
@@ -417,6 +422,10 @@ sock.settimeout(2)
 reports = socket.socket(fileno=int(os.environ['LE_AGENT_REPORTS']))
 reports.settimeout(1)
 assert os.environ['LE_AGENT_PREPARE']=='1'
+identity = os.environ['LE_AGENT_CALL'].split('-')
+assert len(identity)==3 and all(part.isdecimal() for part in identity)
+assert os.environ['TZ']=='UTC0'
+assert os.environ['LE_TIMEZONE_CONFIG']==str(root/'clock.json')
 assert os.environ['LE_AGENT_TIMER']==str(root/'ring'/'timer')
 assert os.environ['LE_AGENT_AUDIO'].endswith('/audio.sock')
 assert os.environ['LE_AGENT_RADIO'].endswith('/radio.sock')
@@ -455,8 +464,10 @@ if not legacy:
     assert grant==ord('G') and 150<=frames<=300
     read_frames(frames-128)
 reports.send(struct.pack('<IIiI',ord('E'),1,-1,1))
-for code in [6,16,17,20,24,10,15]:
+for code in [6,16,43,17,20,24,10,15]:
     reports.send(struct.pack('<IIiI',ord('E'),code,42,1))
+for code in [6,16,17,34,26,28,29,30,31,10,15]:
+    reports.send(struct.pack('<IIiI',ord('E'),code,43,1))
 for i, text in enumerate([' private text\\n💬', ' red', ' red']+['"'*900]*4):
     packet = struct.pack('<IIii1008s', ord('U' if i<3 else 'A'), 1,
                          25*i, 25*(i+1), text.encode())

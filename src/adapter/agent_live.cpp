@@ -115,7 +115,7 @@ bool read_answer(const char *body, size_t length, char *sdp)
     return json_get_text(wrapped,"sdp",sdp,SDP_SIZE)==1 && !strncmp(sdp,"v=0\r\n",5);
 }
 
-bool read_key(const char *path, char *key, size_t capacity)
+bool read_private_file(const char *path, char *key, size_t capacity)
 {
     int fd = open(path,O_RDONLY|O_NONBLOCK|O_CLOEXEC|O_NOFOLLOW);
     if (fd<0) return false;
@@ -128,6 +128,13 @@ bool read_key(const char *path, char *key, size_t capacity)
     size_t n = (size_t)st.st_size;
     if (key[n-1]=='\n') --n;
     key[n] = 0;
+    return n>0 && !memchr(key,0,n);
+}
+
+bool read_key(const char *path, char *key, size_t capacity)
+{
+    if (!read_private_file(path,key,capacity)) return false;
+    size_t n = strlen(key);
     for (size_t i=0;i<n;i++)
         if ((unsigned char)key[i]<33 || (unsigned char)key[i]>126) return false;
     return n>0;
