@@ -12,7 +12,7 @@ static int changes;
 static void watch(int ms, const char *type, int angle)
 {
     if (!changes) {
-        assert(ms==16 && !strcmp(type,"mic.follow") && angle==350);
+        assert(ms==0 && !strcmp(type,"mic.follow") && angle==350);
     } else {
         assert(!strcmp(type,"speaker.disconnected"));
     }
@@ -55,6 +55,10 @@ int main()
     assert(write(fds[1],p+17,sizeof(b)-17)==(ssize_t)sizeof(b)-17);
     r.receive(watch);
     assert(changes==1 && r.rendered==256 && r.frames==512);
+    b.sample += 256;
+    assert(write(fds[1],p,sizeof(b))==(ssize_t)sizeof(b));
+    r.receive(watch);
+    assert(r.rendered==256); // Speaker beyond our last complete mic hop.
     b.capture = 1235;
     b.sample += 256;
     assert(write(fds[1],p,sizeof(b))==(ssize_t)sizeof(b));
@@ -80,6 +84,23 @@ int main()
     ++entry.started;
     assert(save(entry,r));
     assert(!access(wave,R_OK) && !access(json,R_OK));
+    // An interrupted audio write still has a durable descriptor. Keep its
+    // valid samples, adjust the WAV and show that the copy is incomplete.
+    assert(!rename(wave,"timeline.d/1001-1234-0.pcm"));
+    assert(!rename(json,"timeline.d/1001-1234-0.ready"));
+    assert(!truncate("timeline.d/1001-1234-0.pcm",44+600));
+    recover();
+    contains(json,"\"audio_status\":\"partial\"");
+    contains(json,"\"audio_frames\":256");
+    fd = open(wave,O_RDONLY);
+    uint32_t header[11];
+    assert(fd>=0 && read(fd,header,44)==44);
+    assert(header[1]==1060 && header[10]==1024);
+    assert(lseek(fd,0,SEEK_END)==1068 && !close(fd));
+    assert(!rename("timeline.d/1002-1234-0.json","timeline.d/1002-1234-0.ready"));
+    assert(!unlink("timeline.d/1002-1234-0.wav"));
+    recover();
+    contains("timeline.d/1002-1234-0.json","\"audio_status\":\"failed\"");
     assert(!truncate(wave,64*1024*1024));
     for (int i=0;i<26;++i) {
         ++entry.started;

@@ -31,6 +31,8 @@ void Recording::mic(uint64_t sample, const int16_t *pcm)
     if (!stereo || sample<emitted || sample-emitted!=frames ||
         frames>MAX_FRAMES-LISTENER_HOP) return;
     for (unsigned i=0;i<LISTENER_HOP;++i) stereo[2*(frames+i)] = pcm[i];
+    unsigned hop = frames/LISTENER_HOP;
+    if (present[hop/8] & (1u<<(hop%8))) rendered += LISTENER_HOP;
     frames += LISTENER_HOP;
 }
 
@@ -63,11 +65,16 @@ void Recording::receive(void (*mark)(int, const char *, int))
             static const char *const labels[] = {"","mic.follow","mic.hold","mic.center","mic.discovery"};
             mode = block.mode;
             angle = block.call;
-            mark(offset/16,labels[mode],angle==CALL_CENTER ? -1 : 10*(angle-1));
+            mark(offset>=LISTENER_HOP ? (offset-LISTENER_HOP)/16 : 0,
+                 labels[mode],angle==CALL_CENTER ? -1 : 10*(angle-1));
         }
         if (stereo && block.render) {
             for (unsigned i=0;i<LISTENER_HOP;++i) stereo[2*(offset+i)+1] = block.speaker[i];
-            rendered += LISTENER_HOP;
+            // A speaker period can arrive ahead of the delayed call mic.
+            // Count it exactly once, only when both sides have arrived.
+            unsigned hop = offset/LISTENER_HOP;
+            present[hop/8] |= 1u<<(hop%8);
+            if (offset<frames) rendered += LISTENER_HOP;
         }
     }
 }
@@ -139,8 +146,7 @@ struct Name {
         return !fstatat(dir,source.text,&st,AT_SYMLINK_NOFOLLOW) && owned(st) &&
             !exists(dir,to) && !renameat(dir,source.text,dir,file(to).text);
     }
-    // A .ready descriptor is created only after the complete WAV and JSON
-    // have both reached disk. Finish an interrupted publish on the next save.
+    // Publish the audio before the descriptor. Readers discover only .json.
     bool publish(int dir) const {
         if (exists(dir,".pcm") && !move(dir,".pcm",".wav")) return false;
         return !fsync(dir) && move(dir,".ready",".json") && !fsync(dir);
@@ -156,19 +162,15 @@ static DIR *scan(int dir)
     return result;
 }
 
+static void recover(int dir);
+
 static bool space(int dir, size_t bytes)
 {
     struct statvfs fs{};
     if (fstatvfs(dir,&fs) || !fs.f_frsize ||
         (uint64_t)fs.f_bavail<=((128u<<20)+bytes+262144)/fs.f_frsize) return false;
-    // Complete any older two-file publication before measuring its size.
     DIR *d = scan(dir);
     if (!d) return false;
-    while (auto item = readdir(d)) {
-        Name key;
-        if (key.parse(item->d_name,".ready")) (void)key.publish(dir);
-    }
-    rewinddir(d);
     unsigned count = 0;
     bool ok = true;
     for (;;) {
@@ -239,8 +241,98 @@ static bool store(int dir, const char *name, const void *head, size_t first,
     bool ok = !fchmod(fd,0600) && write_all(fd,head,first) &&
         write_all(fd,tail,rest) && !fsync(fd);
     if (!close(fd) && ok) return true;
-    unlinkat(dir,name,0);
+    if (!rest) unlinkat(dir,name,0); // Partial WAVs are recovered from .ready.
     return false;
+}
+
+static char body[128*1024];
+
+// A durable .ready descriptor precedes the first audio byte. If we lost
+// power during a write, keep complete PCM periods, round the final period
+// up with silence and mark the clip as incomplete. Never replace a .wav.
+static bool repair(int dir, const Name &key)
+{
+    if (key.exists(dir,".wav")) return key.publish(dir);
+    auto ready = key.file(".ready");
+    int fd = openat(dir,ready.text,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    if (fd<0) return false;
+    struct stat st{};
+    ssize_t n = !fstat(fd,&st) && owned(st) && st.st_size>0 && st.st_size<(off_t)sizeof(body) ?
+        read(fd,body,(size_t)st.st_size) : -1;
+    close(fd);
+    if (n<=0 || n!=st.st_size) return false;
+    body[n] = 0;
+    char *tail = strstr(body,",\"audio_frames\":");
+    unsigned frames = 0, rendered = 0;
+    if (!tail || sscanf(tail,",\"audio_frames\":%u,\"rendered_frames\":%u,",&frames,&rendered)!=2 ||
+        frames>MAX_FRAMES || frames%LISTENER_HOP || rendered>frames) return false;
+    if (!frames && !key.exists(dir,".pcm")) return key.publish(dir);
+    auto pcm = key.file(".pcm");
+    int file = openat(dir,pcm.text,O_RDWR|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    unsigned available = 0;
+    if (file>=0) {
+        if (fstat(file,&st) || !owned(st) || st.st_size<0 || st.st_size>44+4*(off_t)frames) {
+            close(file);
+            return false;
+        }
+        if (st.st_size==44+4*(off_t)frames && frames) {
+            bool ok = !fsync(file);
+            close(file);
+            return ok && key.publish(dir);
+        }
+        if (st.st_size>44) {
+            constexpr unsigned period = 4*LISTENER_HOP;
+            available = ((unsigned)st.st_size-44+period-1)/period*LISTENER_HOP;
+            uint32_t bytes = 4*available, riff = bytes+36;
+            bool ok = !ftruncate(file,44+bytes) && pwrite(file,&riff,4,4)==4 &&
+                pwrite(file,&bytes,4,40)==4 && !fsync(file);
+            close(file);
+            if (!ok) return false;
+        } else {
+            close(file);
+            if (unlinkat(dir,pcm.text,0)) return false; // No audio samples.
+        }
+    } else if (errno!=ENOENT) return false;
+    size_t prefix = (size_t)(tail-body);
+    int size = snprintf(tail,sizeof(body)-prefix,
+        ",\"audio_frames\":%u,\"rendered_frames\":%u,\"audio_status\":\"%s\"}\n",
+        available,rendered<available ? rendered : available,available ? "partial" : "failed");
+    auto part = key.file(".part");
+    return size>0 && (size_t)size<sizeof(body)-prefix &&
+        store(dir,part.text,body,prefix+(size_t)size) &&
+        !renameat(dir,part.text,dir,ready.text) && !fsync(dir) && key.publish(dir);
+}
+
+static void recover(int dir)
+{
+    DIR *d = scan(dir);
+    if (!d) return;
+    // A discarded descriptor draft has no audio associated with it. The
+    // preceding .ready, if any, is authoritative until the atomic rename.
+    while (auto item = readdir(d)) {
+        Name key;
+        struct stat st{};
+        if (key.parse(item->d_name,".part") &&
+            (!key.exists(dir,".pcm") || key.exists(dir,".ready")) &&
+            !fstatat(dir,item->d_name,&st,AT_SYMLINK_NOFOLLOW) && owned(st))
+            (void)unlinkat(dir,item->d_name,0);
+    }
+    rewinddir(d);
+    while (auto item = readdir(d)) {
+        Name key;
+        if (key.parse(item->d_name,".ready") && !key.exists(dir,".json")) (void)repair(dir,key);
+    }
+    closedir(d);
+}
+
+void recover()
+{
+    if (access(LE_AGENT_CONVERSATIONS ".d",F_OK)) return;
+    int dir = directory();
+    if (dir<0) return;
+    recover(dir);
+    prune(dir);
+    close(dir);
 }
 
 bool save(const Entry &entry, const Recording &recording)
@@ -250,6 +342,7 @@ bool save(const Entry &entry, const Recording &recording)
              entry.started,entry.capture,entry.trigger);
     int dir = directory();
     if (dir<0) return false;
+    recover(dir);
     if (recording.frames>MAX_FRAMES || entry.started<=0 || entry.capture<=0 || entry.trigger<0 ||
         key.exists(dir,".json") || key.exists(dir,".wav") || key.exists(dir,".ready") ||
         key.exists(dir,".pcm") || key.exists(dir,".part")) {
@@ -261,18 +354,9 @@ bool save(const Entry &entry, const Recording &recording)
     bool room = space(dir,bytes+44);
     if (!status && (!recording.stereo || !bytes)) status = "unavailable";
     if (!status && !room) status = "quota";
-    if (!status) {
-        // Both supported targets and the private PCM wire are little endian.
-        const uint32_t wav[] = {0x46464952,36+bytes,0x45564157,0x20746d66,16,
-            0x00020001,RATE,4*RATE,0x00100004,0x61746164,bytes};
-        static_assert(sizeof(wav)==44);
-        if (!store(dir,key.file(".pcm").text,wav,sizeof(wav),recording.stereo,bytes))
-            status = "failed";
-    }
     bool audio = !status;
     unsigned rendered = recording.rendered<recording.frames ? recording.rendered : recording.frames;
     if (audio) status = rendered ? "stereo" : "mic";
-    static char body[128*1024];
     int n = snprintf(body,sizeof(body),
         "{\"v\":1,\"summary\":%s,\"deltas\":[%.*s],\"events\":[%.*s],"
         "\"events_dropped\":%u,\"audio_frames\":%u,\"rendered_frames\":%u,"
@@ -281,8 +365,16 @@ bool save(const Entry &entry, const Recording &recording)
         audio ? recording.frames : 0,audio ? rendered : 0,status);
     bool ready = n>0 && (size_t)n<sizeof(body) &&
         store(dir,key.file(".part").text,body,(size_t)n) && key.move(dir,".part",".ready");
-    if (!ready && audio) unlinkat(dir,key.file(".pcm").text,0);
-    bool ok = ready && !fsync(dir) && key.publish(dir);
+    bool ok = ready && !fsync(dir);
+    if (ok && audio) {
+        // Both supported targets and the private PCM wire are little endian.
+        const uint32_t wav[] = {0x46464952,36+bytes,0x45564157,0x20746d66,16,
+            0x00020001,RATE,4*RATE,0x00100004,0x61746164,bytes};
+        static_assert(sizeof(wav)==44);
+        if (!store(dir,key.file(".pcm").text,wav,sizeof(wav),recording.stereo,bytes))
+            ok = repair(dir,key);
+        else ok = key.publish(dir);
+    } else if (ok) ok = key.publish(dir);
     if (ok) prune(dir);
     close(dir);
     return ok;

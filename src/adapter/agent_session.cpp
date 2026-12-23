@@ -469,6 +469,12 @@ static void feedback(const char *path, int active)
 void Session::finish(const char *reason)
 {
     if (fd<0) return;
+    // An Action stop can share a poll cycle with a privacy disconnect.
+    // Check the capture socket before committing either outcome. Never
+    // drain its pending bytes just to find the end of the stream.
+    pollfd check{fd,POLLIN,0};
+    if (poll(&check,1,0)<0 || check.revents&(POLLHUP|POLLERR|POLLNVAL))
+        reason = "capture-ended";
     int elapsed = (int)(ring_now()-started);
     uplink.collect(elapsed);
     mark(elapsed,"call.ended");
@@ -489,8 +495,9 @@ void Session::finish(const char *reason)
     // entire recording. Neither case drains pending microphone bytes.
     const auto &t = transcripts[current];
     if (call_ring && latest.started_ms>0) {
-        const char *omit = latest.ready<0 ? "unconnected" :
-            !strcmp(reason,"capture-ended") || !strcmp(reason,"wake-disconnected") ? "interrupted" : nullptr;
+        bool interrupted = !le_voice_session_running(pipeline) || !strcmp(reason,"gap") ||
+            !strcmp(reason,"capture-ended") || !strcmp(reason,"wake-disconnected");
+        const char *omit = interrupted ? "interrupted" : latest.ready<0 ? "unconnected" : nullptr;
         char summary[2048];
         unsigned d = t.deltas.offsets[t.deltas.count], e = t.events.offsets[t.events.count];
         if (le_agent_conversation(summary,sizeof(summary)) ||
@@ -700,6 +707,7 @@ void le_agent_session(int events, const char *tracking, const char *led,
 {
     char line[512];
     size_t used = 0;
+    archive::recover();
     Session session(tracking,led,curl_path,pipeline);
     if (fcntl(events,F_SETFL,O_NONBLOCK)) return;
     puts("idle");

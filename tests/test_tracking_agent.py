@@ -254,7 +254,16 @@ def check_call_display(agent, wake, led, display, muted):
     second = worker()
     assert snapshot_call()['azimuth_deg'] == -1
     assert page(0)['deltas'][0] == rows[0]  # Read the preceding call by its own clock.
-    muted.set()
+    # Mute and the button stop reach the parent together. A privacy close
+    # must still discard the recording when Action wins the poll cycle.
+    os.kill(agent.pid, signal.SIGSTOP)
+    try:
+        wait_for(lambda: os.waitpid(agent.pid, os.WNOHANG | os.WUNTRACED)[0] == agent.pid)
+        assert call(wake, 'listen')['listening']
+        muted.set()
+        wait_for(lambda: not call(wake, 'status')['capture_active'])
+    finally:
+        os.kill(agent.pid, signal.SIGCONT)
     expect(agent, 'idle reason=capture-ended')
     stopped(second)
     wait_for(lambda: json.loads(history.read_text().splitlines()[0])['reason'] == 'capture-ended')

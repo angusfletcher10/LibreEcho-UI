@@ -15,6 +15,8 @@ public:
     void lock(int angle);
     /* Pause or resume tracking a locked grid beam without resetting its DSP. */
     void follow(bool enabled);
+    // The synthesis direction can change before the smoothed discovery cue.
+    int rendered_angle() const;
     /* Up to three rising directions, strongest first. 1..36 means 0..350
      * degrees and zero ends the list. */
     void growth(uint8_t ranked[3]) const;

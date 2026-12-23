@@ -14,6 +14,7 @@ public:
     uint64_t capture_id() const { return capture; }
     /* One past the newest sample pushed. */
     uint64_t end() const { return next; }
+    int discovery_angle() const { return discovery.rendered_angle(); }
     void push(const uint8_t *raw, const Frame *frame, const Audio *audio, Listener *out,
               const uint8_t *original = nullptr);
     /* Copy audio ending at 'end'. A negative angle selects the packed

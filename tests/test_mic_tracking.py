@@ -111,17 +111,22 @@ def check_call_controls(tracker, stream, pipe, capture, end):
                    dict(wake=True, action=0), dict(wake=2, action=1, extra=1)):
         with request(tracker, 'call_debug', **params) as reply:
             assert reply.read(1) == b''
+    changed = False
     for button in (False, True):
         trigger = dict(button=True) if button else dict(azimuth=350)
         with request(tracker, 'subscribe_turn', capture_id=capture, first=end-n,
                      **trigger, call=True) as turn:
             assert len(turn.read(2*n)) == 2*n
             with request(tracker, 'subscribe_render', capture_id=capture, first=end-n) as render:
-                for i in range(24):
-                    if i in (0, 8, 16):
-                        wake, action = {0:(1, 0), 8:(2, 1), 16:(0, 0)}[i]
+                for i in range(48):
+                    if i in (0, 8, 40):
+                        wake, action = {0:(1, 0), 8:(2, 1), 40:(0, 0)}[i]
                         with request(tracker, 'call_debug', wake=wake, action=action) as reply:
                             assert reply.read() == bytes([1])
+                        with request(tracker, 'call_settings') as reply:
+                            assert reply.read() == bytes([wake, action])
+                    if button and i==12:
+                        blocks = scene.pack(scene.project([(voice*8, 170)], noise=.0001))
                     pipe.sendall(blocks[i*n*27:(i+1)*n*27])
                     packet = stream.read(3128)
                     sample, cid, magic, beam, mode, ref = struct.unpack_from('<QQIBBB', render.read(536))
@@ -135,8 +140,12 @@ def check_call_controls(tracker, stream, pipe, capture, end):
                             assert beam == 37 and audio == previous
                         if mode == 4:
                             assert beam != 37 and audio == packet[568:1080]
+                            stable = struct.unpack_from('<i', packet, 48)[0]
+                            if 150 <= 10*(beam-1) <= 190 and abs(stable-170)>40:
+                                changed = True
                     previous = packet[56:568]
                     end += n
+    assert changed, 'Discovery call did not show the fast beam change'
 
 
 def check_render_shift(stream, pipe, render, reference):

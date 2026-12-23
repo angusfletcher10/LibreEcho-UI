@@ -260,6 +260,13 @@ static int handshake(Peer *p, const Ears &ears, const Listener *latest, Beam &be
             p->first > ears.end() || p->first%HOP) return -1;
         p->mode = RENDER;
         bytes = sizeof(CallRender);
+    } else if (take(&s,"call_settings\",\"args\":{")) {
+        if (!ears.end() || strcmp(s,"}}\n")) return -1;
+        if (settings.expires && now_ms()>=settings.expires) settings = {};
+        p->mode = HISTORY;
+        p->data = {uint8_t(settings.wake-CALL_FOLLOW),uint8_t(settings.action-CALL_MIDDLE)};
+        p->used = 2;
+        return 0;
     } else if (take(&s,"call_debug\",\"args\":{\"wake\":")) {
         uint64_t action;
         if (!ears.end() || !number(&s,&value) || value>2 ||
@@ -411,7 +418,7 @@ static uint8_t call_audio(Peer &p, const Ears &ears, const Listener &listener,
     bool button = p.mode == BUTTON;
     uint8_t mode = button ? settings.action : settings.wake;
     if (button) {
-        p.call = 1 + listener.bearing/10;
+        p.call = 1 + ears.discovery_angle()/10;
         memcpy(mono,listener.discovery,sizeof(listener.discovery));
     } else {
         p.focus->follow(mode != CALL_HOLD);

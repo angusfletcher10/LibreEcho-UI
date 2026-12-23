@@ -12,6 +12,7 @@ constexpr unsigned MAX_FRAMES = 120*16000;
 struct Recording {
     int16_t *stereo = nullptr;
     unsigned frames = 0, rendered = 0;
+    uint8_t present[MAX_FRAMES/LISTENER_HOP/8+1]{};
     uint64_t emitted = 0, capture = 0, next = 0;
     uint8_t angle = 0, mode = 0;
     int fd = -1;
@@ -32,5 +33,6 @@ struct Entry {
 };
 
 // Called only after capture and playback have released their streams.
+void recover();
 bool save(const Entry &entry, const Recording &recording);
 } // namespace archive
