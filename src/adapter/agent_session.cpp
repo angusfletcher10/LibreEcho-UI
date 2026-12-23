@@ -47,6 +47,7 @@ struct Conversation {
 };
 pthread_mutex_t snapshot_lock = PTHREAD_MUTEX_INITIALIZER;
 Conversation latest;
+char owner_env[3][288]{};
 
 // Keep the last four calls in RAM. Store immutable, already escaped rows
 // and byte offsets so even a long conversation takes one bounded copy per
@@ -105,6 +106,16 @@ static const char *event_name(live::Signal code)
     case Signal::Paused: return "session.paused";
     case Signal::Closed: return "session.closed";
     case Signal::Error: return "error";
+    case Signal::Deciding: return "decision.started";
+    case Signal::Decided: return "decision.completed";
+    case Signal::Undecided: return "decision.unresolved";
+    case Signal::Denied: return "tool.denied";
+    case Signal::ReadTimers: return "timer.read";
+    case Signal::ReadAlarms: return "alarm.read";
+    case Signal::ReadVolume: return "volume.read";
+    case Signal::ReadRadio: return "radio.read";
+    case Signal::Verified: return "tool.verified";
+    case Signal::Unavailable: return "tool.unavailable";
     case Signal::Acknowledged: return "delegation.acknowledged";
     case Signal::Delegation: return "delegation.created";
     case Signal::Superseded: return "delegation.superseded";
@@ -287,8 +298,9 @@ public:
                 char *argv[] = {app,const_cast<char *>(curl_path),nullptr};
                 char extra[] = "LE_AGENT_REPORTS=3";
                 char prepare[] = "LE_AGENT_PREPARE=1";
-                char *env[4]{};
+                char *env[7]{};
                 int count = 0;
+                for (auto &entry : owner_env) if (*entry) env[count++] = entry;
                 if (diagnostic) {
                     env[count++] = extra;
                     env[count++] = prepare;
@@ -710,6 +722,13 @@ int le_agent_transcript(const char *args, char *out, size_t size)
         "\"cursor\":%lld,\"next\":%u,\"count\":%u,\"%s\":[%s]}",
         started,capture,trigger,cursor,next,total,events ? "events" : "deltas",rows);
     return n>0 && (size_t)n<size ? 0 : -1;
+}
+
+void le_agent_owners(const char *timer, const char *audio, const char *radio)
+{
+    snprintf(owner_env[0],sizeof(owner_env[0]),"LE_AGENT_TIMER=%s",timer);
+    snprintf(owner_env[1],sizeof(owner_env[1]),"LE_AGENT_AUDIO=%s",audio);
+    snprintf(owner_env[2],sizeof(owner_env[2]),"LE_AGENT_RADIO=%s",radio);
 }
 
 void le_agent_session(int events, const char *tracking, const char *led,

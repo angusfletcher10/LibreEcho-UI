@@ -31,9 +31,10 @@ bool post(Task &task, Endpoint endpoint, const char *body, char *out, size_t cap
 {
     le_llm_http_request request{};
     le_llm_http_response reply{};
-    if (endpoint!=Endpoint::Responses || !body || strlen(body)>=sizeof(request.body)) return false;
+    if (!body || strlen(body)>=sizeof(request.body)) return false;
+    const char *resource = endpoint==Endpoint::Responses ? "responses" : "decisions";
     strcpy(request.body,body);
-    if (!request_api(task.curl,request,reply,"responses",&task) ||
+    if (!request_api(task.curl,request,reply,resource,&task) ||
         strlen(reply.body)>=capacity || task.cancelled) return false;
     strcpy(out,reply.body);
     return true;

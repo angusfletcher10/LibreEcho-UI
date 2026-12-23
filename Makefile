@@ -248,8 +248,9 @@ $(BUILD)/libreecho-agentd: $(AGENTD_OBJECTS)
 AGENT_RTC_LIBS ?= -ldatachannel -lopus -lpthread -lm
 AGENT_RTC_FLAGS = $(CPPFLAGS) $(filter-out -std=%,$(CFLAGS)) $(CXXFLAGS) \
 	-std=c++17 -Wall -Wextra -Werror -Isrc $(AGENT_RTC_CPPFLAGS)
-AGENT_RTC_HEADERS = src/adapter/agent_live.h src/adapter/agent_delegate.h src/adapter/agent_fields.h
-AGENT_RTC_COMMON = src/adapter/agent_live.cpp src/adapter/agent_delegate.cpp $(BUILD)/json.o \
+AGENT_RTC_HEADERS = src/adapter/agent_live.h src/adapter/agent_delegate.h src/adapter/agent_fields.h src/adapter/agent_tools.h
+AGENT_RTC_COMMON = src/adapter/agent_live.cpp src/adapter/agent_delegate.cpp src/adapter/agent_tools.cpp \
+	$(BUILD)/json.o $(BUILD)/adapter/adapter_client.o $(BUILD)/log.o \
 	$(BUILD)/adapter/live_audio_out.o $(BUILD)/adapter/radio_resample.o
 
 .PHONY: agent-webrtc install-agent-webrtc

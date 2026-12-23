@@ -244,6 +244,9 @@ const item={summary:{reason:'button'},events:[[0,'call.started',35],[225,'delega
 assert.deepEqual(timeline(item,500).map(x=>x.at),[0,210,225]);
 assert.deepEqual(timeline(item).filter(x=>x.type==='tools').map(x=>x.at),[225,620]);
 assert.equal(timeline(item).at(-1).detail,'Stopped by button');
+const read=timeline(item).find(e=>e.name==='timer.read');
+assert.equal(read.detail,'Request 2');
+assert.equal(read.label,'Checking active timers');
 let created=0,started=0,stopped=0;
 globalThis.AudioContext=class {
   constructor(){created++;this.state='running';this.currentTime=3}

@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "agent_live.h"
+#include "agent_tools.h"
 extern "C" {
 #include "json.h"
 }
@@ -65,11 +66,14 @@ bool request_body(const char *offer, char *out, size_t capacity)
     static char escaped[SDP_SIZE*6];
     if (!offer || strncmp(offer,"v=0",3) || strlen(offer)>=SDP_SIZE) return false;
     json_escape(escaped,sizeof(escaped),offer);
+    char access[768];
+    if (!capabilities(access,sizeof(access))) return false;
     int n = snprintf(out,capacity,
         "{\"session\":{\"model\":\"gpt-live-1.2\",\"store\":false,"
         "\"instructions\":\"Answer simple questions conversationally and briefly. "
         "Delegate to the backend for harder questions, calculations or when asked for a second opinion. "
-        "Wait for its answer and explain it briefly. Never claim to take actions. "
+        "Wait for its answer and explain it briefly. %s "
+        "Never claim device state or success without a matching verified backend result. "
         "Ignore superseded answers after a correction.\","
         "\"delegation\":{\"type\":\"client\",\"acknowledgement_delay_ms\":800},"
         "\"wake_policy\":{\"type\":\"speech\"},\"idle_timeout_s\":20,"
@@ -80,7 +84,7 @@ bool request_body(const char *offer, char *out, size_t capacity)
         "{\"type\":\"session.output_transcript.delta\"},"
         "{\"type\":\"session.resumed\"},{\"type\":\"session.paused\"},"
         "{\"type\":\"session.closed\"},{\"type\":\"error\"}]}}},"
-        "\"transport\":{\"type\":\"webrtc\",\"sdp\":\"%s\"}}",escaped);
+        "\"transport\":{\"type\":\"webrtc\",\"sdp\":\"%s\"}}",access,escaped);
     return n>0 && (size_t)n<capacity;
 }
 

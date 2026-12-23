@@ -501,12 +501,42 @@ WebRTC data channel with the original delegation ID. Only
 
 Each caller delta advances the transcript revision. Agentd drains queued
 corrections before returning an answer, cancels the old HTTP request
-when superseded, and rejects repeated IDs. A fragment arriving late can
-complete a pending request only if it starts before the delegation's
-offset. Fresh speech needs a new delegation. Up to 32 requests can be
+when superseded, and rejects repeated IDs. The final two contiguous
+200 ms transcript blocks can straddle the Live timestamp. A delayed tail
+can complete a pending question during the settling window. Fresh
+speech needs a new delegation. Up to 32 requests can be
 handled in one call. The monitor shows a local request number, model
 start and completion, cancellation, submission, and acknowledgement.
 An acknowledgement confirms receipt by Live. It does not prove playback.
+
+#### Device lookups
+
+The service owner selects voice capabilities in `/data/libreecho/agentd/tools`,
+a single private line of comma-separated permissions, owned by the service,
+mode 0600. For example, to enable all four read-only lookups, use
+
+```text
+timers.read,alarms.read,volume.read,radio.read
+```
+
+Missing, unreadable, linked or malformed files leave only conversation and
+delegated question answering available. Restart the call after changing
+the list. The worker checks access again after classification and before
+contacting a service. The Mac monitor cannot grant these permissions.
+
+When capabilities are configured, a delegated request goes to the
+[Decisions API](https://developers.openai.com/api/docs/guides/decisions)
+using the service key with Decisions write permission. A fixed predicate
+per enabled lookup runs against transcript messages. Results with missing
+fields, duplicate names, conflicting matches or insufficient confidence
+cannot invoke a service. General questions use the answering model.
+
+The worker connects only to the local sockets selected by agentd. It uses
+`timerd.next` with an explicit countdown or alarm kind, `audiod.status`
+for speaker volume and `radiod.status` for playback. The worker constructs
+a short answer from verified fields. It never forwards timer labels, stream
+URLs, credentials or service error text. An unavailable service cannot be
+interpreted as zero timers.
 
 #### Call diagnostics
 

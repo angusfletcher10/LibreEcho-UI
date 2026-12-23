@@ -2928,6 +2928,7 @@ int main(int argc, char **argv)
         le_voice_playback_stop(&state.playback);
         goto fail_mutex;
     }
+    le_agent_owners(state.timer_socket, state.audio_socket, state.radio_socket);
     state.voice_pipeline = le_voice_pipeline_start_agent(
         state.wake_socket, state.stt_socket,
         voice_transcript, &state, le_agent_session, led_socket, state.curl_path);

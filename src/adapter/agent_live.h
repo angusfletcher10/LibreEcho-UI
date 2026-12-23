@@ -37,7 +37,9 @@ static_assert(sizeof(Delta)==1024);
 enum class Signal : uint32_t {
     None, Started, Resumed, Paused, Closed, Error,
     Delegation, Superseded, Duplicate, Rejected, Submitted, SubmitFailed,
-    ModelStarted, ModelFinished, ModelFailed, Acknowledged
+    ModelStarted, ModelFinished, ModelFailed, Acknowledged,
+    Deciding, Decided, Undecided, Denied, ReadTimers, ReadAlarms, ReadVolume,
+    ReadRadio, Verified, Unavailable
 };
 struct Notice {
     uint32_t tag = 'E';
