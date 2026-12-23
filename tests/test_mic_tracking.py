@@ -94,15 +94,15 @@ def check_echo(root, mic, tracker, muted):
             rng = np.random.default_rng(42)
             hops, n = 440, 256
             speaker = rng.integers(-12000, 12000, size=(hops, n), dtype='<i2')
-            # Different room paths on all seven mics, with a 32 ms direct
-            # path and a second path near the Dot's measured playback delay.
+            # A playback clock restart moves the direct path from 32 to
+            # 176 ms, outside the adaptive tail. Include a later reflection.
             raw = np.zeros((hops, n, 9, 3), dtype=np.uint8)
             lanes = raw[:, :, :7, 1:].view('<i2').reshape(hops*n, 7)
             for lane in range(7):
-                delay = 2*n + lane
-                lanes[delay:, lane] = speaker.ravel()[:-delay] // 2
-                reflection = 5*n + lane
-                lanes[reflection:, lane] += speaker.ravel()[:-reflection] // 4
+                for first, end, lag in ((0, 180, 2), (180, hops, 11)):
+                    source = speaker[first:end].ravel()
+                    for delay, scale in ((lag*n+lane, 2), ((lag+3)*n+lane, 4)):
+                        lanes[first*n+delay:end*n, lane] = source[:-delay] // scale
             # Independent near-end voice harmonics during playback.
             t = np.arange(32*n) * (2*np.pi*185/16000)
             near = (4000*np.sin(t) + 1800*np.sin(2*t)).astype('<i2')
@@ -117,6 +117,8 @@ def check_echo(root, mic, tracker, muted):
                 now = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
                 # After the double-talk window, exercise idle, stale, missing
                 # and malformed packets before resuming with a sequence gap.
+                if i == 180:
+                    sequence += 1
                 if i == 437:
                     render.sendto(b'bad', str(reference))
                 if i == 438:
@@ -159,6 +161,8 @@ def check_echo(root, mic, tracker, muted):
                     assert np.mean(np.concatenate(live).astype(float)**2) < 300**2
             clean = np.concatenate(center).astype(float)
             echo = lanes[:, 6].astype(float) / 2  # Factory calibration.
+            early = slice(115*n, 178*n)
+            assert np.mean(clean[early]**2) < .12*np.mean(echo[early]**2)
             window = slice(320*n, 399*n)
             db = 10*math.log10(np.sum(echo[window]**2) / max(1, np.sum(clean[window]**2)))
             assert db > 12, db

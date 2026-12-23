@@ -18,8 +18,14 @@ public:
     bool process(uint8_t *hop);
 private:
     void reset_filters();
+    const int16_t *align(const uint8_t *hop);
+    // Delay the reference, never the live microphone stream.
+    static constexpr int MAX_DELAY = RATE/4;
+    int16_t history[MAX_DELAY+HOP]{};
+    int delay = 0, candidate = -1;
+    unsigned hops = 0;
     le_voice_reference reference{};
     le_voice_aec filters[MICS]{};
-    bool filtering = false;
+    bool filtering = false, aligned = false;
 };
 #endif

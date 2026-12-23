@@ -1,6 +1,8 @@
 #ifdef LE_MIC_TRACKING
 #include "echo.h"
+#include <algorithm>
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 
 #ifndef PATH_ROOT
@@ -9,9 +11,8 @@
 
 static constexpr char endpoint[] = PATH_ROOT "/run/libreecho-audio/aec-reference.sock";
 static constexpr uint64_t freshness = 250000000; // Same 250 ms as stock waked.
-// The Dot queues roughly 80 ms of playback and capture. Eight partitions
-// leave room for reflections while keeping seven filters within one hop.
-static constexpr int tail_samples = 8*HOP;
+// Spend the adaptive taps on the acoustic path, not the playback queue.
+static constexpr int tail_samples = 6*HOP;
 static_assert(RATE == LE_VOICE_AEC_RATE && RATE == LE_VOICE_REFERENCE_OUTPUT_RATE);
 
 Echo::~Echo()
@@ -36,7 +37,59 @@ void Echo::reset_filters()
 {
     if (filtering)
         for (auto &filter : filters) le_voice_aec_reset(&filter);
-    filtering = false;
+    filtering = aligned = false;
+    delay = 0;
+    candidate = -1;
+    hops = 0;
+}
+
+// Measure the shared speaker-to-array delay on the centre mic. Probe
+// every eighth hop until two strong, consistent matches establish the
+// delay. A sequence break or missed hop invalidates this capture clock.
+const int16_t *Echo::align(const uint8_t *hop)
+{
+    int16_t *current = history+MAX_DELAY;
+    memmove(history,history+HOP,MAX_DELAY*sizeof(*history));
+    le_voice_reference_read(&reference,current,HOP);
+    ++hops;
+    if (aligned || hops%8) return current-delay;
+
+    // Subsample each correlation, but try every lag, including fractional
+    // hops. Only search the history filled since the last discontinuity.
+    constexpr int step = 4;
+    float mic[HOP/step], power = 0;
+    for (int i = 0; i < HOP; i += step) {
+        float x = decode(hop+i*STRIDE,6);
+        mic[i/step] = x;
+        power += x*x;
+    }
+    if (power < 64*(HOP/step)) return current;
+    float best = .25f; // squared normalised correlation above 0.5
+    int match = -1;
+    int limit = hops > MAX_DELAY/HOP ? MAX_DELAY : (int)(hops-1)*HOP;
+    for (int lag = 0; lag <= limit; ++lag) {
+        float dot = 0, energy = 0;
+        for (int i = 0; i < HOP; i += step) {
+            float y = current[i-lag];
+            dot += mic[i/step]*y;
+            energy += y*y;
+        }
+        if (energy > 0 && dot*dot > best*power*energy) {
+            best = dot*dot/(power*energy);
+            match = lag;
+        }
+    }
+    if (match < 0) return current;
+    if (candidate < 0 || std::abs(candidate-match) > HOP/4) {
+        candidate = match;
+        return current;
+    }
+    // Leave one hop before the peak for earlier arrivals and small skew.
+    aligned = true;
+    delay = std::max(0,match-HOP);
+    if (delay)
+        for (auto &filter : filters) le_voice_aec_reset(&filter);
+    return current-delay;
 }
 
 static bool active(const le_voice_reference &reference)
@@ -74,8 +127,8 @@ bool Echo::process(uint8_t *hop)
         reset_filters();
         return false;
     }
-    int16_t speaker[HOP], mic[HOP], clean[HOP];
-    le_voice_reference_read(&reference,speaker,HOP);
+    int16_t mic[HOP], clean[HOP];
+    const int16_t *speaker = align(hop);
     // The daemon uses physical lanes 0..6. Calibrate after cancellation,
     // exactly as for an unmodified hop. Leave transport lanes 7 and 8 alone.
     for (int lane = 0; lane < MICS; ++lane) {
