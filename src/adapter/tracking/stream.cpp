@@ -373,7 +373,7 @@ static int legacy(Peer *out, const uint8_t *raw, const Frame *frame, const Audio
     return 0;
 }
 
-static int publish(Peer *p, const uint8_t *raw, const uint8_t *clean,
+static int publish(Peer *p, const uint8_t *raw, const Ears &ears,
                    const Frame *frame, const Audio *audio,
                    const Listener *listener, Monitor *monitor)
 {
@@ -409,7 +409,7 @@ static int publish(Peer *p, const uint8_t *raw, const uint8_t *clean,
     case TURN:
     case DIRECTION: {
         int16_t mono[HOP];
-        int bearing = p->focus->process(clean,mono);
+        int bearing = ears.render(*p->focus,mono);
         if (p->call) p->call = 1 + bearing/10;
         /* Spatial output lags input by one hop. The first output is
          * already in history, and still contains discovery overlap. */
@@ -440,7 +440,7 @@ int stream_one(int listener, const Mic *mics, int count, const char *binary,
     std::unique_ptr<Beam> beam;
     std::unique_ptr<Ears> ears;
     try {
-        beam = std::make_unique<Beam>(mics,count);
+        beam = std::make_unique<Beam>(mics,count,Beam::Output::Streams);
         ears = std::make_unique<Ears>(mics,count);
     } catch (const std::bad_alloc &) {
         fputs("Failed to initialise beamformer.\n",stderr);
@@ -577,13 +577,13 @@ int stream_one(int listener, const Mic *mics, int count, const char *binary,
             for (int i = 0; i < PEERS; i++) {
                 Peer *p = &peers[i];
                 if (p->mode == REQUEST || p->mode == HISTORY || p->mode == MONITOR) continue;
-                if (publish(p,previous,previous_clean,&frame,&audio,&latest,p==call ? monitor : nullptr) ||
+                if (publish(p,previous,*ears,&frame,&audio,&latest,p==call ? monitor : nullptr) ||
                     (p->used && flush(p)))
                     disconnect_peer(p);
             }
             // The selected beam must have rendered before its monitor copy.
             if (monitor) for (Peer &p : peers)
-                if (p.mode == MONITOR && (publish(&p,previous,previous_clean,&frame,&audio,
+                if (p.mode == MONITOR && (publish(&p,previous,*ears,&frame,&audio,
                                                   &latest,monitor) || flush(&p)))
                     disconnect_peer(&p);
             if (!subscribed(peers)) break;

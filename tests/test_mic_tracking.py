@@ -106,11 +106,14 @@ def check_render_shift(stream, pipe, render, reference):
     rng = np.random.default_rng(53)
     speaker = rng.integers(-1500, 1500, size=(360, n), dtype='<i2')
     clean = []
+    samples = speaker.ravel()
     raw = np.zeros((n, 9, 3), dtype=np.uint8)
     for i, hop in enumerate(speaker):
-        delay = 11 if i < 180 else 2
-        if i >= delay:
-            raw[:, :7, 1:] = (speaker[i-delay]//8).view('u1').reshape(n, 1, 2)
+        # Exercise a non-hop and non-vector-aligned lag after the switch.
+        delay = 11*n if i < 180 else 2*n+3
+        first = i*n-delay
+        if first >= 0:
+            raw[:, :7, 1:] = (samples[first:first+n]//8).view('u1').reshape(n, 1, 2)
         header = struct.pack('<IHHIIHHIQQ', 0x5241454c, 1, 40, 2000+i, 48000,
                              1, n*3, 1, i*n*3, time.clock_gettime_ns(time.CLOCK_MONOTONIC))
         render.sendto(header + hop.repeat(3).tobytes(), str(reference))
@@ -118,8 +121,9 @@ def check_render_shift(stream, pipe, render, reference):
         packet = stream.read(3128)
         clean.append(np.frombuffer(packet, '<i2', n, 56))
     # One hop of overlap, 1/8 acoustic gain and 1/2 factory gain.
-    for start, lag, minimum in ((37, 11, 5), (130, 11, 10), (310, 2, 10)):
-        mic = speaker[start-lag:start-lag+48].astype(float)/16
+    for start, lag, minimum in ((37, 11*n, 5), (130, 11*n, 10), (310, 2*n+3, 10)):
+        first = start*n-lag
+        mic = samples[first:first+48*n].reshape(48,n).astype(float)/16
         remaining = np.array(clean[start+1:start+49], dtype=float)
         db = 10*math.log10(np.sum(mic**2)/max(1, np.sum(remaining**2)))
         assert db > minimum, (start, lag, db)
@@ -363,6 +367,12 @@ for _ in range(500):
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
         root = Path(tmp)
+        src = Path('src/adapter/tracking')
+        subprocess.run(['c++', '-std=c++20', '-O2', '-Wall', '-Wextra', '-Werror',
+                        '-I', src, 'tests/test_tracking_render.cpp', src/'array.cpp',
+                        src/'beam.cpp', src/'spatial.cpp', src/'ears.cpp', '-o', root/'render'],
+                       check=True, timeout=45)
+        subprocess.run([root/'render'], check=True, timeout=12)
         subprocess.run(['make', f'BUILD={root}', f'TRACKING_CPPFLAGS=-DPATH_ROOT=\\"{root}\\"',
                         'tracking-micd'], check=True, timeout=60)
         exercise(root)

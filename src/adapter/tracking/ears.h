@@ -25,6 +25,10 @@ public:
     /* A beam of its own for one subscriber, starting from the discovery
      * beam's noise model. Null for an angle outside 0..359. */
     std::unique_ptr<Spatial> focus(int angle, bool follow) const;
+    // Render this subscription once per push on the same capture clock.
+    int render(Spatial &focus, int16_t *mono) const {
+        return focus.process_analyzed(discovery,mono);
+    }
 private:
     std::vector<uint8_t> raw; /* ring of packed frames */
     /* The raw API needs all nine packed lanes. Steered preroll needs

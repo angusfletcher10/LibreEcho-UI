@@ -78,17 +78,26 @@ const int16_t *Echo::align(const uint8_t *hop)
     float best = .25f; // squared normalised correlation above 0.5
     int match = -1;
     int limit = filled-WINDOW;
-    for (int lag = 0; lag <= limit; ++lag) {
-        float dot = 0, energy = 0;
-        const int16_t *speaker = history+MAX_DELAY-lag;
+    // A group of adjacent lags uses contiguous samples of each reference
+    // block. This lets the ARM compiler vectorize the full search without
+    // reducing its resolution or changing the number of observations.
+    for (int first = 0; first <= limit; first += STEP) {
+        float dot[STEP]{}, energy[STEP]{};
+        int last = std::min(first+STEP-1,limit);
+        const int16_t *speaker = history+MAX_DELAY-last;
         for (int i = 0; i < WINDOW; i += STEP) {
-            float y = speaker[i];
-            dot += center[i/STEP]*y;
-            energy += y*y;
+            for (int j = 0; j < STEP; ++j) {
+                float y = speaker[i+j];
+                dot[j] += center[i/STEP]*y;
+                energy[j] += y*y;
+            }
         }
-        if (energy > 0 && dot*dot > best*power*energy) {
-            best = dot*dot/(power*energy);
-            match = lag;
+        for (int j = last-first; j >= 0; --j) {
+            float score = dot[j]*dot[j];
+            if (energy[j] > 0 && score > best*power*energy[j]) {
+                best = score/(power*energy[j]);
+                match = last-j;
+            }
         }
     }
     if (match < 0 || (aligned && match >= delay && match < delay+tail_samples-2*HOP)) {
