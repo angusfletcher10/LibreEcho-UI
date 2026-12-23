@@ -117,11 +117,6 @@ void Task::answer_question()
     if (!cancelled) note(Signal::ModelFailed);
 }
 
-void Task::run()
-{
-    answer_question();
-}
-
 void Delegate::init(const char *path, void *context, void (*progress)(void *,Signal,int),
                     bool (*submit)(void *,const char *))
 {
@@ -166,7 +161,8 @@ void Delegate::created(const char *event, int64_t now)
     }
     strcpy(ids[seen++],id);
     notice(owner,Signal::Delegation,seen);
-    if (offset==last_offset || last_user.start_ms>=offset) {
+    if (offset==last_offset || last_user.start_ms>offset ||
+        last_user.end_ms>int64_t(offset)+400) {
         notice(owner,Signal::Rejected,seen);
         return;
     }
@@ -194,11 +190,13 @@ void Delegate::ingest(const char *event, Signal signal, const Delta &part, int64
             history.append(gap);
             return;
         }
-        // A late fragment preceding the delegation may still complete
-        // the question. Speech starting at or beyond its offset cannot
-        // inherit that request, even while waiting for the first answer.
+        // Live timestamps deltas in 200 ms blocks. The final two blocks
+        // can straddle the request marker. Allow a contiguous tail while
+        // settling, never a later utterance or a change during the job.
+        bool tail = part.start_ms==last_user.end_ms && now-received<=400 &&
+                    part.end_ms<=int64_t(last_offset)+400;
         if (current && ((active && current==job.number) || now-received>2000 ||
-                        part.start_ms>=last_offset)) stop();
+                        (part.start_ms>=last_offset && !tail))) stop();
         last_user = part;
         ++revision;
         changed = now;
@@ -250,7 +248,7 @@ void Delegate::advance(int64_t now)
         if (!job.cancelled && current==job.number && revision==job.revision)
             finish(job.answer[0] ? job.answer : "I couldn't get a reliable answer. Please say so briefly.");
     }
-    if (!current || now-received<180 || now-changed<340) return;
+    if (!current || now-received<280 || now-changed<340) return;
     bool waiting = revision==used || last_user.end_ms<=used_until;
     if (waiting && now-received<1200) return;
     if (waiting || now-changed>8000 || now-received>4500) {

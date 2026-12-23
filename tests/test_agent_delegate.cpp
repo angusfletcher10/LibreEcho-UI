@@ -146,7 +146,7 @@ int main(int argc, char **argv)
     call.delegate("item_first",309);
     call.d.advance(420);
     assert(call.saw(Signal::Duplicate)==1 && !call.saw(Signal::ModelStarted));
-    call.d.advance(550);
+    call.d.advance(600);
     for (int i=0;i<400 && access("waiting",F_OK);++i) poll(nullptr,0,4);
     assert(!access("waiting",F_OK));
     // An acknowledgement doesn't invalidate the request. A correction
@@ -202,6 +202,13 @@ int main(int argc, char **argv)
     changed.delegate("item_later",1750);
     changed.ingest(R"({"type":"session.input_transcript.delta","delta":"complex question","start_ms":0,"end_ms":200})",1850);
     assert(!changed.d.busy() && !changed.count);
+    TestCall tail;
+    tail.ingest(R"({"type":"session.input_transcript.delta","delta":"how many","start_ms":2800,"end_ms":3000})",2769);
+    tail.ingest(R"({"type":"session.input_transcript.delta","delta":" timers","start_ms":3200,"end_ms":3400})",3200);
+    tail.delegate("item_edge",3200);
+    tail.ingest(R"({"type":"session.input_transcript.delta","delta":" now","start_ms":3400,"end_ms":3600})",3360);
+    tail.drain(3940);
+    assert(tail.count==1 && !tail.saw(Signal::Rejected) && tail.saw(Signal::ModelStarted));
     TestCall malformed;
     malformed.ingest(R"({"type":"session.input_transcript.delta","delta":"yes","start_ms":0,"end_ms":100})",100);
     malformed.delegate("item_bad",300);

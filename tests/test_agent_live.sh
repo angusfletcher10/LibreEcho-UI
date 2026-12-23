@@ -4,15 +4,20 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/agent-live.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 cc -std=c99 -D_POSIX_C_SOURCE=200809L -Isrc -c src/json.c -o "$work/json.o"
 cc -std=c99 -Isrc -c src/adapter/llm_http.c -o "$work/http.o"
+cc -D_POSIX_C_SOURCE=200809L -std=c99 -Isrc -c src/adapter/adapter_client.c -o "$work/client.o"
+cc -D_POSIX_C_SOURCE=200809L -std=c99 -Isrc -c src/log.c -o "$work/log.o"
+set -- '-DLE_AGENT_TOOLS="fixture.tools"' '-DLE_AGENT_KEY="fixture.key"' \
+    src/adapter/agent_live.cpp src/adapter/agent_delegate.cpp src/adapter/agent_tools.cpp \
+    "$work/json.o" "$work/http.o" "$work/client.o" "$work/log.o" -pthread
 c++ -D_DARWIN_C_SOURCE -std=c++17 -Wall -Wextra -Werror -Isrc -Isrc/adapter tests/test_agent_live.cpp \
-    '-DLE_AGENT_KEY="fixture.key"' src/adapter/agent_live.cpp src/adapter/agent_signaling.cpp \
-    "$work/json.o" "$work/http.o" -o "$work/check"
+    src/adapter/agent_signaling.cpp "$@" -o "$work/check"
 (cd "$work" && ./check)
 c++ -D_DARWIN_C_SOURCE -std=c++17 -Wall -Wextra -Werror -Isrc -Isrc/adapter \
-    '-DLE_AGENT_KEY="fixture.key"' tests/test_agent_delegate.cpp \
-    src/adapter/agent_live.cpp src/adapter/agent_delegate.cpp src/adapter/agent_signaling.cpp \
-    "$work/json.o" "$work/http.o" -pthread -o "$work/delegate"
+    tests/test_agent_delegate.cpp src/adapter/agent_signaling.cpp "$@" -o "$work/delegate"
 (cd "$work" && ./delegate)
+c++ -D_DARWIN_C_SOURCE -std=c++17 -Wall -Wextra -Werror -Isrc -Isrc/adapter \
+    tests/test_agent_tools.cpp "$@" -o "$work/tools"
+(cd "$work" && ./tools)
 c++ -D_DARWIN_C_SOURCE -std=c++17 -Wall -Wextra -Werror -Isrc -Isrc/adapter \
     '-DLE_AGENT_CONVERSATIONS="./timeline"' tests/test_agent_archive.cpp \
     src/adapter/agent_archive.cpp -o "$work/archive"

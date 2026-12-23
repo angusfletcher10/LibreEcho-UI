@@ -6,6 +6,8 @@ extern "C" {
 #endif
 
 struct le_voice_pipeline;
+/* Initialise once before the capture thread starts. */
+void le_agent_owners(const char *timer, const char *audio, const char *radio);
 /* Latest tracking session only. Caller owns the output buffer. */
 int le_agent_conversation(char *out, size_t size);
 /* Page recent call events or text without waiting on the archive. */

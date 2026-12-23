@@ -38,7 +38,7 @@ struct Task {
     void run();
 };
 
-enum class Endpoint { Responses };
+enum class Endpoint { Responses, Decisions };
 bool post(Task &task, Endpoint endpoint, const char *body, char *reply, size_t capacity);
 bool response_text(const char *json, char (&answer)[MAX_REPLY]);
 

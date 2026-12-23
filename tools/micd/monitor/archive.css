@@ -78,6 +78,8 @@
 .eventScroll time{color:#9ba7b1}
 .eventScroll span{white-space:pre-wrap}
 .eventScroll .tools code{color:var(--accent)}
+.eventLabel{font-size:13px;font-weight:530;color:#e6eff2}
+.eventLabel code{display:block;margin-top:1px}
 .eventScroll .none{display:block;color:var(--muted);padding:14px}
 @media(max-width:950px){
  #views{gap:13px;margin:0}

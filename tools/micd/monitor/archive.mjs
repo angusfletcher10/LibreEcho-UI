@@ -30,6 +30,29 @@ async function post(path,body,signal) {
   return path==='/recording'?res.arrayBuffer():res.json();
 }
 
+const toolLabels={
+  'delegation.created':'GPT-Live asked for help',
+  'delegation.superseded':'New speech or a request replaced this one',
+  'delegation.rejected':'Missing, stale or invalid request',
+  'delegation.duplicate':'Request already seen',
+  'delegation.submitted':'Answer sent to GPT-Live',
+  'delegation.acknowledged':'GPT-Live received the answer',
+  'delegation.send_failed':'Answer could not be delivered',
+  'model.started':'Asked the reasoning model',
+  'model.completed':'Model returned an answer',
+  'model.failed':'Model answer unavailable',
+  'decision.started':'Checking the caller’s request',
+  'decision.completed':'Request classified',
+  'decision.unresolved':'No confident match',
+  'timer.read':'Checking active timers',
+  'alarm.read':'Checking upcoming alarms',
+  'radio.read':'Checking radio playback',
+  'volume.read':'Checking speaker volume',
+  'tool.verified':'Confirmed by the device',
+  'tool.unavailable':'Could not verify the result',
+  'tool.denied':'Unavailable or not permitted'
+};
+
 export function timeline(item,through=Infinity) {
   const entries=[];
   for (const [at,name,value] of item.events) {
@@ -38,7 +61,8 @@ export function timeline(item,through=Infinity) {
     let detail=value<0?'':type==='tools'?'Request '+value:String(value);
     if (/^mic\.|^call.started$/.test(name)) detail=value<0?'':value+'°';
     if (name==='call.ended') detail=ended[item.summary.reason]??item.summary.reason;
-    entries.push({at,name,detail,type});
+    const label=type==='tools' ? toolLabels[name] : '';
+    entries.push({at,name,detail,type,label});
   }
   for (const [side,start,end,at,text] of item.deltas) {
     if (at>through) continue;
@@ -75,7 +99,12 @@ function showEvents(target,item,through=Infinity) {
       const row=element('li',null,e.type);
       const text=element('span',e.detail);
       if (e.range) text.title='Transcript time '+e.range;
-      row.append(element('time',clock(e.at,3)),element('code',e.name),text);
+      const code=element('code',e.name);
+      if (e.label) {
+        const title=element('div',e.label,'eventLabel');
+        title.append(code);
+        row.append(element('time',clock(e.at,3)),title,text);
+      } else row.append(element('time',clock(e.at,3)),code,text);
       return row;
     }));
     if (!rows.length) list.append(element('li',mode==='tools'?'No delegation or tools in this call.':'No events available.','none'));

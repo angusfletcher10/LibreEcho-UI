@@ -207,6 +207,9 @@ def check_call_display(agent, wake, led, display, muted):
     assert events[0][1]=='call.started' and events[-1][1]=='call.ended'
     markers = {name for _,name,_ in events}
     assert {'mic.follow', 'session.started', 'webrtc.connected', 'speaker.user', 'speaker.dot'} <= markers
+    assert [name for _,name,number in events if number==42] == [
+        'delegation.created', 'decision.started', 'decision.completed', 'timer.read',
+        'tool.verified', 'delegation.submitted', 'delegation.acknowledged']
     assert len(events)==entry['summary']['events']
     assert entry['events_dropped']==1
     saved = call(wake.parent/'agent', 'conversation_transcript', **key, events=True, cursor=0)
@@ -414,6 +417,9 @@ sock.settimeout(2)
 reports = socket.socket(fileno=int(os.environ['LE_AGENT_REPORTS']))
 reports.settimeout(1)
 assert os.environ['LE_AGENT_PREPARE']=='1'
+assert os.environ['LE_AGENT_TIMER']==str(root/'ring'/'timer')
+assert os.environ['LE_AGENT_AUDIO'].endswith('/audio.sock')
+assert os.environ['LE_AGENT_RADIO'].endswith('/radio.sock')
 time.sleep(.12)
 race = root/'race'
 legacy = (root/'ready').exists()
@@ -449,6 +455,8 @@ if not legacy:
     assert grant==ord('G') and 150<=frames<=300
     read_frames(frames-128)
 reports.send(struct.pack('<IIiI',ord('E'),1,-1,1))
+for code in [6,16,17,20,24,10,15]:
+    reports.send(struct.pack('<IIiI',ord('E'),code,42,1))
 for i, text in enumerate([' private text\\n💬', ' red', ' red']+['"'*900]*4):
     packet = struct.pack('<IIii1008s', ord('U' if i<3 else 'A'), 1,
                          25*i, 25*(i+1), text.encode())
