@@ -11,10 +11,13 @@ extern "C" {
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
@@ -25,12 +28,99 @@ constexpr int OUTPUT_RATE = 24000;
 constexpr int EVENT_MAX = 32768;
 std::atomic<bool> gathered{false}, failed{false};
 
+// The system FIFO can take over a second to start draining. Its writer
+// must never hold the microphone, event channel or packet receive loop.
+class Playback {
+    static constexpr int BLOCK = OUTPUT_RATE/50, CAP = 16*BLOCK;
+    int16_t samples[CAP]{};
+    int head = 0, count = 0;
+    bool closing = false;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
+    pthread_t thread{};
+    le_live_audio_out *bus = nullptr;
+
+    // Opening a FIFO alone doesn't wake the speaker. Keep at most 20 ms
+    // of silence ahead of the first RTP packet, even on a cold start.
+    void warm() {
+        struct stat st{};
+        if (stat(bus->path,&st) || !S_ISFIFO(st.st_mode)) return;
+        int fd = open(bus->path,O_WRONLY|O_NONBLOCK|O_CLOEXEC);
+        if (fd<0) return;
+        static const int16_t silence[480*2]{};
+        for (;;) {
+            pthread_mutex_lock(&lock);
+            bool done = closing || count;
+            pthread_mutex_unlock(&lock);
+            if (done) break;
+            int queued = 0;
+            if (ioctl(fd,FIONREAD,&queued)) break;
+            if (queued<=(int)sizeof(silence) &&
+                write(fd,silence,sizeof(silence))<0 && errno!=EAGAIN && errno!=EINTR) break;
+#ifdef __APPLE__
+            // Darwin reports zero queued bytes on a FIFO writer.
+            break;
+#endif
+            poll(nullptr,0,10);
+        }
+        close(fd);
+    }
+
+    void write_loop() {
+        warm();
+        int16_t pcm[BLOCK];
+        for (;;) {
+            pthread_mutex_lock(&lock);
+            while (!closing && !count) pthread_cond_wait(&changed,&lock);
+            int n = count<BLOCK ? count : BLOCK;
+            for (int i=0;i<n;++i) pcm[i] = samples[(head+i)%CAP];
+            head = (head+n)%CAP;
+            count -= n;
+            pthread_mutex_unlock(&lock);
+            if (!n) return;
+            if (le_live_audio_out_write(bus,pcm,n,OUTPUT_RATE)) {
+                failed = true;
+                return;
+            }
+        }
+    }
+public:
+    bool start(le_live_audio_out *sink) {
+        bus = sink;
+        return pthread_create(&thread,nullptr,[](void *p)->void * {
+            static_cast<Playback *>(p)->write_loop();
+            return nullptr;
+        },this)==0;
+    }
+    void push(const int16_t *pcm,int n) {
+        pthread_mutex_lock(&lock);
+        // Prefer current speech to delayed audio after a speaker stall.
+        if (count+n>CAP) {
+            head = (head+count+n-CAP)%CAP;
+            count = CAP-n;
+        }
+        for (int i=0;i<n;++i) samples[(head+count+i)%CAP] = pcm[i];
+        count += n;
+        pthread_cond_signal(&changed);
+        pthread_mutex_unlock(&lock);
+    }
+    void stop(bool drain) {
+        pthread_mutex_lock(&lock);
+        closing = true;
+        if (!drain) count = 0;
+        pthread_cond_signal(&changed);
+        pthread_mutex_unlock(&lock);
+        pthread_join(thread,nullptr);
+    }
+};
+
 struct Call {
     int pc = -1, channel = -1, track = -1;
     uint32_t timestamp = 0;
     OpusEncoder *encoder = nullptr;
     OpusDecoder *decoder = nullptr;
     le_live_audio_out bus{};
+    Playback output;
     Standby state{};
     int64_t playback_until = 0;
     int16_t mic[FRAME]{};
@@ -43,6 +133,7 @@ struct Call {
     bool control();
     bool transmit();
     bool playback();
+    bool stream();
     bool run(const char *path, const char *curl_path);
 };
 
@@ -160,12 +251,7 @@ bool Call::playback()
     int64_t now = ring_now();
     if (playback_until<now) playback_until = now;
     playback_until += frames*1000/OUTPUT_RATE;
-    for (int i=0;i<frames;) {
-        int chunk = frames-i;
-        if (chunk>(int)LE_LIVE_AUDIO_SAMPLES) chunk = LE_LIVE_AUDIO_SAMPLES;
-        if (le_live_audio_out_write(&bus,pcm+i,chunk,OUTPUT_RATE)) return false;
-        i += chunk;
-    }
+    output.push(pcm,frames);
     return true;
 }
 
@@ -176,8 +262,14 @@ bool Call::run(const char *path, const char *curl_path)
     encoder = opus_encoder_create(16000,1,OPUS_APPLICATION_VOIP,&error);
     decoder = opus_decoder_create(OUTPUT_RATE,1,&error);
     if (!encoder || !decoder || opus_encoder_ctl(encoder,OPUS_SET_BITRATE(24000)) ||
-        !connect_peer(curl_path)) return false;
+        !output.start(&bus)) return false;
+    bool idle = connect_peer(curl_path) && stream();
+    output.stop(idle);
+    return idle && !failed && send(0,"I",1,0)==1;
+}
 
+bool Call::stream()
+{
     bool ready = false;
     while (!failed && !rtcIsClosed(channel) && !rtcIsClosed(track)) {
         if (!control()) return false;
@@ -190,8 +282,7 @@ bool Call::run(const char *path, const char *curl_path)
         }
         if (ready) {
             if (!playback()) return false;
-            if (state.expired(ring_now(),playback_until))
-                return send(0,"I",1,0)==1;
+            if (state.expired(ring_now(),playback_until)) return true;
         }
         pollfd input{0,(short)(ready ? POLLIN : 0),0};
         int rc = poll(&input,1,5);
