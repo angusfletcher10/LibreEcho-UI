@@ -324,7 +324,7 @@ struct BlockedCall {
     int16_t audio[5*960*2]{};
     size_t bytes = 0;
     Media report{};
-    int fragments = 0;
+    int fragments = 0, notices = 0;
 
     void collect() {
         const char *expected[] = {"red"," red","Blue."};
@@ -335,6 +335,15 @@ struct BlockedCall {
             if (n<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) return;
             if (n==(ssize_t)sizeof(report)) {
                 memcpy(&report,packet,sizeof(report));
+                continue;
+            }
+            if (n==(ssize_t)sizeof(Notice)) {
+                Notice e;
+                memcpy(&e,packet,sizeof(e));
+                const Signal sequence[] = {Signal::Started,Signal::Resumed,Signal::Paused,
+                    Signal::Resumed,Signal::Paused,Signal::Resumed,Signal::Paused};
+                assert(e.tag=='E' && !e.dropped && notices<7);
+                assert(e.type==sequence[notices++]);
                 continue;
             }
             Delta delta;
@@ -469,6 +478,7 @@ int main(int argc,char **argv)
     assert(call.bus.stalls>0 && !call.bus.write_errors);
     test.collect();
     const Media &report = test.report;
+    assert(test.notices==7 && !report.events_dropped);
     assert(test.fragments==3 && report.tag=='M' && report.dropped==1);
     assert(report.sent==BATCH+1 && report.received==5 && !report.lost);
     fprintf(stderr,"startup: %u ms prepared, %u ms delivered, %u ms from track open (including grant wait)\n",

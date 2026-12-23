@@ -14,9 +14,14 @@ bool Standby::event(const char *json, int64_t now, Delta *delta)
 {
     char type[80];
     if (delta) *delta = {};
+    signal = Signal::None;
     if (!json_valid_object(json,strlen(json)) ||
         json_get_string_top_level(json,"type",type,sizeof(type))!=1) return false;
-    if (!strcmp(type,"session.started")) started = true;
+    if (!strcmp(type,"session.started")) { started = true; signal = Signal::Started; }
+    if (!strcmp(type,"session.resumed")) signal = Signal::Resumed;
+    if (!strcmp(type,"session.paused")) signal = Signal::Paused;
+    if (!strcmp(type,"session.closed")) signal = Signal::Closed;
+    if (!strcmp(type,"error")) signal = Signal::Error;
     bool input = !strcmp(type,"session.input_transcript.delta");
     bool output = !strcmp(type,"session.output_transcript.delta");
     if (input || output) {
