@@ -36,11 +36,11 @@ class Uplink {
     pid_t pid = -1;
     int64_t next = 0;
 public:
-    bool start(bool indicator)
+    bool start(bool indicator, const char *curl_path)
     {
         struct stat st{};
         if (lstat(LE_AGENT_KEY,&st)) return errno==ENOENT;
-        if (!indicator || !S_ISREG(st.st_mode)) return false;
+        if (!indicator || !S_ISREG(st.st_mode) || !curl_path || !*curl_path) return false;
         int pair[2];
         if (socketpair(AF_UNIX,SOCK_STREAM,0,pair)) return false;
         fd = pair[0];
@@ -55,10 +55,12 @@ public:
         if (queue && limit>0 && !fcntl(fd,F_SETFL,O_NONBLOCK)) {
             pid = fork();
             if (!pid) {
-                if (dup2(pair[1],STDIN_FILENO)<0) _exit(126);
+                // The worker and its signalling subprocess share a private
+                // process group so a cancelled wake stops both immediately.
+                if (setpgid(0,0) || dup2(pair[1],STDIN_FILENO)<0) _exit(126);
                 for (long i=3;i<limit;++i) close((int)i);
                 char app[] = LE_AGENT_RTC;
-                char *argv[] = {app,nullptr};
+                char *argv[] = {app,const_cast<char *>(curl_path),nullptr};
                 char *env[] = {bundle ? ca : nullptr,nullptr};
                 execve(app,argv,env);
                 _exit(127);
@@ -71,7 +73,8 @@ public:
     void stop()
     {
         if (pid>0) {
-            kill(pid,SIGKILL);
+            // Before setpgid the worker cannot have started curl yet.
+            if (kill(-pid,SIGKILL)<0) kill(pid,SIGKILL);
             while (waitpid(pid,nullptr,0)<0 && errno==EINTR) {}
         }
         if (fd>=0) close(fd);
@@ -124,8 +127,8 @@ public:
 
 class Session {
 public:
-    Session(const char *socket, const char *indicator, le_voice_pipeline *owner)
-        : tracking(socket), led(indicator), pipeline(owner) {}
+    Session(const char *socket, const char *indicator, const char *curl, le_voice_pipeline *owner)
+        : tracking(socket), led(indicator), curl_path(curl), pipeline(owner) {}
     ~Session() { finish("wake-disconnected"); }
     Session(const Session &) = delete;
     Session &operator=(const Session &) = delete;
@@ -140,6 +143,7 @@ private:
     Uplink uplink;
     const char *tracking;
     const char *led;
+    const char *curl_path;
     le_voice_pipeline *pipeline;
     int fd = -1;
     bool active = false;
@@ -261,7 +265,7 @@ int Session::audio()
         le_voice_session_audio(pipeline,1);
         if (!call_ring) feedback(led,1);
         printf("active first=%lld\n",first);
-        if (!uplink.start(call_ring)) {
+        if (!uplink.start(call_ring,curl_path)) {
             finish("transport-unavailable");
             return 0;
         }
@@ -288,11 +292,11 @@ void Session::poll_audio(short events)
 } // namespace
 
 void le_agent_session(int events, const char *tracking, const char *led,
-                      le_voice_pipeline *pipeline)
+                      const char *curl_path, le_voice_pipeline *pipeline)
 {
     char line[512];
     size_t used = 0;
-    Session session(tracking,led,pipeline);
+    Session session(tracking,led,curl_path,pipeline);
     if (fcntl(events,F_SETFL,O_NONBLOCK)) return;
     puts("idle");
     while (le_voice_session_running(pipeline)) {

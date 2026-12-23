@@ -15,7 +15,7 @@ static void emit(const char *event, bool binary = false)
     assert(rtcSendMessage(remote,event,binary ? (int)strlen(event) : -1)>=0);
 }
 
-bool live::exchange(const char *offer, char *answer)
+bool live::exchange(const char *, const char *offer, char *answer)
 {
     assert(strstr(offer,"opus/48000/2") && strstr(offer,"a=sendrecv"));
     rtcConfiguration config{};
@@ -71,7 +71,7 @@ int main(int argc,char **argv)
     assert(write(pair[1],audio,sizeof(audio))==(ssize_t)sizeof(audio));
     rtcInitLogger(RTC_LOG_NONE,nullptr);
     static Call call;
-    assert(call.run(argv[1]));
+    assert(call.run(argv[1],nullptr));
     char status[2];
     assert(read(pair[1],status,2)==2 && !memcmp(status,"RI",2));
     assert(packets==4 && call.state.started && call.state.resumed && call.state.paused);

@@ -241,7 +241,7 @@ $(BUILD)/libreecho-agentd: $(AGENTD_OBJECTS)
 
 # The per-call media process owns the native WebRTC dependencies. Neither
 # the HTTP daemon nor the capture loop needs their headers or runtime.
-AGENT_RTC_LIBS ?= -ldatachannel -lopus -lcurl -lpthread -lm
+AGENT_RTC_LIBS ?= -ldatachannel -lopus -lpthread -lm
 AGENT_RTC_FLAGS = $(CPPFLAGS) $(filter-out -std=%,$(CFLAGS)) $(CXXFLAGS) \
 	-std=c++17 -Wall -Wextra -Werror -Isrc $(AGENT_RTC_CPPFLAGS)
 AGENT_RTC_COMMON = src/adapter/agent_live.cpp $(BUILD)/json.o \
@@ -256,7 +256,7 @@ install-agent-webrtc: agent-webrtc
 	install -m 0755 $(BUILD)/libreecho-agent-webrtc $(DESTDIR)$(PREFIX)/libexec/
 
 $(BUILD)/libreecho-agent-webrtc: src/adapter/agent_webrtc.cpp src/adapter/agent_signaling.cpp \
-		$(AGENT_RTC_COMMON) src/adapter/agent_live.h
+		$(AGENT_RTC_COMMON) $(BUILD)/adapter/llm_http.o src/adapter/agent_live.h
 	$(CROSS_COMPILE)$(CXX) $(AGENT_RTC_FLAGS) $(filter-out %.h,$^) $(LDFLAGS) $(AGENT_RTC_LIBS) -o $@
 
 .PHONY: test-agent-webrtc

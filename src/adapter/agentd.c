@@ -2772,6 +2772,8 @@ int main(int argc, char **argv)
             snprintf(state.credentials_path,
                      sizeof(state.credentials_path), "%s", argv[++i]);
         } else if (!strcmp(argv[i], "--curl") && value) {
+            if (strlen(value) >= sizeof(state.curl_path))
+                return 2;
             snprintf(state.curl_path, sizeof(state.curl_path),
                      "%s", argv[++i]);
         } else if (!strcmp(argv[i], "--audio-socket") && value) {
@@ -2912,7 +2914,7 @@ int main(int argc, char **argv)
     }
     state.voice_pipeline = le_voice_pipeline_start_agent(
         state.wake_socket, state.stt_socket,
-        voice_transcript, &state, le_agent_session, led_socket);
+        voice_transcript, &state, le_agent_session, led_socket, state.curl_path);
     if (!state.voice_pipeline) {
         close(listener);
         unlink(state.socket_path);

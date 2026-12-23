@@ -384,13 +384,17 @@ under a service-private directory. The file must be owned by the service
 user, mode 0600, with one link. Replace it atomically to rotate it or
 remove it to disable future connections. End any current call first.
 The key is read afresh by each worker. Never package it or pass it on
-the command line. The existing `LE_AGENT_CA_BUNDLE` selects CA trust.
+the command line. The worker reuses the provider HTTP helper and the
+executable selected by `agentd --curl`. The helper passes the bearer header
+through a private config pipe and the offer through stdin. It uses
+`LE_AGENT_CA_BUNDLE` for trust and a 4.5-second request deadline.
+Cancelling the call stops the worker and any outstanding curl process.
 
 #### Build and verify
 
-Use CMake, OpenSSL, Opus and libcurl development files for the build
+Use CMake, OpenSSL and Opus development files for the build
 target. Stage libdatachannel with media enabled. For a native Linux build
-with Opus and curl in the system paths, run the following from the UI root.
+with Opus in the system paths, run the following from the UI root.
 
 ```sh
 prefix="$PWD/build/rtc/install"

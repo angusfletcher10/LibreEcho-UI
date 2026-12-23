@@ -10,8 +10,34 @@ extern "C" {
 #include <unistd.h>
 
 using namespace live;
-int main()
+// Run this binary as the configured curl executable, using only test data.
+static int mock_curl(int argc, char **argv)
 {
+    assert(argc==6 && !strcmp(argv[1],"--disable") && !strcmp(argv[2],"--config"));
+    assert(!strcmp(argv[4],"--data-binary") && !strcmp(argv[5],"@-"));
+    for (int i=0;i<argc;i++) assert(!strstr(argv[i],"private-fixture"));
+    FILE *pipe = fopen(argv[3],"r");
+    assert(pipe);
+    char config[2048]{}, body[16384]{}, offer[SDP_SIZE];
+    assert(fread(config,1,sizeof(config)-1,pipe)>0);
+    fclose(pipe);
+    assert(strstr(config,"url = \"https://api.openai.com/v1/live/sessions\""));
+    assert(strstr(config,"Authorization: Bearer private-fixture"));
+    assert(strstr(config,"cacert = \"test-ca.pem\""));
+    assert(strstr(config,"max-time = 4.500\n"));
+    assert(strstr(config,"proto = \"=https\""));
+    size_t n = fread(body,1,sizeof(body)-1,stdin);
+    assert(json_valid_object(body,n) && !strstr(body,"private-fixture"));
+    assert(json_get_text(body,"sdp",offer,sizeof(offer))==1);
+    puts("{\"transport\":{\"type\":\"webrtc\",\"sdp\":\"v=0\\r\\na=answer\\r\\n\"}}");
+    puts(strstr(offer,"reject") ? "__LE_HTTP_STATUS__:401" : "__LE_HTTP_STATUS__:201");
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc>1) return mock_curl(argc,argv);
+    alarm(10);
     const char *offer = "v=0\r\na=sendrecv\r\n";
     char request[2048], sdp[SDP_SIZE];
     assert(!request_body(offer,request,16));
@@ -27,6 +53,16 @@ int main()
     assert(!parse("{\"sdp\":\"v=0\\r\\n\"}"));
     assert(!parse("{\"transport\":{\"sdp\":\"v=0\\r\\n\",\"sdp\":\"bad\"}}"));
     assert(!parse("{\"error\":{\"message\":\"unauthorized\"}}"));
+
+    FILE *keyfile = fopen(LE_AGENT_KEY,"w");
+    assert(keyfile && !fchmod(fileno(keyfile),0600));
+    fputs("private-fixture\n",keyfile);
+    fclose(keyfile);
+    assert(!setenv("LE_AGENT_CA_BUNDLE","test-ca.pem",1));
+    assert(exchange("./check",offer,sdp));
+    assert(!strcmp(sdp,"v=0\r\na=answer\r\n"));
+    assert(!exchange("./check","v=0\r\na=reject\r\n",sdp));
+    assert(!unlink(LE_AGENT_KEY));
 
     Standby state{};
     state.first_deadline = 20000;

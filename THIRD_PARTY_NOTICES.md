@@ -18,8 +18,9 @@ or to components supplied by the separate LibreEcho build/product repositories.
 
 The separate agent media executable links externally built
 [libdatachannel](https://github.com/paullouisageneau/libdatachannel/tree/v0.24.0)
-(MPL-2.0), [Opus](https://opus-codec.org/) (BSD-3-Clause) and
-[libcurl](https://curl.se/docs/copyright.html) (curl license).
+(MPL-2.0) and [Opus](https://opus-codec.org/) (BSD-3-Clause).
+HTTPS setup uses the assistant payload's existing
+[curl executable](https://curl.se/docs/copyright.html) (curl license).
 Their sources are not vendored here. Retain the notices of the linked
 libraries and their dependencies when packaging the worker.
 

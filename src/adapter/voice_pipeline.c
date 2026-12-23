@@ -71,6 +71,7 @@ struct le_voice_pipeline {
     char stt_socket[LE_ADAPTER_PATH_MAX];
     le_agent_session_fn session;
     const char *led;
+    const char *curl_path;
     le_voice_pipeline_transcript_fn transcript_callback;
     void *callback_context;
     le_voice_pipeline_outcome_fn outcome_callback;
@@ -649,7 +650,8 @@ static void *capture_worker(void *opaque)
                 recognition_active = 0;
                 pipeline->ring_count = 0;
                 memset(pipeline->pcm_ring, 0, sizeof(pipeline->pcm_ring));
-                pipeline->session(wake_fd, tracking, pipeline->led, pipeline);
+                pipeline->session(wake_fd, tracking, pipeline->led,
+                                  pipeline->curl_path, pipeline);
                 close_connection(pipeline, &wake_fd, 1);
                 continue;
             }
@@ -1000,13 +1002,13 @@ struct le_voice_pipeline *le_voice_pipeline_start(
     le_voice_pipeline_transcript_fn transcript, void *context)
 {
     return le_voice_pipeline_start_agent(wake_socket, stt_socket, transcript,
-                                         context, NULL, NULL);
+                                         context, NULL, NULL, NULL);
 }
 
 struct le_voice_pipeline *le_voice_pipeline_start_agent(
     const char *wake_socket, const char *stt_socket,
     le_voice_pipeline_transcript_fn transcript, void *context,
-    le_agent_session_fn session, const char *led)
+    le_agent_session_fn session, const char *led, const char *curl_path)
 {
     struct le_voice_pipeline *pipeline;
 
@@ -1022,6 +1024,7 @@ struct le_voice_pipeline *le_voice_pipeline_start_agent(
     pipeline->transcript_callback = transcript;
     pipeline->session = session;
     pipeline->led = led;
+    pipeline->curl_path = curl_path;
     pipeline->callback_context = context;
     pipeline->recognition_timeout_ms = RECOGNITION_TIMEOUT_MS;
     /* Tests shorten the stop window and its grace to exercise the

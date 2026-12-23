@@ -33,5 +33,5 @@ struct Standby {
 bool request_body(const char *offer, char *out, size_t capacity);
 bool read_answer(const char *body, size_t length, char *sdp);
 bool read_key(const char *path, char *key, size_t capacity);
-bool exchange(const char *offer, char *answer);
+bool exchange(const char *curl_path, const char *offer, char *answer);
 } // namespace live

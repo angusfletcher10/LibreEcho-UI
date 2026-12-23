@@ -88,11 +88,11 @@ struct le_voice_pipeline *le_voice_pipeline_start(
 /* A tracking listener hands the event connection to the conversation
  * session for its entire lifetime. Only older listeners use streaming STT. */
 typedef void (*le_agent_session_fn)(int events, const char *tracking,
-    const char *led, struct le_voice_pipeline *pipeline);
+    const char *led, const char *curl_path, struct le_voice_pipeline *pipeline);
 struct le_voice_pipeline *le_voice_pipeline_start_agent(
     const char *wake_socket, const char *stt_socket,
     le_voice_pipeline_transcript_fn transcript, void *context,
-    le_agent_session_fn session, const char *led);
+    le_agent_session_fn session, const char *led, const char *curl_path);
 int le_voice_session_running(struct le_voice_pipeline *pipeline);
 void le_voice_session_audio(struct le_voice_pipeline *pipeline, int active);
 

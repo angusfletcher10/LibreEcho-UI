@@ -7,7 +7,7 @@ extern "C" {
 struct le_voice_pipeline;
 /* Borrows the subscribed wake connection until disconnect or shutdown. */
 void le_agent_session(int events, const char *tracking, const char *led,
-                      struct le_voice_pipeline *pipeline);
+                      const char *curl_path, struct le_voice_pipeline *pipeline);
 
 #ifdef __cplusplus
 }

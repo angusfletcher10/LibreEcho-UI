@@ -163,6 +163,7 @@ for hop in range(2400):
             '--pcm-path', '/dev/null', '--capture-bin', fake, '--mixer-bin', '/usr/bin/true']))
         wait_for(tracking.is_socket)
         agent = stack.enter_context(child([binaries/'libreecho-agentd', '--wake-socket', wake,
+            '--curl', binaries/'test-curl',
             '--socket', root/'agent', '--config', root/'cfg', '--credentials', root/'creds',
             '--web-config', root/'web', '--timer-socket', root/'timer', '--led-socket', led]))
         detector = stack.enter_context(child([binaries/'waked', '--socket', tracking,
@@ -250,9 +251,11 @@ if __name__ == '__main__':
             (root/'key').touch(mode=0o600)
             transport = root/'rtc'
             transport.write_text(f"""#!{sys.executable}
-import os, socket, time
+import os, socket, sys, time
 from pathlib import Path
 root = Path(__file__).parent
+assert sys.argv[1:] == [str(root/'test-curl')]
+assert os.getpgrp() == os.getpid()
 sock = socket.socket(fileno=0)
 sock.settimeout(2)
 time.sleep(.12)

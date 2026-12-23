@@ -38,14 +38,14 @@ struct Call {
     bool received = false;
     uint16_t last = 0;
 
-    bool connect_peer();
+    bool connect_peer(const char *curl_path);
     bool control();
     bool transmit();
     bool playback(bool &empty);
-    bool run(const char *path);
+    bool run(const char *path, const char *curl_path);
 };
 
-bool Call::connect_peer()
+bool Call::connect_peer(const char *curl_path)
 {
     rtcConfiguration config{};
     config.disableAutoNegotiation = true;
@@ -91,7 +91,7 @@ bool Call::connect_peer()
     while (!gathered && !failed && ring_now()<deadline) poll(nullptr,0,5);
     static char offer[SDP_SIZE], answer[SDP_SIZE];
     return gathered && !failed && rtcGetLocalDescription(pc,offer,sizeof(offer))>0 &&
-        exchange(offer,answer) && rtcSetRemoteDescription(pc,answer,"answer")==0;
+        exchange(curl_path,offer,answer) && rtcSetRemoteDescription(pc,answer,"answer")==0;
 }
 
 bool Call::control()
@@ -166,14 +166,14 @@ bool Call::playback(bool &empty)
     return true;
 }
 
-bool Call::run(const char *path)
+bool Call::run(const char *path, const char *curl_path)
 {
     le_live_audio_out_init(&bus,path,48000);
     int error;
     encoder = opus_encoder_create(16000,1,OPUS_APPLICATION_VOIP,&error);
     decoder = opus_decoder_create(OUTPUT_RATE,1,&error);
     if (!encoder || !decoder || opus_encoder_ctl(encoder,OPUS_SET_BITRATE(24000)) ||
-        !connect_peer()) return false;
+        !connect_peer(curl_path)) return false;
 
     bool ready = false;
     while (!failed && !rtcIsClosed(channel) && !rtcIsClosed(track)) {
@@ -202,12 +202,13 @@ bool Call::run(const char *path)
 } // namespace
 
 #ifndef LE_AGENT_TEST_PEER
-int main()
+int main(int argc, char **argv)
 {
+    if (argc!=2 || !*argv[1]) return 2;
     signal(SIGPIPE,SIG_IGN);
     rtcInitLogger(RTC_LOG_NONE,nullptr);
     static Call call;
-    bool idle = call.run(nullptr);
+    bool idle = call.run(nullptr,argv[1]);
     le_live_audio_out_cancel(&call.bus);
     if (call.pc>=0) rtcClosePeerConnection(call.pc);
     _exit(idle ? 0 : 1);

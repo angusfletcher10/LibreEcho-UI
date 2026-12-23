@@ -87,6 +87,7 @@ int main(void)
                  "Authorization: Bearer secret-token-value") != NULL);
     CHECK(strstr(config, "ChatGPT-Account-Id: account-123") != NULL);
     CHECK(strstr(config, "proto = \"=https\"") != NULL);
+    CHECK(strstr(config, "max-time = 45\n") != NULL);
     CHECK(strstr(config, "insecure") == NULL);
 
     memset(&request, 0, sizeof(request));
