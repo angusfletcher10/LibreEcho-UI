@@ -175,6 +175,23 @@ def open_stream(stack, path, command, args=None):
     return sock
 
 
+def debug_settings(body):
+    if (not isinstance(body, dict) or set(body) != {'wake', 'action'} or
+            type(body['wake']) is not int or body['wake'] not in (0, 1, 2) or
+            type(body['action']) is not int or body['action'] not in (0, 1)):
+        raise ValueError('Invalid call controls')
+    return dict(wake=body['wake'], action=body['action'])
+
+
+def set_debug(settings):
+    with ExitStack() as stack:
+        sock = open_stream(stack, device_path(), 'call_debug', debug_settings(settings))
+        sock.settimeout(.6)
+        if sock.recv(1) != bytes([1]):
+            raise ValueError('Call controls unavailable')
+    return settings
+
+
 def unpack_listener(block):
     # listener.h. The discovery beam is delayed by one hop.
     sample, version, count, *values = struct.unpack_from('<Q11i', block)
@@ -193,15 +210,18 @@ def unpack_listener(block):
 def unpack_monitor(block, sources, call):
     # tracking/stream.cpp Monitor. SNR follows the compact Listener ID list.
     capture, magic, delay, turn, render, *data = struct.unpack_from('<QIhBB4f4B', block, LISTENER)
+    mode = block[3164]
     if (magic != 0x314d454c or not capture or not -1 <= delay <= 4000 or
             turn > 37 or render > 1 or (turn or render) and not call or
-            (turn == 37) != (call == 37)):
+            mode > 4 or mode and (not call or turn not in (0, call) or
+                                  (mode == 3) != (call == 37)) or
+            not mode and (turn == 37) != (call == 37)):
         raise ValueError('Invalid call audio header')
     for i, source in enumerate(sources):
         if not -40 <= data[i] <= 40 or data[4+i] > 1:
             raise ValueError('Invalid source data')
         source.update(snr=round(data[i], 1), held=bool(data[4+i]))
-    return dict(capture_id=str(capture), delay=delay,
+    return dict(capture_id=str(capture), delay=delay, mode=mode, turn=turn,
                 raw=[block[j:j+MONO] for j in range(3168, 6752, MONO)],
                 mic=block[6752:7264] if turn else None,
                 speaker=block[7264:] if render else None)
@@ -321,11 +341,18 @@ class Align:
             if monitor:
                 meta.update(raw=True, capture_id=monitor['capture_id'])
                 channels.extend(monitor['raw'])
-                # The directional turn has one hop of overlap-add latency.
-                # Action uses the centre mic on this hop. Never borrow the
-                # first frame of a later call or substitute a wake stream.
-                mic = monitor['mic'] if call == 37 else None
-                if 0 < call < 37 and 0 < next_call < 37 and after:
+                # Controls-capable micd aligns every mode to one hop of
+                # lookahead. A new call starts with an empty priming frame.
+                # Older builds delay only the directional stream.
+                mic = None
+                if monitor['mode']:
+                    meta['call_mode'] = monitor['mode']
+                    if after and after['turn'] and after['mode']:
+                        meta.update(call=after['turn'], call_mode=after['mode'])
+                        mic = after['mic']
+                elif call == 37:
+                    mic = monitor['mic']
+                elif 0 < call < 37 and 0 < next_call < 37 and after:
                     mic = after['mic']
                 if mic:
                     meta['uplink'] = True

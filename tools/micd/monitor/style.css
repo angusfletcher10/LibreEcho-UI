@@ -122,6 +122,18 @@ section{min-width:0;border-radius:17px;border:1px solid var(--line);overflow:hid
 .nosource{display:flex;justify-content:center;align-items:center;flex:1;color:#94a1ab;padding:16px;text-align:center;line-height:1.55;font-size:13px}
 .timeline,footer{grid-column:1/-1}
 .conversation{grid-column:1/-1}
+#callDebug{grid-column:1/-1;border:1px solid var(--line);border-radius:13px;background:var(--panel);padding:0 21px}
+#callDebug summary{display:flex;align-items:center;gap:11px;font-size:13px;cursor:pointer;min-height:47px;color:#bac6cf;list-style:none}
+#callDebug summary::-webkit-details-marker{display:none}
+#callDebug summary:after{content:"";height:6px;width:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg);margin-top:-3px}
+#callDebug[open] summary:after{transform:rotate(225deg);margin-top:4px}
+#beamNow{color:#77d6ff;font-variant-numeric:tabular-nums}
+.debugBody{border-top:1px solid var(--line);padding:15px 0;display:flex;align-items:flex-end;flex-wrap:wrap;gap:15px;color:var(--muted);font-size:13px}
+.debugBody label{display:grid;gap:7px;min-width:0}
+.debugBody select{min-width:0;font-size:13px;padding:7px 27px 7px 10px}
+.debugBody output{align-self:end;line-height:34px;color:var(--accent)}
+.debugBody p{width:100%;margin:0;line-height:1.5}
+@media(max-width:590px){#callDebug{padding:0 13px}.debugBody label{width:100%}.debugBody output{line-height:1.5}}
 .conversation .heading{min-height:54px;gap:10px}
 #callState{font-size:13px;color:var(--muted);overflow-wrap:anywhere}
 #callState[data-kind=active]{color:var(--accent)}

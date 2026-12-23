@@ -1,6 +1,6 @@
 import {Conversation, callId, displayTranscript, matchesCall, voiceGain} from './conversation.mjs';
 
-// The only audio history lives here. An ID never follows a reused track slot.
+// Live rolling buffer. An ID never follows a reused track slot.
 const $ = id => document.getElementById(id);
 const rate=16000, hop=256, step=hop/rate, capacity=3750;
 const colors=['#ffba75','#b297ff','#71bbff','#fe8ba8','#bae683'];
@@ -17,7 +17,7 @@ const fixed={
   center:{name:'Center mic',sub:'Calibrated input',color:'#a4bed5',icon:'mic'},
   uplink:{name:'Call mic',sub:'Before Opus encoding',color:'#77d6ff',icon:'mic'},
   speaker:{name:'Dot speaker',sub:'System playback mix',color:'#ffcb7a',icon:'volume'},
-  agent:{name:'Legacy feed',sub:'Wake service audio',color:'#8bdecf',icon:'agent'}
+  agent:{name:'Wake feed',sub:'Separate from call mic',color:'#8bdecf',icon:'agent'}
 };
 const micAngles=[150,210,270,330,30,90,null];
 const micKeys=micAngles.map((angle,i)=>{
@@ -732,6 +732,7 @@ function ingest(meta, samples) {
     $('playAudio').disabled=false;
     $('capture').hidden=false;
     status(casting?'Demo input':'USB connected',casting?'demo':'ready');
+    controlState(!casting,casting?'Demo · No device controls':'Using defaults');
   }
   if (end>=180) retryCount=0;
 }
@@ -747,7 +748,55 @@ function notice(text,detail,busy) {
   $('notice').querySelector('.spinner').hidden=!busy;
   $('retry').hidden=busy;
 }
+export function callInput(frame) {
+  if (!frame?.call) return 'Idle';
+  if (frame.call===37) return 'Center mic';
+  const mode=['Directional','Following','Holding','Center','Discovery'][frame.call_mode??0];
+  return deg((frame.call-1)*10)+' · '+mode;
+}
+
+let controlRequest, renewControls;
+function controlState(enabled, label) {
+  if (typeof document==='undefined' || !$('wakeMic')) return;
+  $('actionMic').disabled=$('wakeMic').disabled=!enabled;
+  $('micReset').disabled=!enabled || !Number($('actionMic').value) && !Number($('wakeMic').value);
+  $('debugState').textContent=label;
+}
+function clearControls() {
+  clearTimeout(renewControls);
+  controlRequest?.abort();
+  controlRequest=null;
+  if (typeof document==='undefined' || !$('wakeMic')) return;
+  $('actionMic').value=$('wakeMic').value='0';
+  controlState(false,'Waiting for USB');
+}
+async function sendControls() {
+  if (casting || !connection || !end || stopped) return;
+  const wake=Number($('wakeMic').value), action=Number($('actionMic').value);
+  clearTimeout(renewControls);
+  controlRequest?.abort();
+  const req=controlRequest=new AbortController();
+  const guard=setTimeout(()=>req.abort(),3000);
+  try {
+    const res=await fetch('/debug',{method:'POST',signal:req.signal,
+      headers:{...callHeaders,'Content-Type':'application/json'},body:JSON.stringify({wake,action})});
+    if (!res.ok) throw Error();
+    const applied=await res.json();
+    if (controlRequest!==req) return;
+    if (wake!==applied.wake || action!==applied.action) throw Error();
+    controlState(true,wake||action?'Live override':'Using defaults');
+    if (wake||action) renewControls=setTimeout(sendControls,4000);
+  } catch {
+    if (controlRequest!==req) return;
+    clearControls();
+    controlState(true,'Unavailable · Previous settings expire in 12 s');
+  } finally {
+    clearTimeout(guard);
+    if (controlRequest===req) controlRequest=null;
+  }
+}
 function unsubscribe() {
+  clearControls();
   clearTimeout(sessionTimer);
   clearTimeout(retryTimer);
   retryTimer=null;
@@ -1286,6 +1335,11 @@ function bindControls() {
   $('back100').onclick=()=>stepBy(-1);
   $('next5').onclick=()=>skip(5);
   $('back5').onclick=()=>skip(-5);
+  $('wakeMic').onchange=$('actionMic').onchange=sendControls;
+  $('micReset').onclick=()=>{
+    $('actionMic').value=$('wakeMic').value='0';
+    sendControls();
+  };
   $('powerButton').onclick=()=>{if(stopped||connection||retryTimer)disconnect();else{retryCount=0;connect()}};
   $('retry').onclick=()=>{retryCount=0;connect()};
   $('about').onclick=()=>$('info').showModal();
@@ -1622,15 +1676,15 @@ function showMap(n,frame,angle) {
     let button=pointNodes.get(key);
     if (!button) {
       button=document.createElement('button');button.className='point';
-      button.innerHTML='<i></i><em>#'+key+'<span> → Legacy</span></em>';
+      button.innerHTML='<i></i><em>#'+key+'<span> → Wake</span></em>';
       button.onclick=()=>choose(key);
       $('points').append(button);pointNodes.set(key,button);
     }
-    const matchesLegacy=frame.route.key===key;
+    const matchesLegacy=!frame.call && frame.route.key===key;
     button.querySelector('em span').hidden=!matchesLegacy;
     button.classList.toggle('wakeSource',wakeId===key);
     button.setAttribute('aria-label','Select source '+key+' at '+a+' degrees'+
-      (wakeId===key?', wake source':'')+(matchesLegacy?', matches the legacy feed':''));
+      (wakeId===key?', wake source':'')+(matchesLegacy?', matches the wake feed':''));
     button.title=button.getAttribute('aria-label');
     button.classList.toggle('left',Math.abs(p[0])+button.lastElementChild.offsetWidth+25>w/2 ? p[0]>0 : p[0]<0);
     button.classList.toggle('selected',key===active);
@@ -1643,6 +1697,15 @@ function showMap(n,frame,angle) {
     c.beginPath();c.moveTo(r+5,0);c.lineTo(r-9,-6);c.lineTo(r-6,0);c.lineTo(r-9,6);
     c.closePath();c.lineWidth=2;c.strokeStyle='#0e191a';c.stroke();c.fillStyle=mint;c.fill();c.restore();
   }
+  if (frame?.call && frame.call!==37) {
+    const a=10*(frame.call-1);
+    const color=fixed.uplink.color;
+    line(c,[0,0],polar(a,r+5),color,3);
+    c.save();c.rotate(rad(a));
+    c.beginPath();c.arc(r+5,0,5,0,Math.PI*2);
+    c.fillStyle=color;c.fill();c.strokeStyle='#0c1219';c.lineWidth=2;c.stroke();c.restore();
+  }
+  $('beamNow').textContent=callInput(frame);
   const recent=lastWake(n);
   const pulse=recent && n-recent.n<85 && recent.angle>=0;
   dot(c,clamp(r*.248,29,54),pulse?recent.angle:bearing,pulse);
@@ -1684,7 +1747,7 @@ function showList(n,frame) {
       button.style.setProperty('--color',col);
       button.innerHTML='<span class="badgeIcon">'+icon(info?.icon||'target')+
         '</span><span class="track"><span class="channelTitle"><strong></strong>'+
-        '<span class="wakeBadge" hidden>Wake</span><span class="agentBadge" hidden>→ Legacy</span>'+
+        '<span class="wakeBadge" hidden>Wake</span><span class="agentBadge" hidden>→ Wake</span>'+
         '</span><small></small></span><canvas aria-hidden="true"></canvas><span class="level"></span>';
       button.onclick=()=>choose(key);
       button.querySelector('strong').textContent=title(key);
@@ -1692,21 +1755,22 @@ function showList(n,frame) {
     }
     if (list.children[index]!==button) list.insertBefore(button,list.children[index]||null);
     const available=!!channel(frame,key);
-    const matchesLegacy=frame?.route.key===key;
+    const matchesLegacy=!frame?.call && frame?.route.key===key;
     button.querySelector('.agentBadge').hidden=!matchesLegacy;
     button.querySelector('.wakeBadge').hidden=key!==wakeId;
     button.classList.toggle('gone',!available);
     button.setAttribute('aria-pressed',String(active===key));
     let sub=info?.sub || 'Out of track';
-    if (key==='agent' && frame) sub=frame.route.label;
+    if (key==='agent' && frame) sub=frame.call?'Separate from call mic':frame.route.label;
+    else if (key==='uplink' && frame?.call) sub=callInput(frame);
     else if (source) {
       sub=deg(source.angle);
       if (source.snr!=null) sub+=' · '+source.snr.toFixed(1)+' dB SNR';
       if (source.held) sub+=' · Held';
     } else if(frame && !available) sub=info?'Unavailable':'Source ended';
     button.querySelector('small').textContent=sub;
-    button.title=(key==='agent'?'Legacy audio from the wake service':title(key))+' · '+sub+
-      (matchesLegacy?' · Matches the legacy feed exactly':'')+
+    button.title=(key==='agent'?'Wake service audio':title(key))+' · '+sub+
+      (matchesLegacy?' · Matches the wake feed exactly':'')+
       (wakeId===key?' · Assigned to the last Alexa wake':'');
     const amp=dbfs(level(frame,key));
     button.querySelector('.level').textContent=Number.isFinite(amp)?amp.toFixed(1):'—';
@@ -2016,6 +2080,7 @@ function showHistory(head) {
 function draw() {
   const head=playhead(), n=Math.min(end-1,Math.floor(head)), frame=at(n);
   let angle=active==='discovery'?frame?.bearing:fixed[active]?.angle;
+  if (active==='uplink' && frame?.call && frame.call!==37) angle=10*(frame.call-1);
   const input=active==='agent'?frame?.route.key:active;
   if(typeof input==='number')angle=frame?.sources.find(s=>s.id===input)?.angle;
   if(angle<0 || !frame)angle=null;

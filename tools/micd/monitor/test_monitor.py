@@ -27,6 +27,29 @@ def decode(block):
 
 
 class Monitor(unittest.TestCase):
+    def test_live_comparisons_align_center_and_directional_inputs(self):
+        sync = feed.Align()
+        for i, (call, mode, turn) in enumerate(((2, 1, 0), (37, 3, 37), (3, 2, 3),
+                                              (0, 0, 0), (37, 3, 0), (4, 4, 4),
+                                              (0, 0, 0), (0, 0, 0))):
+            frame = bytearray(listener(256*i))
+            frame[55] = call
+            header = struct.pack('<QIhBB4f4BB3x', 55, 0x314d454c, -1, turn,
+                                 0, 0, 0, 0, 0, 0, 0, 0, 0, mode)
+            block = frame+header+bytes(3584)+bytes([i])*512+bytes(512)
+            sync.accept('monitor', bytearray(block))
+        center, hold, tail, idle, button = map(decode, sync.render())
+        for packet, angle, mode, stamp in ((center, 37, 3, 1), (hold, 3, 2, 2), (button, 4, 4, 5)):
+            self.assertEqual((packet[0]['call'], packet[0]['call_mode']), (angle, mode))
+            self.assertEqual(packet[1][-1], bytes([stamp])*512)
+        for packet in (tail, idle):
+            self.assertNotIn('uplink', packet[0])
+        for args in ({}, dict(action=True, wake=1), dict(action=1, wake=3),
+                     dict(wake=1, action=1, timeout=999), dict(wake='0', action=1)):
+            with self.assertRaises(ValueError):
+                feed.debug_settings(args)
+        self.assertEqual(list(feed.debug_settings(dict(action=0, wake=2))), ['wake', 'action'])
+
     def test_call_audio_uses_rendered_beam_and_separate_mixer_clock(self):
         sync = feed.Align()
         buf = bytearray()
@@ -782,7 +805,12 @@ assert.equal(history.update(97,input,undefined),null);
     def test_agent_feed_matches_audio_independently_of_wake(self):
         checks = """
 import assert from 'node:assert/strict';
-assert.equal(title('agent'),'Legacy feed');
+assert.equal(title('agent'),'Wake feed');
+assert.equal(callInput({call:1,call_mode:2}),'000° · Holding');
+assert.equal(callInput({call:37,call_mode:3}),'Center mic');
+assert.equal(callInput({call:36,call_mode:4}),'350° · Discovery');
+assert.equal(callInput({call:2,call_mode:1}),'010° · Following');
+assert.equal(callInput({}), 'Idle');
 const signals=new Map([['center', new Int16Array(256).fill(9)],
                        [33,new Int16Array(256).fill(7)],
                        [44,new Int16Array(256).fill(7)]]);
@@ -998,6 +1026,8 @@ assert.equal(nodes.length,0);
                         ('POST', '/conversation', {}, 403),
                         ('POST', '/conversations', {}, 403),
                         ('POST', '/transcript', {}, 403),
+                        ('POST', '/debug', {}, 403), ('GET', '/debug', {}, 404),
+                        ('POST', '/debug', {'X-Dot-Monitor': '1', 'Origin': 'http://'+host}, 400),
                         ('GET', '/transcript', {}, 404),
                         ('POST', '/transcript', {'X-Dot-Monitor': '1', 'Origin': 'http://'+host}, 400),
                         ('POST', '/transcript', {'X-Dot-Monitor': '1', 'Origin': 'http://'+host,

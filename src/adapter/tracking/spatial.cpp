@@ -280,6 +280,12 @@ Spatial::Spatial(const Spatial &other) : state(std::make_unique<State>(*other.st
 Spatial::~Spatial() = default;
 void Spatial::fixed(int angle) { ::fixed(state.get(),angle); }
 void Spatial::lock(int angle) { ::lock(state.get(),angle); }
+void Spatial::follow(bool enabled)
+{
+    if (state->fixed == !enabled) return;
+    state->fixed = !enabled;
+    state->matches = 0;
+}
 void Spatial::growth(uint8_t ranked[3]) const { ::growth(state.get(),ranked); }
 
 int Spatial::process(const uint8_t *raw, int16_t *output, const int16_t *shadow,

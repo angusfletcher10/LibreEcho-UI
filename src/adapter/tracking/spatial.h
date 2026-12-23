@@ -13,6 +13,8 @@ public:
     void fixed(int angle);
     /* Start at this bearing and follow nearby speech from there. */
     void lock(int angle);
+    /* Pause or resume tracking a locked grid beam without resetting its DSP. */
+    void follow(bool enabled);
     /* Up to three rising directions, strongest first. 1..36 means 0..350
      * degrees and zero ends the list. */
     void growth(uint8_t ranked[3]) const;

@@ -93,6 +93,27 @@
     </div>
     <div id="callNote"></div>
   </section>
+  <details id="callDebug">
+    <summary><strong>Call mic</strong><output id="beamNow">Idle</output><span class="spacer"></span><span>Debug</span></summary>
+    <div class="debugBody">
+      <label>Alexa
+        <select id="wakeMic" disabled>
+          <option value="0">Follow nearby speech · default</option>
+          <option value="1">Hold current angle</option>
+          <option value="2">Center mic</option>
+        </select>
+      </label>
+      <label>Action button
+        <select id="actionMic" disabled>
+          <option value="0">Center mic · default</option>
+          <option value="1">Discovery beam</option>
+        </select>
+      </label>
+      <button class="step" id="micReset" disabled>Restore defaults</button>
+      <output id="debugState" role="status">Waiting for USB</output>
+      <p>The blue line shows the call input. Alexa follows speech within 30° of the current angle. Discovery can move across the room. Changes affect the live call and expire within 12 seconds of disconnecting.</p>
+    </div>
+  </details>
   <section class="field">
     <div class="heading">
       <h2>Sound field</h2><span id="count" class="badge">0 sources</span>
@@ -205,9 +226,9 @@
   <p>The Dot keeps 20 summaries without words or audio. The four most recent transcripts stay in its memory until replaced or restarted. Disconnect to clear this tab’s history.</p>
   <p>Select your headphones in <b>Mac Control Center → Sound</b>, then press Listen. Keep the volume low to start. The monitor uses your system output and never requests your Mac microphone.</p>
   <p><b>Direction</b> is measured clockwise in the Dot’s coordinate system. Distance from the center is for display only. Dots are estimated directions, not speaker identities. Trails cover the preceding two seconds.</p>
-  <p><b>Legacy feed</b> is mono audio from the wake service. The <span class="agentBadge">→ Legacy</span> tag marks an exact sample match. A conversation-aware assistant opens a separate microphone stream that can follow a different beam. Selecting a row changes only your headphones.</p>
+  <p><b>Wake feed</b> is mono audio from the wake service. The <span class="agentBadge">→ Wake</span> tag marks an exact sample match outside calls. Follow the blue Call mic line to see where the assistant is listening. Selecting a stream changes only your headphones. Use Debug to change the call input.</p>
   <p><span class="wakeBadge">Wake</span> marks the source the Dot associated with “Alexa” for five seconds. The Dot can detect the word in an isolated stream. When Discovery detects it, the Dot assigns an ID only if exactly one tracked source is within 20° of that direction. Even a TV can trigger a wake.</p>
-  <p>The legacy feed normally carries the center microphone. After a wake, it follows the assigned source for up to five seconds while that ID is available. If the source disappears, the center mic takes over. Silence, identical streams or a missing feed can leave the routing unclear.</p>
+  <p>The wake feed normally carries the center microphone. After a wake, it follows the assigned source for up to five seconds while that ID is available. If the source disappears, the center mic takes over. Silence, identical streams or a missing feed can leave the routing unclear.</p>
   <p><b>Discovery</b> suppresses background noise. <b>Center mic</b> is the calibrated center channel. SNR is an estimate. Held means a track is being kept through pauses.</p>
   <p>The mint arrow always shows the reported <b>Discovery</b> bearing. The wedge is a direction cue. Turn on <b>Beam patterns</b> to estimate each beam’s sensitivity by frequency. Larger radii mean higher gain. Point at the map for dB relative to each beam’s intended direction.</p>
   <p>The browser models the seven-mic geometry and uses recent raw audio to estimate Discovery’s background suppression. The Dot does not send its exact weights. While the estimate warms up, Discovery shows a delay-and-sum reference. Individual mics have no beam pattern.</p>

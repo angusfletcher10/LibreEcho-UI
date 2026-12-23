@@ -10,6 +10,7 @@ import time
 import webbrowser
 
 from demo import generate
+from feed import debug_settings, set_debug
 from feed import live, current_conversation, saved_conversations, transcript_key, transcript_page
 
 HERE = Path(__file__).resolve().parent
@@ -114,23 +115,28 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         origin = 'http://'+self.server.host
-        if (self.path not in ('/feed', '/conversation', '/conversations', '/transcript') or
+        if (self.path not in ('/feed', '/conversation', '/conversations', '/transcript', '/debug') or
                 self.headers.get('Host') != self.server.host or
                 self.headers.get('Origin') != origin or self.headers.get('X-Dot-Monitor') != '1'):
             return self.send_error(403)
         hub = self.server.hub
-        if self.path == '/transcript':
+        if self.path in ('/transcript', '/debug'):
             try:
                 length = int(self.headers.get('Content-Length', '0'))
                 if (self.headers.get('Transfer-Encoding') or not 0 < length <= 256 or
                         self.headers.get_content_type() != 'application/json'):
                     return self.send_error(400)
-                key = transcript_key(json.loads(self.rfile.read(length)))
+                validate = debug_settings if self.path == '/debug' else transcript_key
+                key = validate(json.loads(self.rfile.read(length)))
             except (ValueError, TypeError, RecursionError):
                 return self.send_error(400)
         if self.path != '/feed':
             try:
-                if self.path == '/conversation':
+                if self.path == '/debug':
+                    if hub.demo or not hub.clients:
+                        return self.send_error(409)
+                    result = set_debug(key)
+                elif self.path == '/conversation':
                     result = None if hub.demo else current_conversation()
                 elif self.path == '/transcript':
                     result = None if hub.demo else transcript_page(key)
