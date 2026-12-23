@@ -9,6 +9,7 @@
 static std::atomic<int> remote{-1}, packets{0};
 static std::atomic<bool> complete{false};
 static int peer;
+static constexpr int BATCH = 80; // 1.6 s buffered during setup
 
 static void emit(const char *event, bool binary = false)
 {
@@ -137,7 +138,9 @@ bool live::exchange(const char *, const char *offer, char *answer)
             uint32_t stamp = (word(p+4)<<16)|word(p+6);
             if (packets) assert(stamp-previous==960);
             previous = stamp;
-            assert(rtcSendMessage(track,data,size)>=0);
+            // Echo only the final four setup packets and the live packet
+            // into the deliberately blocked speaker. Check every timestamp.
+            if (packets>=BATCH-4) assert(rtcSendMessage(track,data,size)>=0);
             ++packets;
         });
     });
@@ -205,7 +208,7 @@ static void stalled_speaker(const char *path)
 }
 
 struct BlockedCall {
-    int socket, sink;
+    int socket, sink, control;
     size_t padding;
     int16_t audio[5*960*2]{};
     size_t bytes = 0;
@@ -215,17 +218,33 @@ static void *resume_call(void *arg)
 {
     auto &test = *static_cast<BlockedCall *>(arg);
     char status[3];
+    assert(read(test.socket,status,1)==1 && status[0]=='P');
+    static int16_t audio[BATCH*FRAME]{};
+    for (int i=0;i<BATCH*FRAME;i++)
+        if (i/FRAME!=BATCH-4) audio[i] = i%32<16 ? 3000 : -3000;
+    // A half sample can straddle the local-encode/ready boundary.
+    size_t left = sizeof(audio)-1;
+    auto p = reinterpret_cast<const char *>(audio);
+    while (left) {
+        ssize_t n = write(test.socket,p,left);
+        assert(n>0);
+        p += n;
+        left -= n;
+    }
     assert(read(test.socket,status,1)==1 && status[0]=='R');
-    int16_t audio[4*FRAME]{};
-    // Simulate a ready-time backlog. Every frame must arrive, including
-    // silence, with consecutive timestamps and no extra live-clock waits.
-    for (int i=FRAME;i<4*FRAME;i++) audio[i] = i%32<16 ? 3000 : -3000;
-    assert(write(test.socket,audio,sizeof(audio))==(ssize_t)sizeof(audio));
+    poll(nullptr,0,220);
+    assert(!packets); // The parent has not released the buffered speech.
+    Grant grant{'G', BATCH};
+    assert(send(test.control,&grant,sizeof(grant),0)==(ssize_t)sizeof(grant));
+    // Let the prepared queue empty before the final byte arrives.
+    for (int i=0;i<200 && packets<BATCH-1;++i) poll(nullptr,0,5);
+    assert(packets==BATCH-1);
+    assert(write(test.socket,p,1)==1);
     // The SRTP track can carry the entire batch before the event channel
     // has opened. Wait on the test driver, never in the peer's callback.
-    for (int i=0;i<400 && (packets<4 || remote<0 || !rtcIsOpen(remote));++i)
+    for (int i=0;i<400 && (packets<BATCH || remote<0 || !rtcIsOpen(remote));++i)
         poll(nullptr,0,5);
-    assert(packets==4 && remote>=0 && rtcIsOpen(remote));
+    assert(packets==BATCH && remote>=0 && rtcIsOpen(remote));
     emit("{\"type\":\"session.started\"}");
     emit("{\"type\":\"session.resumed\"}");
     emit(R"({"type":"session.input_transcript.delta","delta":"red","start_ms":0,"end_ms":80})");
@@ -235,7 +254,7 @@ static void *resume_call(void *arg)
     emit(R"({"type":"session.output_transcript.delta","delta":"Blue.","start_ms":120,"end_ms":240})",true);
     emit("{\"type\":\"session.paused\"}",true);
     assert(recv(test.socket,status,2,MSG_WAITALL)==2 && !memcmp(status,"UA",2));
-    // The peer paused on packet four. Hold the FIFO past the normal 300 ms
+    // The peer paused after the burst. Hold the FIFO past the normal 300 ms
     // standby grace period, then speak again before the speaker can drain.
     poll(nullptr,0,550);
     emit("{\"type\":\"session.resumed\"}");
@@ -243,8 +262,8 @@ static void *resume_call(void *arg)
     assert(read(test.socket,status,1)==1 && status[0]=='U');
     int16_t next[FRAME]{};
     assert(write(test.socket,next,sizeof(next))==(ssize_t)sizeof(next));
-    for (int i=0;i<150 && packets<5;++i) poll(nullptr,0,5);
-    assert(packets==5);
+    for (int i=0;i<150 && packets<BATCH+1;++i) poll(nullptr,0,5);
+    assert(packets==BATCH+1);
 
     while (test.padding) {
         char data[4096];
@@ -278,7 +297,7 @@ int main(int argc,char **argv)
     char fifo[LE_LIVE_AUDIO_OUT_PATH_MAX];
     assert(snprintf(fifo,sizeof(fifo),"%s.call",argv[1])<(int)sizeof(fifo));
     assert(!mkfifo(fifo,0600));
-    BlockedCall test{pair[1],open(fifo,O_RDWR|O_NONBLOCK),0};
+    BlockedCall test{pair[1],open(fifo,O_RDWR|O_NONBLOCK),-1,0};
     assert(test.sink>=0);
     // Use the POSIX minimum PIPE_BUF so every padding write is atomic.
     char padding[512]{};
@@ -292,33 +311,41 @@ int main(int argc,char **argv)
     int capacity = 65536;
     assert(!setsockopt(reports[1],SOL_SOCKET,SO_RCVBUF,&capacity,sizeof(capacity)));
     call.reports = reports[0];
+    call.prepare = true;
+    test.control = reports[1];
     pthread_t sender;
     assert(!pthread_create(&sender,nullptr,resume_call,&test));
     assert(call.run(fifo,nullptr));
     assert(!pthread_join(sender,nullptr));
     char status;
     assert(read(pair[1],&status,1)==1 && status=='I');
-    assert(packets==5 && call.state.started && call.state.resumed && call.state.paused);
+    assert(packets==BATCH+1 && call.state.started && call.state.resumed && call.state.paused);
     assert(call.bus.stalls>0 && !call.bus.write_errors);
     const char *expected[] = {"red"," red","Blue."};
     int fragments = 0;
     Media report;
     for (;;) {
-        Delta delta;
-        ssize_t n = recv(reports[1],&delta,sizeof(delta),MSG_DONTWAIT);
+        unsigned char packet[sizeof(Delta)+1];
+        ssize_t n = recv(reports[1],packet,sizeof(packet),MSG_DONTWAIT);
         if (n<0) break;
         if (n==(ssize_t)sizeof(report)) {
-            memcpy(&report,&delta,sizeof(report));
+            memcpy(&report,packet,sizeof(report));
             continue;
         }
+        Delta delta;
         assert(n==(ssize_t)sizeof(delta) && fragments<3);
+        memcpy(&delta,packet,sizeof(delta));
         assert(delta.role==(fragments==2 ? 'A' : 'U'));
         assert(!strcmp(delta.text,expected[fragments++]));
         assert(delta.start_ms>=0 && delta.start_ms<delta.end_ms);
     }
     assert(fragments==3 && report.tag=='M' && report.dropped==1);
-    assert(report.sent==5 && report.received==5 && !report.lost);
-    assert(report.batch_ms==80 && report.track_ms>=0 && report.events_ms>=0);
+    assert(report.sent==BATCH+1 && report.received==5 && !report.lost);
+    fprintf(stderr,"startup: %u ms prepared, %u ms delivered, %u ms from track open (including grant wait)\n",
+            report.prepared_ms,report.batch_ms,report.batch_send_ms);
+    assert(report.batch_ms==BATCH*20 && report.track_ms>=0 && report.events_ms>=0);
+    assert(call.encoded>0 && call.encoded==call.released);
+    assert(report.prepared_ms<=BATCH*20 && report.ice_ms>=0);
     assert(report.offer_ms>=0 && report.exchange_ms>=0 && report.first_packet_ms>=report.track_ms);
     assert(report.mic_peak==3000 && report.mic_rms>0 && report.stalls);
     assert(report.first_packet_ms>=0 && report.first_play_ms>report.first_packet_ms);

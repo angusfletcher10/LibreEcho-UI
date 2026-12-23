@@ -149,6 +149,18 @@ class Uplink {
     pid_t pid = -1;
     int64_t next = 0, blocked_since = 0;
     size_t sent_bytes = 0;
+    size_t writable_frames() const {
+        if (!next) return 0;
+        size_t frames = (count<CAP-head ? count : CAP-head)/live::FRAME;
+        if (info.ready<0) {
+            // The worker stops reading at its preparation limit. Leave
+            // further speech here until R instead of filling the socket
+            // and treating a valid handshake as a stalled transport.
+            size_t left = live::PREPARE_LIMIT-(size_t)info.sent/20;
+            if (frames>left) frames = left;
+        }
+        return frames;
+    }
 public:
     Conversation info;
     int socket_fd() const { return fd; }
@@ -159,9 +171,10 @@ public:
             unsigned char packet[sizeof(live::Delta)+1];
             ssize_t n = recv(reports,packet,sizeof(packet),MSG_DONTWAIT);
             if (n<=0) break;
-            if (n==(ssize_t)sizeof(live::Media)) {
+            // The previous R-only worker sent the same fixed prefix.
+            if (n==(ssize_t)sizeof(live::Media) || n==(ssize_t)offsetof(live::Media,prepared_ms)) {
                 live::Media m;
-                memcpy(&m,packet,sizeof(m));
+                memcpy(&m,packet,(size_t)n);
                 if (m.tag!='M') continue;
                 info.media = m;
                 info.measured = true;
@@ -226,9 +239,13 @@ public:
                 char app[] = LE_AGENT_RTC;
                 char *argv[] = {app,const_cast<char *>(curl_path),nullptr};
                 char extra[] = "LE_AGENT_REPORTS=3";
-                char *env[3]{};
+                char prepare[] = "LE_AGENT_PREPARE=1";
+                char *env[4]{};
                 int count = 0;
-                if (diagnostic) env[count++] = extra;
+                if (diagnostic) {
+                    env[count++] = extra;
+                    env[count++] = prepare;
+                }
                 if (bundle) env[count] = ca;
                 execve(app,argv,env);
                 _exit(127);
@@ -259,38 +276,54 @@ public:
     bool push(const int16_t *pcm)
     {
         if (!queue) return true;
-        if (CAP-count<LISTENER_HOP) return false;
+        size_t prepared = info.ready<0 ? (size_t)info.sent*16 : 0;
+        if (prepared+count+LISTENER_HOP>CAP) return false;
         for (int i=0;i<LISTENER_HOP;++i) queue[(head+count++)%CAP] = pcm[i];
         return true;
     }
 
-    const char *tick(int64_t now, int64_t started)
+    const char *tick(int64_t now, int64_t started, short worker_events)
     {
         if (fd<0) return nullptr;
+        if (info.ready<0 && now-started>=live::START_MS) return "connect-timeout";
         collect((int)(now-started));
-        char status;
-        ssize_t n = recv(fd,&status,1,0);
-        if (n==0 || (n<0 && errno!=EINTR && errno!=EAGAIN && errno!=EWOULDBLOCK))
-            return "transport-ended";
-        if (n==1) {
+        // Use one poll snapshot for all three sockets. Reading a new R
+        // during a capture-only pass could overtake a pending Action stop.
+        if (worker_events) {
+            char status;
+            ssize_t n = recv(fd,&status,1,0);
+            if (n<0 && (errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK)) return nullptr;
+            if (n!=1) return "transport-ended";
             if (status=='I') return "standby";
-            if (status=='R' && !next) {
+            if (status=='P' && reports>=0 && !next) {
+                // The answer arrived. Encode locally in parallel with ICE
+                // and DTLS, keeping the original setup deadline in force.
+                next = now;
+            } else if (status=='R' && info.ready<0) {
+                // A preparing worker requires a second, explicit go-ahead.
+                // Older workers just send R and wait for their first PCM.
+                if (next) {
+                    live::Grant grant{'G',(uint32_t)(info.sent/20+count/live::FRAME)};
+                    if (send(reports,&grant,sizeof(grant),MSG_DONTWAIT)!=(ssize_t)sizeof(grant))
+                        return "transport-error";
+                }
                 next = now;
                 info.ready = (int)(now-started);
                 info.state = "connected";
-            } else if (next && (status=='U' || status=='A')) {
+            } else if (info.ready>=0 && (status=='U' || status=='A')) {
                 info.speaker((int)(now-started),status);
             } else return "transport-error";
         }
-        if (!next) return now-started>=live::START_MS ? "connect-timeout" : nullptr;
-        if (count>=live::FRAME && (now>=next || (!blocked_since && count>=2*live::FRAME))) {
+        size_t frames = writable_frames();
+        if (frames && (now>=next || (!blocked_since && count>=2*live::FRAME))) {
             constexpr size_t bytes = live::FRAME*sizeof(int16_t);
             static_assert(CAP%live::FRAME==0);
             // A single nonblocking write normally hands off the entire
             // pre-roll and setup queue. Never cross the ring boundary or
             // end a batch with part of a frame. A short write resumes at
             // the exact byte on the next event loop pass.
-            size_t frames = (count<CAP-head ? count : CAP-head)/live::FRAME;
+            // Finish a split frame before appending any newer one.
+            if (sent_bytes) frames = 1;
             const auto *frame = reinterpret_cast<const char *>(queue+head);
             ssize_t written = send(fd,frame+sent_bytes,frames*bytes-sent_bytes,0);
             const int error = written<0 ? errno : 0;
@@ -322,7 +355,7 @@ public:
         return nullptr;
     }
     int timeout() const {
-        if (!next || count<live::FRAME) return 100;
+        if (!writable_frames()) return 100;
         int64_t delay = next-ring_now();
         return delay>0 ? (int)delay : 0;
     }
@@ -340,7 +373,7 @@ public:
     int worker() const { return uplink.socket_fd(); }
     int timeout() const { return uplink.timeout(); }
     int wake(const char *line);
-    void poll_audio(short events);
+    void poll_audio(short events, short worker_events);
     void finish(const char *reason);
 
 private:
@@ -497,7 +530,7 @@ int Session::audio()
     return 0;
 }
 
-void Session::poll_audio(short events)
+void Session::poll_audio(short events, short worker_events)
 {
     if (fd<0) return;
     int64_t now = ring_now();
@@ -507,7 +540,7 @@ void Session::poll_audio(short events)
     else if (now-started>=LIMIT_MS) finish("timeout");
     else if ((events&POLLIN) && audio()) finish("capture-ended");
     if (fd>=0) {
-        if (auto reason = uplink.tick(now,started)) finish(reason);
+        if (auto reason = uplink.tick(now,started,worker_events)) finish(reason);
         else uplink.publish(now-started);
     }
 }
@@ -527,13 +560,13 @@ int le_agent_conversation(char *out, size_t size)
             "\"skipped_ms\":%u,\"stalls\":%u,\"primed_ms\":%u,\"fifo_ms\":%u,"
             "\"fifo_empty\":%u,\"low_ms\":%u,\"longest_gap_ms\":%u,"
             "\"offer_ms\":%d,\"exchange_ms\":%d,\"track_ms\":%d,\"events_ms\":%d,"
-            "\"batch_ms\":%u,\"batch_send_ms\":%u,"
+            "\"batch_ms\":%u,\"batch_send_ms\":%u,\"prepared_ms\":%u,\"ice_ms\":%d,"
             "\"mic_peak\":%u,\"mic_rms\":%u,"
             "\"limited\":%u,\"first_packet_ms\":%d,\"first_play_ms\":%d}",
             m.sent,m.received,m.lost,m.late,m.reordered,m.concealed_ms,m.jitter_ms,
             m.queued_ms,m.peak_ms,m.skipped_ms,m.stalls,m.primed_ms,m.fifo_ms,
             m.fifo_empty,m.low_ms,m.longest_gap_ms,m.offer_ms,m.exchange_ms,m.track_ms,m.events_ms,
-            m.batch_ms,m.batch_send_ms,m.mic_peak,m.mic_rms,
+            m.batch_ms,m.batch_send_ms,m.prepared_ms,m.ice_ms,m.mic_peak,m.mic_rms,
             m.limited,m.first_packet_ms,m.first_play_ms);
         if (used<=0 || (size_t)used>=sizeof(media)) return -1;
     }
@@ -603,10 +636,15 @@ void le_agent_session(int events, const char *tracking, const char *led,
         pollfd fds[] = {{events,POLLIN,0},{session.stream(),POLLIN,0},
                         {session.worker(),POLLIN,0}};
         int rc = poll(fds,3,session.timeout());
+        if (!le_voice_session_running(pipeline)) break;
         if (rc<0 && errno==EINTR) continue;
         if (rc<0 || (fds[0].revents & (POLLHUP|POLLERR|POLLNVAL))) return;
-        session.poll_audio(fds[1].revents);
-        if (!(fds[0].revents&POLLIN)) continue;
+        // A queued Action stop wins over a ready worker. Re-poll after
+        // processing wake events, since they can replace the capture fd.
+        if (!(fds[0].revents&POLLIN)) {
+            session.poll_audio(fds[1].revents,fds[2].revents);
+            continue;
+        }
         ssize_t n = recv(events,line+used,sizeof(line)-used,0);
         if (n<0 && (errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK)) continue;
         if (n<=0 || memchr(line+used,0,n)) return;

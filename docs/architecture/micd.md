@@ -411,11 +411,22 @@ The capture queue holds at most six seconds including history. If setup
 exceeds this limit the agent discards the call. After setup it sends
 20 ms Opus frames at a target 48 kbit/s, including silence, with 960 RTP
 ticks per packet. The parent polls the worker socket alongside microphone
-and wake events. Once the encrypted audio track opens, the parent hands
-off every complete buffered frame in one nonblocking batch where possible.
-The worker encodes immediately and services incoming packets and events
-between outgoing frames. It preserves the original sample clock and keeps
-partial frames for the next capture hop. The event channel may open later.
+and wake events. Once the HTTPS answer arrives, a worker supporting local
+preparation sends `P`. The parent hands off all complete buffered frames
+in one nonblocking batch where possible. During ICE and DTLS the worker
+can encode up to 128 packets (2.56 s) without transmitting anything.
+It leaves excess speech in the bounded PCM path, and the six-second
+startup limit still includes the audio being prepared.
+
+Once the encrypted audio track opens the worker signals `R`. The parent
+checks Action and capture hangup first. If the call is still active it
+releases prepared speech with a `G` datagram containing the number
+of complete frames captured so far. This travels in the reverse direction
+on the private reporting socket. Without that socket or with an older
+worker, PCM handoff waits for `R`. The worker drains the prepared
+packets in order and services incoming media and events between outgoing
+frames. It preserves the original sample clock and keeps partial frames
+for the next capture hop. The event channel may open later.
 Steady-state sending follows capture. The parent retries
 partial or temporarily blocked sends for up to 500 ms per frame while
 continuing to handle mute and Action.
@@ -467,12 +478,16 @@ The file has no words, audio, credentials or remote IDs. Worker telemetry
 is sampled every 250 ms and may lag an abrupt stop by one sample interval.
 
 Worker timers start at the media process. `offer_ms` and `exchange_ms` are
-durations for local preparation and HTTPS respectively. `track_ms` and
-`events_ms` mark when the media track and event channel opened. The
-parent's `ready_ms` includes worker launch. `batch_ms` reports the audio
-sent before the worker first ran out of whole buffered frames.
-`batch_send_ms` is the elapsed time to send that audio. The longest
-observed pause between incoming packets is `longest_gap_ms`.
+durations for local preparation and HTTPS respectively. `ice_ms` marks
+the first ICE connection. `track_ms` and `events_ms` mark when the
+media track and event channel opened. The parent's `ready_ms` includes
+worker launch. `prepared_ms` counts audio already encoded at track open.
+`batch_ms` reports the duration of the whole frames buffered when the
+parent released the call, including any still queued in the parent.
+`batch_send_ms` measures the handoff to the local WebRTC library from
+track open, including the wait for the parent. It cannot confirm remote
+delivery. The longest observed pause between incoming packets is
+`longest_gap_ms`.
 
 `conversation_transcript` reads a separate RAM-only store for four calls,
 each limited to 1536 fragments or 60 KiB of encoded rows. Request

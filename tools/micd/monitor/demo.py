@@ -102,8 +102,8 @@ def generate(cancelled):
             events = [[row[3], row[0]] for i, row in enumerate(rows)
                       if not i or rows[i-1][0]!=row[0]]
             media = dict(sent=max(0, ms//20), received=max(0, (ms-900)//20), jitter_ms=4,
-                         offer_ms=40, exchange_ms=520, track_ms=850, events_ms=930,
-                         batch_ms=1200, batch_send_ms=89, first_packet_ms=870,
+                         offer_ms=40, exchange_ms=520, ice_ms=670, track_ms=850, events_ms=930,
+                         prepared_ms=1180, batch_ms=1200, batch_send_ms=9, first_packet_ms=870,
                          first_play_ms=2270 if ms>=2270 else -1, longest_gap_ms=47,
                          lost=0, late=0, reordered=2, concealed_ms=0, stalls=0,
                          fifo_empty=0, low_ms=74, fifo_ms=129, skipped_ms=0, peak_ms=40,

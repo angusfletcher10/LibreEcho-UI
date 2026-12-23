@@ -53,8 +53,11 @@ that call. Audio outside this tab’s rolling history has a disabled time.
 Headphones prevent the Mac from playing the test back to the Dot.
 
 **Audio & connection details** separates local offer preparation, HTTPS,
-track open and data channel open. The initial batch shows how much audio
-was ready and how quickly it went out. Compare incoming loss, jitter
+ICE, track open and data channel open. **Encoded before open** counts
+audio the worker prepared while connecting. **Initial audio** gives
+the duration of the first batch. **Batch handoff** is how long it took
+to pass that audio to WebRTC after the track opened. Only the remote
+peer can confirm delivery. Compare incoming loss, jitter
 and packet gaps with the playback queue, speaker pipe and write retries.
 An empty pipe before a write is a warning. The speaker can still have
 audio in its own buffers. Full-scale samples are counted before encoding.

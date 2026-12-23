@@ -57,10 +57,20 @@ def build(root):
 #include <sys/socket.h>
 #include <errno.h>
 #include <assert.h>
+#include <fcntl.h>
 #include <string.h>
+#include <unistd.h>
 static inline ssize_t test_send(int fd, const void *p, size_t n, int flags) {
     static int step;
+    static int granted;
     static char frame[640];
+    if (n==8 && !memcmp(p,"G",1)) granted = 1;
+    if (n>=5*sizeof(frame)) {
+        int done = open(granted ? LE_AGENT_RTC ".drained" : LE_AGENT_RTC ".batched",
+                        O_CREAT | O_WRONLY, 0600);
+        assert(done>=0);
+        close(done);
+    }
     if (!step && n == sizeof(frame)) {
         memcpy(frame,p,n);
         ++step;
@@ -72,6 +82,9 @@ static inline ssize_t test_send(int fd, const void *p, size_t n, int flags) {
             errno = step == 2 ? EAGAIN : EINTR;
             return -1;
         }
+        int done = open(LE_AGENT_RTC ".retried", O_CREAT | O_WRONLY, 0600);
+        assert(done>=0);
+        close(done);
     }
     return send(fd,p,n,flags);
 }
@@ -139,7 +152,9 @@ def check_call_display(agent, wake, led, display, muted):
         return call(wake.parent/'agent', 'conversation')
     wait_for(lambda: snapshot_call()['changes'] == 2)
     current = snapshot_call()
-    assert current['state'] == 'connected' and current['ready_ms'] >= 100
+    assert current['state'] == 'connected' and current['ready_ms'] >= 2000
+    assert current['sent_ms'] >= 3000 and current['peak_ms'] >= 440
+    assert (root/'rtc.batched').exists() and (root/'rtc.drained').exists()
     assert current['peak_ms'] > 0 and current['sent_ms'] >= 20
     assert [s for _, s in current['speakers']] == ['U', 'A']
     assert current['azimuth_deg'] >= 0
@@ -167,6 +182,9 @@ def check_call_display(agent, wake, led, display, muted):
                      **(key | dict(cursor=0) | change)) as reply:
             assert not json.loads(reply.readline())['ok']
     assert not select.select([led], [], [], 0)[0], 'cyan pattern obscures the call'
+    # Don't carry the injected retry across a cancelled session. Prove
+    # that this worker actually observed the short-write branch.
+    wait_for((root/'rtc.retried').exists)
     assert call(wake, 'listen')['listening']
     expect(agent, 'idle reason=button')
     stopped(first)
@@ -177,6 +195,31 @@ def check_call_display(agent, wake, led, display, muted):
     assert 'private text' not in first_record and 'deltas' not in first_record
     assert page(0)['deltas'][0] == rows[0]
     assert json.loads(first_record) == snapshot_call()
+    # Queue an Action stop and R in the same poll cycle. The worker has
+    # encoded pre-roll locally but must not get permission to transmit.
+    race = root/'race'
+    race.touch()
+    assert call(wake, 'listen')['listening']
+    expect(agent, 'connecting')
+    expect(agent, 'active')
+    preparing = worker()
+    in_setup = snapshot_call()
+    assert in_setup['ready_ms'] == -1 and in_setup['sent_ms'] >= 100
+    assert in_setup['state'] == 'connecting'
+    os.kill(agent.pid, signal.SIGSTOP)
+    try:
+        wait_for(lambda: os.waitpid(agent.pid, os.WNOHANG | os.WUNTRACED)[0] == agent.pid)
+        # Both bytes will be pending when the parent is scheduled again.
+        assert call(wake, 'listen')['listening']
+        race.unlink()
+        wait_for((root/'ready').exists)
+    finally:
+        os.kill(agent.pid, signal.SIGCONT)
+    expect(agent, 'idle reason=button')
+    stopped(preparing)
+    assert snapshot_call()['ready_ms'] == -1
+    wait_for(lambda: json.loads(history.read_text().splitlines()[0])['started_ms']
+             == in_setup['started_ms'])
     # Seed older rows to exercise the on-device bound on the next close.
     history.write_text(first_record*20)
     snapshot(lambda count, call: count >= 0 and call == 0)
@@ -325,28 +368,55 @@ if __name__ == '__main__':
             (root/'key').touch(mode=0o600)
             transport = root/'rtc'
             transport.write_text(f"""#!{sys.executable}
-import os, socket, struct, sys, time
+import os, select, socket, struct, sys, time
 from pathlib import Path
 root = Path(__file__).parent
 assert sys.argv[1:] == [str(root/'test-curl')]
 assert os.getpgrp() == os.getpid()
 sock = socket.socket(fileno=0)
 sock.settimeout(2)
-time.sleep(.12)
-sock.sendall(b'R')
-# At least 100 ms of pre-roll is already available when the peer opens.
-# A single read must see the contiguous batch, including the first word.
-audio = sock.recv(5*640)
-assert len(audio)==5*640 and any(audio[:640])
 reports = socket.socket(fileno=int(os.environ['LE_AGENT_REPORTS']))
 reports.settimeout(1)
+assert os.environ['LE_AGENT_PREPARE']=='1'
+time.sleep(.12)
+race = root/'race'
+legacy = (root/'ready').exists()
+sock.sendall(b'R' if legacy else b'P')
+# At least 100 ms of pre-roll is already available when the peer opens.
+# A stream may split a single send across reads. The send shim checks
+# for batching separately on both sides of the release gate.
+def read_frames(count):
+    audio=bytearray()
+    while len(audio)<count*640:
+        block=sock.recv(count*640-len(audio))
+        assert block
+        audio.extend(block)
+    return audio
+assert any(read_frames(5)[:640])
+(root/'started').write_text(str(os.getpid()))
+(root/'started').rename(root/'streaming')
+if race.exists():
+    until=time.monotonic()+3
+    while race.exists() and time.monotonic()<until:
+        time.sleep(.005)
+    sock.sendall(b'R')
+    (root/'ready').touch()
+    assert not reports.recv(9)
+    sys.exit(1)
+if not legacy:
+    # Simulate a slow handshake. Once all 128 encoder slots are in use,
+    # leave new audio with the parent past the normal stall timeout.
+    read_frames(128-5)
+    assert not select.select([sock],[],[],.68)[0]
+    sock.sendall(b'R')
+    grant,frames=struct.unpack('=II',reports.recv(9))
+    assert grant==ord('G') and 150<=frames<=300
+    read_frames(frames-128)
 for i, text in enumerate([' private text\\n💬', ' red', ' red']+['"'*900]*4):
     packet = struct.pack('<IIii1008s', ord('U' if i<3 else 'A'), 1,
                          25*i, 25*(i+1), text.encode())
     assert reports.send(packet)==len(packet)
 sock.sendall(b'UA')
-(root/'started').write_text(str(os.getpid()))
-(root/'started').rename(root/'streaming')
 while sock.recv(640):
     pass
 """)

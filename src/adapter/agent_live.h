@@ -14,10 +14,16 @@ namespace live {
 constexpr size_t SDP_SIZE = 16384;
 constexpr int FRAME = 320; // 20 ms at the capture rate
 constexpr int START_MS = 6000;
+constexpr unsigned PREPARE_LIMIT = 128; // 2.56 s of locally encoded Opus
 
-// A private Unix datagram socket carries optional, lossy reports. Its
-// backpressure cannot interfere with PCM or the worker's lifecycle bytes.
+// The worker sends optional, lossy reports here. In the reverse direction
+// the parent releases locally prepared speech once the track opens, with
+// the exact backlog. A full report queue cannot block that direction.
 constexpr int REPORT_FD = 3;
+struct Grant {
+    uint32_t tag, frames;
+};
+static_assert(sizeof(Grant)==8);
 struct Delta {
     uint32_t role = 0; // U or A
     uint32_t dropped = 0;
@@ -37,6 +43,8 @@ struct Media {
     int32_t offer_ms = -1, exchange_ms = -1, track_ms = -1, events_ms = -1;
     uint32_t batch_ms = 0, batch_send_ms = 0, longest_gap_ms = 0;
     uint32_t fifo_empty = 0, low_ms = 0;
+    uint32_t prepared_ms = 0;
+    int32_t ice_ms = -1;
 };
 static_assert(sizeof(Media)<sizeof(Delta));
 

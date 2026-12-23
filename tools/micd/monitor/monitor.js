@@ -497,8 +497,9 @@ function showMedia(c,frame) {
   if (!$('mediaDetails').open) return;
   const values=[
     ['Prepare offer',displayMs(m.offer_ms)],['HTTPS exchange',displayMs(m.exchange_ms)],
-    ['Audio track',displayMs(m.track_ms)],['Event channel',displayMs(m.events_ms)],
-    ['Initial audio',displayMs(m.batch_ms)],['Batch send',displayMs(m.batch_send_ms)],
+    ['ICE connected',displayMs(m.ice_ms)],['Audio track',displayMs(m.track_ms)],
+    ['Event channel',displayMs(m.events_ms)],['Encoded before open',displayMs(m.prepared_ms)],
+    ['Initial audio',displayMs(m.batch_ms)],['Batch handoff',displayMs(m.batch_send_ms)],
     ['Sent / received',m.sent+' / '+m.received],['Lost / late',m.lost+' / '+m.late],
     ['Reordered',m.reordered],['Concealed',displayMs(m.concealed_ms)],
     ['Jitter',displayMs(m.jitter_ms)],['Longest gap',displayMs(m.longest_gap_ms)],

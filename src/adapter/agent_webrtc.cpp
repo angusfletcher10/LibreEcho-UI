@@ -203,6 +203,17 @@ struct Call {
     uint32_t previous_ssrc = 0;
     int64_t switched = -1;
     int reports = -1;
+    // Prepare at most 2.56 s locally during ICE and DTLS. Longer waits
+    // leave the rest in the normal bounded PCM path. No RTP timestamps
+    // advance until the parent still wants this call at track open.
+    struct Encoded {
+        int bytes;
+        unsigned char data[1275];
+    };
+    Encoded prepared[PREPARE_LIMIT]{};
+    unsigned encoded = 0, released = 0, backlog = 0;
+    bool prepare = false;
+    std::atomic<int32_t> ice{-1};
     Media media;
     int64_t origin = 0, next_report = 0, arrival = 0;
     uint32_t stamp = 0;
@@ -212,7 +223,8 @@ struct Call {
     bool connect_peer(const char *curl_path);
     void report(int64_t now, bool final = false);
     bool control();
-    bool transmit();
+    bool encode(bool hold);
+    bool transmit(const Encoded &packet);
     bool receive(const unsigned char *p, int size, int64_t now);
     bool release(int64_t now);
     bool finished(int64_t now);
@@ -230,7 +242,13 @@ bool Call::connect_peer(const char *curl_path)
     pc = rtcCreatePeerConnection(&config);
     if (pc<0) return false;
     rtcSetUserPointer(pc,this);
-    if (rtcSetGatheringStateChangeCallback(pc,[](int,rtcGatheringState s,void *) {
+    if (rtcSetIceStateChangeCallback(pc,[](int,rtcIceState s,void *opaque) {
+            if (s!=RTC_ICE_CONNECTED && s!=RTC_ICE_COMPLETED) return;
+            auto &call = *static_cast<Call *>(opaque);
+            int32_t initial = -1;
+            call.ice.compare_exchange_strong(initial,(int32_t)(ring_now()-call.origin));
+        })<0 ||
+        rtcSetGatheringStateChangeCallback(pc,[](int,rtcGatheringState s,void *) {
             if (s==RTC_GATHERING_COMPLETE) gathered = true;
         })<0 ||
         rtcSetStateChangeCallback(pc,[](int,rtcState s,void *) {
@@ -307,11 +325,13 @@ void Call::report(int64_t now, bool final)
     if (reports<0 || (!final && now<next_report)) return;
     next_report = now+250;
     output.snapshot(media,origin);
-    if (media.sent) media.mic_rms = (uint32_t)sqrt((double)mic_energy/(media.sent*FRAME));
+    media.ice_ms = ice.load();
+    uint32_t captured = media.sent+(encoded-released);
+    if (captured) media.mic_rms = (uint32_t)sqrt((double)mic_energy/(captured*FRAME));
     (void)send(reports,&media,sizeof(media),MSG_DONTWAIT);
 }
 
-bool Call::transmit()
+bool Call::encode(bool hold)
 {
     ssize_t n = recv(0,reinterpret_cast<char *>(mic)+used,sizeof(mic)-used,0);
     if (n<0 && errno==EINTR) return true;
@@ -325,18 +345,27 @@ bool Call::transmit()
         if (level>media.mic_peak) media.mic_peak = level;
         if (level>=32767) ++media.limited;
     }
-    unsigned char packet[1275];
-    int bytes = opus_encode(encoder,mic,FRAME,packet,sizeof(packet));
-    if (bytes<=0 || rtcSetTrackRtpTimestamp(track,timestamp)<0 ||
-        rtcSendMessage(track,reinterpret_cast<char *>(packet),bytes)<0) return false;
+    Encoded live_packet;
+    Encoded &packet = hold ? prepared[encoded] : live_packet;
+    packet.bytes = opus_encode(encoder,mic,FRAME,packet.data,sizeof(packet.data));
+    if (packet.bytes<=0) return false;
+    if (!hold) return transmit(packet);
+    ++encoded;
+    return true;
+}
+
+bool Call::transmit(const Encoded &packet)
+{
+    if (rtcSetTrackRtpTimestamp(track,timestamp)<0 ||
+        rtcSendMessage(track,reinterpret_cast<const char *>(packet.data),packet.bytes)<0)
+        return false;
     timestamp += CLOCK_RATE/50;
     ++media.sent;
-    if (!media.batch_ms) {
-        int remaining = 0;
-        if (ioctl(0,FIONREAD,&remaining) || remaining<(int)sizeof(mic)) {
-            media.batch_ms = media.sent*20;
-            media.batch_send_ms = (uint32_t)(ring_now()-ready_at);
-        }
+    // A temporarily empty PCM socket doesn't mean the parent's backlog
+    // is empty. Count through the last frame captured before the grant.
+    if (backlog && media.sent==backlog) {
+        media.batch_ms = media.sent*20;
+        media.batch_send_ms = (uint32_t)(ring_now()-ready_at);
     }
     return true;
 }
@@ -503,6 +532,8 @@ bool Call::finished(int64_t now)
 bool Call::stream()
 {
     bool ready = false;
+    bool allowed = !prepare;
+    if (prepare && (reports<0 || send(0,"P",1,0)!=1)) return false;
     while (!failed && !rtcIsClosed(channel) && !rtcIsClosed(track)) {
         if (!control()) return false;
         report(ring_now());
@@ -513,6 +544,7 @@ bool Call::stream()
         if (!ready && rtcIsOpen(track)) {
             ready_at = ring_now();
             media.track_ms = (int32_t)(ready_at-origin);
+            media.prepared_ms = encoded*20;
             if (send(0,"R",1,0)!=1) return false;
             ready = true;
             state.first_deadline = ring_now()+20000;
@@ -523,13 +555,30 @@ bool Call::stream()
             // queued audio or is blocked in a write to the speaker FIFO.
             if (finished(ring_now())) return true;
         }
-        // POLLIN returns immediately throughout a batch. Still service
-        // control and downlink between every 20 ms Opus packet.
-        pollfd input{0,(short)(ready ? POLLIN : 0),0};
-        int rc = poll(&input,1,5);
+        // Never send a prepared frame on track-open alone. A simultaneous
+        // mute, Action stop or wake disconnect must be able to cancel it.
+        bool send_now = ready && allowed;
+        bool draining = send_now && released<encoded;
+        bool read_pcm = !draining && (send_now || (prepare && encoded<PREPARE_LIMIT));
+        pollfd input[] = {{0,(short)(read_pcm ? POLLIN : 0),0},
+                          {ready && !allowed ? reports : -1,POLLIN,0}};
+        int rc = poll(input,2,draining ? 0 : 5);
         if (rc<0 && errno==EINTR) continue;
-        if (rc<0 || (input.revents&(POLLHUP|POLLERR|POLLNVAL))) return false;
-        if ((input.revents&POLLIN) && !transmit()) return false;
+        if (rc<0 || ((input[0].revents|input[1].revents)&(POLLHUP|POLLERR|POLLNVAL))) return false;
+        if (input[1].revents&POLLIN) {
+            unsigned char data[sizeof(Grant)+1];
+            if (recv(reports,data,sizeof(data),MSG_DONTWAIT)!=(ssize_t)sizeof(Grant)) return false;
+            Grant grant;
+            memcpy(&grant,data,sizeof(grant));
+            if (grant.tag!='G' || grant.frames>START_MS/20 || grant.frames<encoded) return false;
+            backlog = grant.frames;
+            allowed = true;
+            continue;
+        }
+        // Service control and downlink between packets even in a burst.
+        if (draining) {
+            if (!transmit(prepared[released++])) return false;
+        } else if ((input[0].revents&POLLIN) && !encode(!send_now)) return false;
     }
     return false;
 }
@@ -545,6 +594,8 @@ int main(int argc, char **argv)
     const char *extra = getenv("LE_AGENT_REPORTS");
     if (extra && !strcmp(extra,"3") && !fcntl(live::REPORT_FD,F_SETFD,FD_CLOEXEC))
         call.reports = live::REPORT_FD;
+    const char *prepare = getenv("LE_AGENT_PREPARE");
+    call.prepare = call.reports>=0 && prepare && !strcmp(prepare,"1");
     bool idle = call.run(nullptr,argv[1]);
     le_live_audio_out_cancel(&call.bus);
     if (call.pc>=0) rtcClosePeerConnection(call.pc);
