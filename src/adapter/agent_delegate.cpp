@@ -7,6 +7,9 @@
 
 namespace live {
 
+// Keep the same two-block window for late speech and job dispatch.
+constexpr int TAIL_MS = 400;
+
 void Conversation::append(const Delta &part)
 {
     if (part.role!='U' && part.role!='A') return;
@@ -162,7 +165,7 @@ void Delegate::created(const char *event, int64_t now)
     strcpy(ids[seen++],id);
     notice(owner,Signal::Delegation,seen);
     if (offset==last_offset || last_user.start_ms>offset ||
-        last_user.end_ms>int64_t(offset)+400) {
+        last_user.end_ms>int64_t(offset)+TAIL_MS) {
         notice(owner,Signal::Rejected,seen);
         return;
     }
@@ -193,8 +196,8 @@ void Delegate::ingest(const char *event, Signal signal, const Delta &part, int64
         // Live timestamps deltas in 200 ms blocks. The final two blocks
         // can straddle the request marker. Allow a contiguous tail while
         // settling, never a later utterance or a change during the job.
-        bool tail = part.start_ms==last_user.end_ms && now-received<=400 &&
-                    part.end_ms<=int64_t(last_offset)+400;
+        bool tail = part.start_ms==last_user.end_ms && now-received<=TAIL_MS &&
+                    part.end_ms<=int64_t(last_offset)+TAIL_MS;
         if (current && ((active && current==job.number) || now-received>2000 ||
                         (part.start_ms>=last_offset && !tail))) stop();
         last_user = part;
@@ -248,7 +251,7 @@ void Delegate::advance(int64_t now)
         if (!job.cancelled && current==job.number && revision==job.revision)
             finish(job.answer[0] ? job.answer : "I couldn't get a reliable answer. Please say so briefly.");
     }
-    if (!current || now-received<280 || now-changed<340) return;
+    if (!current || now-received<TAIL_MS || now-changed<340) return;
     bool waiting = revision==used || last_user.end_ms<=used_until;
     if (waiting && now-received<1200) return;
     if (waiting || now-changed>8000 || now-received>4500) {

@@ -146,7 +146,7 @@ int main(int argc, char **argv)
     call.delegate("item_first",309);
     call.d.advance(420);
     assert(call.saw(Signal::Duplicate)==1 && !call.saw(Signal::ModelStarted));
-    call.d.advance(600);
+    call.d.advance(700);
     for (int i=0;i<400 && access("waiting",F_OK);++i) poll(nullptr,0,4);
     assert(!access("waiting",F_OK));
     // An acknowledgement doesn't invalidate the request. A correction
@@ -178,7 +178,7 @@ int main(int argc, char **argv)
     TestCall reverse;
     reverse.ingest(R"({"type":"session.input_transcript.delta","delta":"complex question","start_ms":50,"end_ms":120})",150);
     reverse.delegate("item_first",300);
-    reverse.d.advance(660);
+    reverse.d.advance(700);
     for (int i=0;i<400 && access("waiting",F_OK);++i) poll(nullptr,0,4);
     assert(!access("waiting",F_OK));
     reverse.ingest(R"({"type":"session.output_transcript.delta","delta":"Checking","start_ms":400,"end_ms":690})",700);
@@ -206,9 +206,11 @@ int main(int argc, char **argv)
     tail.ingest(R"({"type":"session.input_transcript.delta","delta":"how many","start_ms":2800,"end_ms":3000})",2769);
     tail.ingest(R"({"type":"session.input_transcript.delta","delta":" timers","start_ms":3200,"end_ms":3400})",3200);
     tail.delegate("item_edge",3200);
-    tail.ingest(R"({"type":"session.input_transcript.delta","delta":" now","start_ms":3400,"end_ms":3600})",3360);
+    tail.d.advance(3550); // Last words may still arrive before the 400 ms deadline.
+    tail.ingest(R"({"type":"session.input_transcript.delta","delta":" now","start_ms":3400,"end_ms":3600})",3560);
     tail.drain(3940);
-    assert(tail.count==1 && !tail.saw(Signal::Rejected) && tail.saw(Signal::ModelStarted));
+    assert(tail.count==1 && !tail.saw(Signal::Rejected) && tail.saw(Signal::ModelStarted)==1 &&
+           !tail.saw(Signal::Superseded));
     TestCall malformed;
     malformed.ingest(R"({"type":"session.input_transcript.delta","delta":"yes","start_ms":0,"end_ms":100})",100);
     malformed.delegate("item_bad",300);
