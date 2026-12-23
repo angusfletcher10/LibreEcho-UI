@@ -7,6 +7,7 @@ extern "C" {
 }
 #include <opus/opus.h>
 #include <rtc/rtc.h>
+#include <algorithm>
 #include <atomic>
 #include <errno.h>
 #include <fcntl.h>
@@ -55,9 +56,11 @@ struct SpeakerGap {
 
     bool render(int16_t *pcm, int n, bool pad, int depth, unsigned extra) {
         low_since = -1;
-        // Reclaim time only from digital silence after a delayed burst
-        // has restored the normal reserve. Keep quiet speech intact.
-        if (!pad && extra>=(unsigned)n && depth>=WARM_BYTES) {
+        // Other writers (including button cues) can add time to the same
+        // FIFO. Above the normal reserve plus one block, reclaim silence
+        // even without a preceding network gap. Never trim quiet speech.
+        if (!pad && depth>=WARM_BYTES &&
+            (extra>=(unsigned)n || depth-WARM_BYTES>=n*4)) {
             int i = 0;
             while (i<n && pcm[i]>=-1 && pcm[i]<=1) ++i;
             if (i==n) return false;
@@ -77,7 +80,7 @@ struct SpeakerGap {
 // The system FIFO can take over a second to start draining. Its writer
 // must never hold the microphone, event channel or packet receive loop.
 class Playback {
-    static constexpr int BLOCK = OUTPUT_RATE/50, CAP = 16*BLOCK;
+    static constexpr int BLOCK = OUTPUT_RATE/50, LIMIT = 16*BLOCK, CAP = 2*LIMIT;
     SpeakerGap gap;
     int16_t samples[CAP]{};
     int head = 0, count = 0;
@@ -87,6 +90,8 @@ class Playback {
     uint32_t padded = 0, trimmed = 0;
     bool metered = false;
     int64_t first_write = 0;
+    int displaced = 0;
+    int64_t last_write = 0;
     bool closing = false, writing = false, started = false;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
@@ -156,6 +161,8 @@ class Playback {
     void write_loop() {
         warm();
         int16_t pcm[BLOCK];
+        unsigned repair = 0;
+        int previous = -1;
         for (;;) {
             pthread_mutex_lock(&lock);
             writing = false;
@@ -171,25 +178,45 @@ class Playback {
             if (!n) return;
             int prior = -1;
             if (bus->opened) (void)ioctl(bus->fd,FIONREAD,&prior);
-            if (!gap.render(pcm,n,pad,prior,padded-trimmed)) {
+            // A rise between our writes is a lower bound on what a
+            // second writer contributed. Concurrent reads can hide it.
+            int other = previous>=0 && prior>previous ? (prior-previous)/4 : 0;
+            previous = prior;
+            if (!gap.render(pcm,n,pad,metered && first_write ? prior : -1,repair)) {
+                // Total silence removed may exceed total padding. Keep a
+                // separate balance for recovery at the lower watermark.
+                repair = repair>(unsigned)n ? repair-n : 0;
                 pthread_mutex_lock(&lock);
                 trimmed += n;
+                displaced = std::clamp(displaced+other-n,0,LIMIT);
                 pthread_mutex_unlock(&lock);
                 continue;
             }
+            uint64_t before = bus->frames_written;
             int rc = le_live_audio_out_write(bus,pcm,n,OUTPUT_RATE);
-            int bytes = 0;
+            int bytes = -1;
             if (bus->opened) (void)ioctl(bus->fd,FIONREAD,&bytes);
+            int written = (int)(bus->frames_written-before);
+            if (prior>=0 && bytes>prior+4*written) other += (bytes-prior)/4-written;
+            previous = bytes;
             pthread_mutex_lock(&lock);
             stalls = bus->stalls;
-            if (!rc && pad) padded += n;
+            if (!rc && pad) {
+                padded += n;
+                repair += n;
+            }
             if (prior>=0) {
                 uint32_t depth = (uint32_t)prior/(4*CLOCK_RATE/1000);
                 if (depth<low_ms) low_ms = depth;
                 if (!prior) ++fifo_empty;
             }
             if (bytes>=0) fifo_ms = (uint32_t)bytes/(4*CLOCK_RATE/1000);
-            if (!rc && !first_write) first_write = ring_now();
+            if (!rc) {
+                last_write = ring_now();
+                if (!first_write) first_write = last_write;
+                if (metered) displaced = bytes<=WARM_BYTES ? 0 :
+                    std::min(LIMIT,displaced+other);
+            }
             pthread_mutex_unlock(&lock);
             if (rc) {
                 failed = true;
@@ -219,11 +246,17 @@ public:
                 n = BLOCK-count;
             }
         }
-        // Prefer current speech to delayed audio after a speaker stall.
-        if (count+n>CAP) {
-            skipped += count+n-CAP;
-            head = (head+count+n-CAP)%CAP;
-            count = CAP-n;
+        // A moving, shared FIFO can temporarily displace a word. Keep
+        // only that much extra until the next silence. A blocked sink
+        // gets no extra room. Never drop an existing word solely because
+        // the pipe has just recovered and the allowance shrank.
+        int limit = LIMIT;
+        if (displaced && ring_now()-last_write<=100) limit += displaced;
+        limit = std::max(limit,count);
+        if (count+n>limit) {
+            skipped += count+n-limit;
+            head = (head+count+n-limit)%CAP;
+            count = limit-n;
         }
         for (int i=0;i<n;++i) samples[(head+count+i)%CAP] = pcm[i];
         count += n;

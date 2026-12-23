@@ -450,12 +450,17 @@ grace period for the next packet. If needed, the writer adds 10 ms at a
 time with a 2 ms fade at the gap boundaries. This keeps the Dot from shutting
 down the amplifier during a network delay. Once the pipe has recovered
 its 140 ms reserve, the worker can reclaim the added time from decoded
-digital silence only. `padded_ms` and `trimmed_ms` record
-the added and removed durations. This protection requires a FIFO with
+digital silence only. With an extra full block in the FIFO it also removes
+digital silence to recover from competing writes such as button cues.
+`trimmed_ms` may therefore exceed `padded_ms`. This protection requires a FIFO with
 reliable queue depth and room for at least two periods.
 
-If the bus stalls, the worker keeps reading the microphone and retains
-the newest 320 ms of pending playback. `primed_ms` counts redundant
+If the bus stalls, the worker keeps reading the microphone. The normal
+playback queue holds 320 ms. When other writers add bytes to a moving
+pipe, it can temporarily retain up to 320 ms more, limited to the
+observed displacement. It stops growing beyond the usual bound after
+100 ms without progress. A pause allows playback to catch up without
+cutting speech or changing pitch. `primed_ms` counts redundant
 startup silence. `skipped_ms` counts actual playback queue overflow.
 `fifo_ms` reports pipe depth after the last write. `low_ms` and
 `fifo_empty` sample the depth before writes. An empty pipe can still

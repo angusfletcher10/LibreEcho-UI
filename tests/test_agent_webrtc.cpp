@@ -174,10 +174,77 @@ static void gap_recovery()
     assert(gap.render(pcm,480,false,WARM_BYTES-1,960));
     assert(gap.render(pcm,480,false,WARM_BYTES,479));
     assert(!gap.render(pcm,480,false,WARM_BYTES,480));
+    // A shared pipe can also get ahead when no padding was inserted.
+    // Require a whole block of headroom, and preserve quiet words.
+    assert(gap.render(pcm,480,false,WARM_BYTES+1919,0));
+    pcm[0] = -1;
+    pcm[479] = 1;
+    assert(!gap.render(pcm,480,false,WARM_BYTES+1920,0));
+    pcm[125] = -2;
+    assert(gap.render(pcm,480,false,WARM_BYTES+1920,0) && pcm[125]==-2);
     pcm[277] = 2;
     assert(gap.render(pcm,480,false,WARM_BYTES,960) && pcm[277]==2);
     assert(gap.due(0,125));
 }
+
+#ifdef __linux__
+static void shared_speaker(const char *path)
+{
+    char fifo[LE_LIVE_AUDIO_OUT_PATH_MAX];
+    assert(snprintf(fifo,sizeof(fifo),"%s.shared",path)<(int)sizeof(fifo));
+    assert(!mkfifo(fifo,0600));
+    int fd = open(fifo,O_RDWR|O_NONBLOCK);
+    assert(fd>=0);
+    if (fcntl(fd,F_GETPIPE_SZ)>=65536) {
+        le_live_audio_out bus{};
+        le_live_audio_out_init(&bus,fifo,48000);
+        Playback output;
+        assert(output.start(&bus));
+        auto depth = [&]() {
+            int bytes;
+            assert(!ioctl(fd,FIONREAD,&bytes));
+            return bytes;
+        };
+        auto drain = [&]() {
+            for (int i=0;i<250 && !output.drained();++i) poll(nullptr,0,2);
+            assert(output.drained());
+        };
+        for (int i=0;i<250 && depth()<WARM_BYTES;++i) poll(nullptr,0,2);
+        assert(depth()==WARM_BYTES);
+        int16_t pcm[960];
+        for (auto &sample : pcm) sample = 1000;
+        output.push(pcm,960);
+        drain();
+        // A concurrent writer inserts a 90 ms button cue on the same
+        // timeline. Stop the sink so no wall-clock assumptions are needed.
+        int before = depth();
+        for (int i=0;i<9;++i) assert(write(fd,pcm,sizeof(pcm))==(ssize_t)sizeof(pcm));
+        for (auto &sample : pcm) sample = -1000;
+        output.push(pcm,960);
+        drain();
+        assert(depth()==before+90*192+960*4);
+        memset(pcm,0,sizeof(pcm));
+        for (int i=0;i<6;++i) output.push(pcm,960);
+        drain();
+        Media stats;
+        output.snapshot(stats,0);
+        assert(!stats.padded_ms && stats.trimmed_ms==120 && !stats.skipped_ms);
+        assert(depth()==before+90*192+960*4);
+        // Return to exactly the normal reserve. Earlier trims must not
+        // underflow the repair balance and discard this quiet interval.
+        char data[65536];
+        int n = depth()-WARM_BYTES;
+        assert(read(fd,data,n)==n);
+        output.push(pcm,960);
+        drain();
+        assert(depth()==WARM_BYTES+960*4);
+        output.stop(true);
+        le_live_audio_out_close(&bus);
+    }
+    close(fd);
+    assert(!unlink(fifo));
+}
+#endif
 
 static void stalled_speaker(const char *path)
 {
@@ -365,6 +432,9 @@ int main(int argc,char **argv)
     assert(argc==2);
     packet_timing();
     gap_recovery();
+#ifdef __linux__
+    shared_speaker(argv[1]);
+#endif
     stalled_speaker(argv[1]);
     int pair[2];
     assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));

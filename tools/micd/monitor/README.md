@@ -76,8 +76,9 @@ to pass that audio to WebRTC after the track opened. Only the remote
 peer can confirm delivery. Compare incoming loss, jitter
 and packet gaps with the playback queue, speaker pipe and write retries.
 **Gap fill** measures silence added to prevent the amplifier closing
-when the speaker runs short. **Silence removed** shows how much of that
-extra time was later recovered from digital silence.
+when the speaker runs short. **Silence removed** shows time recovered
+from digital silence, including excess caused by other audio on the
+same pipe. This number can exceed the gap fill.
 An empty pipe before a write is a warning. The speaker can still have
 audio in its own buffers. Full-scale samples are counted before encoding.
 The stop reason and write error distinguish a full worker socket from a
